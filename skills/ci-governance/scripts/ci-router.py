@@ -4134,7 +4134,50 @@ def _verify_accepted_checkout(repo, plan, allowed_gitlinks=()):
     return root
 
 
-def _read_collected_junit(directory_fd):
+def _load_skip_policy_review(root, plan, expected_digest, condition_flags):
+    """Load one optional policy from accepted Git, not the candidate worktree."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise RouteError("SKIP_POLICY_REQUIRES_REVIEWED_DIGEST")
+    path = ".github/ci-skip-policy.json"
+    blobs = []
+    for ref in (plan["base"], plan["head"]):
+        tracked, special = tracked_entries(root, ref)
+        if path not in tracked or path in special:
+            raise RouteError("SKIP_POLICY_REQUIRES_REGULAR_COMMITTED_FILE")
+        raw = _read_target_blob(root, ref, path, set(tracked))
+        blobs.append(raw)
+    if blobs[0] != blobs[1]:
+        raise RouteError("SKIP_POLICY_CHANGE_REQUIRES_REVIEW")
+    if hashlib.sha256(blobs[0]).hexdigest() != expected_digest:
+        raise RouteError("SKIP_POLICY_DIGEST_MISMATCH")
+    try:
+        stored = json.loads(blobs[0].decode("utf-8", "strict"), object_pairs_hook=_unique_json_object)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        raise RouteError("SKIP_POLICY_JSON_INVALID") from exc
+    if not isinstance(stored, dict) or set(stored) != {"contract", "lane_id", "rules"}:
+        raise RouteError("SKIP_POLICY_FILE_INVALID")
+    lane_id = stored["lane_id"]
+    if not any(lane["id"] == lane_id and lane["tier"] != "V0" for lane in plan["lane_specs"]):
+        raise RouteError("SKIP_POLICY_LANE_NOT_SELECTED_TEST")
+    conditions = {}
+    if len(condition_flags) > 128:
+        raise RouteError("SKIP_POLICY_TOO_MANY_CONDITIONS")
+    for flag in condition_flags:
+        key, sep, value = flag.partition("=")
+        if (not sep or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,90}", key)
+                or value not in ("true", "false") or key in conditions):
+            raise RouteError("SKIP_POLICY_CONDITION_FLAG_INVALID")
+        conditions[key] = value == "true"
+    policy = dict(stored, accepted_ref=plan["base"])
+    # Validate schema before any candidate commands. Empty report is not a pass.
+    skip_policy_preview("<testsuite/>", policy, accepted_ref=plan["base"],
+                        lane_id=lane_id, host_conditions=conditions, command_exit_code=0)
+    if set(conditions) != {rule["condition"] for rule in policy["rules"]}:
+        raise RouteError("SKIP_POLICY_CONDITIONS_NOT_EXACT")
+    return {"policy": policy, "conditions": conditions, "blob_sha256": expected_digest}
+
+
+def _read_collected_junit(directory_fd, *, skip_review=None, command_exit_code=None):
     """Read only a bounded regular file in the original host-created directory."""
     try:
         fd = os.open("junit.xml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
@@ -4151,7 +4194,8 @@ def _read_collected_junit(directory_fd):
             raw = stream.read(JUNIT_REPORT_LIMIT + 1)
             if len(raw) > JUNIT_REPORT_LIMIT:
                 raise RouteError("JUNIT_REPORT_TOO_LARGE")
-            counts, digest = _junit_counts(raw.decode("utf-8", "strict"))
+            report_text = raw.decode("utf-8", "strict")
+            counts, digest = _junit_counts(report_text)
     except (OSError, UnicodeError, RouteError) as exc:
         return {"status": "INVALID_TEST_REPORT", "diagnostic": str(exc) if isinstance(exc, RouteError)
                 else "JUNIT_FILE_READ_FAILED", "counts": None, "report_sha256": None}
@@ -4165,10 +4209,17 @@ def _read_collected_junit(directory_fd):
         status = "PARTIAL_SKIP_REPORTED"
     else:
         status = "NONEMPTY_PASS_REPORTED"
-    return {"status": status, "counts": counts, "report_sha256": digest}
+    result = {"status": status, "counts": counts, "report_sha256": digest}
+    if skip_review is not None:
+        policy = skip_review["policy"]
+        result["skip_policy_preview"] = skip_policy_preview(
+            report_text, policy, accepted_ref=policy["accepted_ref"], lane_id=policy["lane_id"],
+            host_conditions=skip_review["conditions"], command_exit_code=command_exit_code)
+        result["skip_policy_preview"]["accepted_policy_blob_sha256"] = skip_review["blob_sha256"]
+    return result
 
 
-def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root):
+def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root, *, skip_review=None):
     """Give only the test command a fresh external report destination."""
     setup_env = dict(os.environ)
     setup_env.pop("EG_CI_JUNIT_PATH", None)
@@ -4182,7 +4233,8 @@ def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root):
             command_env = dict(setup_env, EG_CI_JUNIT_PATH=str(Path(directory) / "junit.xml"))
             outcome = _run_single_lane(idx, total, lane, root, capture_output=False, io_lock=io_lock,
                                        setup_env=setup_env, command_env=command_env)
-            report = _read_collected_junit(directory_fd)
+            report = _read_collected_junit(directory_fd, skip_review=skip_review,
+                                           command_exit_code=outcome["exit_code"])
         finally:
             os.close(directory_fd)
     if report["status"] == "TEST_FAILURE_REPORTED" and not outcome["exit_code"]:
@@ -4227,6 +4279,12 @@ def run_accepted_v2(args):
             raise RouteError("ACCEPTED_RUN_REPORT_TEMP_INSIDE_WORKSPACE")
     else:
         report_root = None
+    skip_review = None
+    if args.skip_policy_preview_digest or args.skip_policy_condition:
+        if not args.collect_junit:
+            raise RouteError("SKIP_POLICY_PREVIEW_REQUIRES_JUNIT")
+        skip_review = _load_skip_policy_review(root, plan, args.skip_policy_preview_digest,
+                                               args.skip_policy_condition)
     rows = []
     stopped = None
     workspace_verified = True
@@ -4248,7 +4306,10 @@ def run_accepted_v2(args):
             continue
         if args.collect_junit:
             try:
-                outcome, report = _run_lane_with_junit(idx, len(lanes), lane, root, io_lock, report_root)
+                lane_review = skip_review if (skip_review is not None and
+                    skip_review["policy"]["lane_id"] == lane["id"]) else None
+                outcome, report = _run_lane_with_junit(idx, len(lanes), lane, root, io_lock, report_root,
+                                                       skip_review=lane_review)
             except OSError:
                 stopped = "JUNIT_COLLECTION_IO_FAILURE"
                 row["status"] = "COMMAND_OUTCOME_UNKNOWN"
@@ -4300,6 +4361,24 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if skip_review is not None:
+        policy = skip_review["policy"]
+        row = next(row for row in rows if row["id"] == policy["lane_id"])
+        report = row.get("test_report", {})
+        preview = report.get("skip_policy_preview")
+        result["skip_policy_review_request"] = {
+            "lane_id": policy["lane_id"], "accepted_ref": policy["accepted_ref"],
+            "accepted_policy_blob_sha256": skip_review["blob_sha256"],
+            "host_conditions_sha256": hashlib.sha256(json.dumps(
+                skip_review["conditions"], sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "status": ("NOT_EVALUATED" if preview is None else
+                       "REPEATED_REPORT_REVIEW_REQUIRED" if report.get("status") == "REPEATED_REPORT_BYTES"
+                       else preview["status"]),
+            "strict_report_status": report.get("status"),
+            "lane_command_status": row["status"],
+            "host_context_verified": False, "merge_readiness": "UNVERIFIED",
+        }
     if allowed_gitlinks:
         result["host_declared_inert_gitlinks"] = inert_pins
         result["submodule_contents_verified"] = False
@@ -4332,12 +4411,16 @@ def main():
     p.add_argument("--expect-plan-sha256", default="")
     p.add_argument("--runner-label", action="append", default=[])
     p.add_argument("--collect-junit", action="store_true")
+    p.add_argument("--skip-policy-preview-digest", default="",
+                   help="Review only: expected SHA256 of accepted committed skip policy")
+    p.add_argument("--skip-policy-condition", action="append", default=[],
+                   help="Review only: host-declared condition ID=true or ID=false")
     p.add_argument("--allow-inert-gitlink", action="append", default=[],
                    help="Host-only exact unchanged uninitialized Git submodule path (repeatable)")
     args = p.parse_args()
     exit_code = 0
     try:
-        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink):
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
