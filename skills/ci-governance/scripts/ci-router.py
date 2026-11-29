@@ -597,13 +597,14 @@ def validate_preview_catalog(config):
             _preview_patterns(domain.get("paths"), required=True)
             _preview_patterns(domain.get("public_contracts", []))
         for domain in domains:
-            consumers = domain.get("contract_consumers", [])
-            if (not isinstance(consumers, list)
-                    or any(not isinstance(n, str) for n in consumers)
-                    or len(set(consumers)) != len(consumers)
-                    or set(consumers) - (domain_ids - {domain["id"]})
-                    or (consumers and not domain.get("public_contracts"))):
+            consumers = domain.get("contract_consumers", {})
+            if (not isinstance(consumers, dict)
+                    or set(consumers) - (domain_ids - {domain["id"]})):
                 raise RouteError("INVALID_V2_CONTRACT_CONSUMERS")
+            for patterns in consumers.values():
+                _preview_patterns(patterns, required=True)
+                if set(patterns) - set(domain.get("public_contracts", [])):
+                    raise RouteError("V2_CONSUMER_CONTRACT_NOT_DECLARED")
     else:
         if config.get("adapter") not in PREVIEW_ADAPTERS:
             raise RouteError("INVALID_V2_ADAPTER")
@@ -881,7 +882,9 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         contracts = set(record["contract_domains"])
         flags = set(record["impact_flags"]) | {record["kind"]}
         direct = owners | contracts
-        consumers = {c for owner in contracts for c in domains[owner].get("contract_consumers", [])}
+        consumers = {consumer for owner in contracts
+                     for consumer, patterns in domains[owner].get("contract_consumers", {}).items()
+                     if any(match(pattern, path) for pattern in patterns)}
         impacted = direct | consumers
         # Preview-only defaults. A higher matched lane remains selected;
         # these minimums diagnose insufficient coverage rather than cap depth.

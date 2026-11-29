@@ -2056,9 +2056,10 @@ class DomainPlanPreviewTests(unittest.TestCase):
     @staticmethod
     def cfg():
         cfg = DualModePreviewTests.domain_catalog()
-        cfg["domains"][0]["contract_consumers"] = ["publication"]
+        cfg["domains"][0]["public_contracts"].append("api/rfq-private-consumers.json")
+        cfg["domains"][0]["contract_consumers"] = {"publication": ["api/rfq.json"]}
         cfg["domains"][1]["public_contracts"] = ["api/publication.json"]
-        cfg["domains"][1]["contract_consumers"] = ["delivery"]
+        cfg["domains"][1]["contract_consumers"] = {"delivery": ["api/publication.json"]}
         cfg["domains"].append({"id": "delivery", "paths": ["src/delivery/**"]})
         def lane(name, tier, scope, domains, paths, **extra):
             return {"id": name, "tier": tier, "scope": scope, "domains": domains,
@@ -2066,7 +2067,7 @@ class DomainPlanPreviewTests(unittest.TestCase):
                     "fork_safe": True, **extra}
         cfg["tests"][0]["fork_safe"] = True
         cfg["tests"] += [
-            lane("rfq-domain", "V2", "domain", ["rfq"], ["src/rfq/workflow.py", "api/rfq.json"]),
+            lane("rfq-domain", "V2", "domain", ["rfq"], ["src/rfq/workflow.py", "api/rfq.json", "api/rfq-private-consumers.json"]),
             lane("publication-unit", "V1", "module", ["publication"], ["src/publication/**"]),
             lane("rfq-publication", "V3", "integration", ["rfq", "publication"], ["api/rfq.json"],
                  requires=["rfq-domain"]),
@@ -2105,6 +2106,10 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertEqual(p["mapping_issues"], [])
         self.assertEqual(p["effective_level"], "V3")
         self.assertNotIn("delivery-contract", self.ids(p))
+        unrelated_contract = self.plan(["api/rfq-private-consumers.json"])
+        self.assertEqual(self.ids(unrelated_contract), ["rfq-domain"])
+        self.assertEqual(unrelated_contract["path_impacts"][0]["consumer_domains"], [])
+        self.assertEqual(unrelated_contract["mapping_issues"], [])
         p = self.plan(["api/rfq.json"], stage="milestone")
         self.assertEqual(self.ids(p), ["rfq-domain"])
         self.assertIn({"code": "PATH_LEVEL_COVERAGE_MISSING", "path": "api/rfq.json",
@@ -2164,7 +2169,10 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertNotIn("command", json.dumps(p))
 
     def test_invalid_consumer_declarations_and_scope(self):
-        for value in (["missing"], ["rfq"], ["publication", "publication"], "publication"):
+        for value in ({"missing": ["api/rfq.json"]}, {"rfq": ["api/rfq.json"]},
+                      {"publication": ["api/missing.json"]},
+                      {"publication": ["api/rfq.json", "api/rfq.json"]},
+                      {"publication": []}, ["publication"], "publication"):
             cfg = self.cfg()
             cfg["domains"][0]["contract_consumers"] = value
             with self.assertRaises(ci.RouteError):
