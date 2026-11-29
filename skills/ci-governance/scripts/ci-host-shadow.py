@@ -201,7 +201,7 @@ def self_static_checks(project):
     def read_json(path):
         return json.loads((project / path).read_text(encoding="utf-8"))
     workflows = sorted(p.name for p in (project / ".github/workflows").glob("*.yml"))
-    if workflows != ["ci-router-reusable.yml", "ci-v2-shadow.yml", "governance-contract-checks.yml"]:
+    if workflows != ["ci-macos-pilot.yml", "ci-router-reusable.yml", "ci-v2-shadow.yml", "governance-contract-checks.yml"]:
         raise ShadowError("SELF_PREFLIGHT_WORKFLOW_INVENTORY")
     if read_json("plugin.json").get("name") != "engineering-governance":
         raise ShadowError("SELF_PREFLIGHT_MANIFEST")

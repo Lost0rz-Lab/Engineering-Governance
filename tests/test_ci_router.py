@@ -5184,12 +5184,42 @@ class AcceptedRunTests(unittest.TestCase):
                 host.self_compile_sources(project, dict(os.environ))
             self.assertEqual(list(project.rglob("__pycache__")), [])
 
+    def test_real_macos_probe_fixture_has_accepted_plan_and_policy_recipe(self):
+        probe_spec = importlib.util.spec_from_file_location(
+            "eg_macos_probe", ROOT / "scripts/ci-macos-host-probe.py")
+        probe = importlib.util.module_from_spec(probe_spec)
+        probe_spec.loader.exec_module(probe)
+        bundle = probe.digest({name: ci.hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+                               for name in probe.ADAPTERS})
+        with tempfile.TemporaryDirectory() as d:
+            for recipe in ("explicit", "dynamic"):
+                with self.subTest(recipe=recipe):
+                    project = (Path(d) / recipe).resolve()
+                    project.mkdir()
+                    base, head, policy = probe.fixture(project, recipe)
+                    proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "accepted-plan",
+                        "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
+                        "--base", base, "--head", head, "--stage", "ready"], capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    plan = json.loads(proc.stdout)
+                    self.assertEqual(plan["selected_lane_ids"], ["unit"])
+                    self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW")
+                    self.assertEqual(ci._verify_accepted_checkout(project, plan), project)
+                    review = ci._load_skip_policy_review(project, plan, policy, ["fixture-runtime-unavailable=true"])
+                    lane = ci._policy_lane_recipe(project, plan, review, bundle)
+                    self.assertEqual(lane["command"][:4],
+                                     [sys.executable, "-I", "-B", str(ROOT / "scripts/ci-python-junit.py")])
+                    if recipe == "dynamic":
+                        self.assertIn(base, lane["command"])
+                        self.assertNotIn("@accepted-base", lane["command"])
+
     def test_self_preflight_static_contract(self):
         import shutil
         host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
         host = importlib.util.module_from_spec(host_spec)
         host_spec.loader.exec_module(host)
-        paths = [".github/workflows/ci-router-reusable.yml", ".github/workflows/ci-v2-shadow.yml",
+        paths = [".github/workflows/ci-macos-pilot.yml",
+                 ".github/workflows/ci-router-reusable.yml", ".github/workflows/ci-v2-shadow.yml",
                  ".github/workflows/governance-contract-checks.yml", "plugin.json",
                  ".agents/plugins/marketplace.json", "skills/engineering-workflow/assets/control-policy.json",
                  "rules/AGENTS.md", ".github/ISSUE_TEMPLATE/task-plan.md"]
