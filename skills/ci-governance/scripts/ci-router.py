@@ -7,11 +7,13 @@ import ast
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -3622,7 +3624,8 @@ def topological_order(selected_tests, config):
     return ordered
 
 
-def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock):
+def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock, *,
+                     command_env=None, setup_env=None):
     workdir = (repo_resolved / test.get("cwd", ".")).resolve()
     if not workdir.is_relative_to(repo_resolved):
         outcome = {
@@ -3641,7 +3644,8 @@ def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock):
     detail = "PASS"
     chunks = []
     started = time.monotonic()
-    for argv in test.get("setup", []) + [test["command"]]:
+    for step, argv in enumerate(test.get("setup", []) + [test["command"]]):
+        env = command_env if step == len(test.get("setup", [])) else setup_env
         try:
             if capture_output:
                 p = subprocess.run(
@@ -3649,6 +3653,7 @@ def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock):
                     cwd=workdir,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    env=env,
                     timeout=test.get("timeout_minutes", 20) * 60,
                     check=False,
                 )
@@ -3660,6 +3665,7 @@ def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock):
                     cwd=workdir,
                     stdout=sys.stderr,
                     stderr=sys.stderr,
+                    env=env,
                     timeout=test.get("timeout_minutes", 20) * 60,
                     check=False,
                 )
@@ -3975,6 +3981,64 @@ def _verify_accepted_checkout(repo, plan):
     return root
 
 
+def _read_collected_junit(directory_fd):
+    """Read only a bounded regular file in the original host-created directory."""
+    try:
+        fd = os.open("junit.xml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return {"status": "TEST_REPORT_MISSING", "counts": None, "report_sha256": None}
+    except OSError:
+        return {"status": "INVALID_TEST_REPORT", "diagnostic": "JUNIT_FILE_UNAVAILABLE",
+                "counts": None, "report_sha256": None}
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > JUNIT_REPORT_LIMIT:
+                raise RouteError("JUNIT_FILE_NOT_BOUNDED_REGULAR")
+            raw = stream.read(JUNIT_REPORT_LIMIT + 1)
+            if len(raw) > JUNIT_REPORT_LIMIT:
+                raise RouteError("JUNIT_REPORT_TOO_LARGE")
+            counts, digest = _junit_counts(raw.decode("utf-8", "strict"))
+    except (OSError, UnicodeError, RouteError) as exc:
+        return {"status": "INVALID_TEST_REPORT", "diagnostic": str(exc) if isinstance(exc, RouteError)
+                else "JUNIT_FILE_READ_FAILED", "counts": None, "report_sha256": None}
+    if counts["failures"] or counts["errors"]:
+        status = "TEST_FAILURE_REPORTED"
+    elif not counts["tests"]:
+        status = "ZERO_TESTS_REPORTED"
+    elif not counts["passed"]:
+        status = "ALL_TESTS_SKIPPED_REPORTED"
+    elif counts["skipped"]:
+        status = "PARTIAL_SKIP_REPORTED"
+    else:
+        status = "NONEMPTY_PASS_REPORTED"
+    return {"status": status, "counts": counts, "report_sha256": digest}
+
+
+def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root):
+    """Give only the test command a fresh external report destination."""
+    setup_env = dict(os.environ)
+    setup_env.pop("EG_CI_JUNIT_PATH", None)
+    if lane["tier"] == "V0":
+        outcome = _run_single_lane(idx, total, lane, root, capture_output=False, io_lock=io_lock,
+                                   setup_env=setup_env, command_env=setup_env)
+        return outcome, {"status": "V0_NONTEST_COMMAND", "counts": None, "report_sha256": None}
+    with tempfile.TemporaryDirectory(prefix="lane-", dir=report_root) as directory:
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            command_env = dict(setup_env, EG_CI_JUNIT_PATH=str(Path(directory) / "junit.xml"))
+            outcome = _run_single_lane(idx, total, lane, root, capture_output=False, io_lock=io_lock,
+                                       setup_env=setup_env, command_env=command_env)
+            report = _read_collected_junit(directory_fd)
+        finally:
+            os.close(directory_fd)
+    if report["status"] == "TEST_FAILURE_REPORTED" and not outcome["exit_code"]:
+        report["status"] = "EXIT_REPORT_CONFLICT"
+    elif report["status"] == "NONEMPTY_PASS_REPORTED" and outcome["exit_code"]:
+        report["status"] = "COMMAND_FAILED_REPORTED"
+    return outcome, report
+
+
 def run_accepted_v2(args):
     """Explicit, sequential local execution using the existing lane runner.
 
@@ -4000,9 +4064,18 @@ def run_accepted_v2(args):
         cwd = (root / lane["cwd"]).resolve()
         if not cwd.is_relative_to(root) or not cwd.is_dir():
             raise RouteError("ACCEPTED_RUN_INVALID_CWD")
+    if args.collect_junit:
+        if os.name != "posix" or not all(hasattr(os, flag) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_NONBLOCK")):
+            raise RouteError("ACCEPTED_RUN_JUNIT_REQUIRES_POSIX")
+        report_root = Path(tempfile.gettempdir()).resolve()
+        if report_root.is_relative_to(root):
+            raise RouteError("ACCEPTED_RUN_REPORT_TEMP_INSIDE_WORKSPACE")
+    else:
+        report_root = None
     rows = []
     stopped = None
     workspace_verified = True
+    report_digests = set()
     io_lock = threading.Lock()
     for idx, lane in enumerate(lanes, start=1):
         row = {"id": lane["id"], "tier": lane["tier"], "status": "NOT_RUN",
@@ -4018,7 +4091,25 @@ def run_accepted_v2(args):
             workspace_verified = False
             row["diagnostic"] = stopped
             continue
-        outcome = _run_single_lane(idx, len(lanes), lane, root, capture_output=False, io_lock=io_lock)
+        if args.collect_junit:
+            try:
+                outcome, report = _run_lane_with_junit(idx, len(lanes), lane, root, io_lock, report_root)
+            except OSError:
+                stopped = "JUNIT_COLLECTION_IO_FAILURE"
+                row["status"] = "COMMAND_OUTCOME_UNKNOWN"
+                row["diagnostic"] = stopped
+                workspace_verified = False
+                continue
+            digest = report["report_sha256"]
+            if digest and digest in report_digests:
+                report["status"] = "REPEATED_REPORT_BYTES"
+            if digest:
+                report_digests.add(digest)
+            row["test_report"] = report
+            if report["status"] not in ("V0_NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
+                stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
+        else:
+            outcome = _run_single_lane(idx, len(lanes), lane, root, capture_output=False, io_lock=io_lock)
         row.update(status="COMMAND_SEQUENCE_EXIT_ZERO" if outcome["exit_code"] == 0 else outcome["outcome"],
                    command_exit_code=outcome["exit_code"], duration_ms=outcome["duration_ms"])
         if outcome["exit_code"]:
@@ -4042,7 +4133,15 @@ def run_accepted_v2(args):
               "command_status": ("INCOMPLETE_OR_FAILED" if stopped else
                                  "ALL_SELECTED_COMMANDS_EXIT_ZERO" if rows else "NO_SELECTED_LANES"),
               "evidence_origin": "LOCAL_ROUTER_COMMAND_RECEIPTS",
-              "test_report_collected": False, "runtime_coverage": "UNVERIFIED",
+              "test_report_collected": any(row.get("test_report", {}).get("report_sha256") for row in rows),
+              "report_collection_requested": args.collect_junit,
+              "report_provenance": "COMMAND_GENERATED_UNVERIFIED" if args.collect_junit else "NOT_COLLECTED",
+              "reported_test_status": ("NOT_REQUESTED" if not args.collect_junit else
+                  "NO_TEST_LANES_SELECTED" if not any(lane["tier"] != "V0" for lane in lanes) else
+                  "ALL_TEST_LANES_REPORT_NONEMPTY_PASS" if not stopped and all(
+                      row.get("test_report", {}).get("status") == "NONEMPTY_PASS_REPORTED"
+                      for row in rows if row["tier"] != "V0") else "REVIEW_REQUIRED"),
+              "runtime_coverage": "UNVERIFIED",
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
@@ -4074,10 +4173,11 @@ def main():
     p.add_argument("--github-output", type=Path)
     p.add_argument("--expect-plan-sha256", default="")
     p.add_argument("--runner-label", action="append", default=[])
+    p.add_argument("--collect-junit", action="store_true")
     args = p.parse_args()
     exit_code = 0
     try:
-        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label):
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
