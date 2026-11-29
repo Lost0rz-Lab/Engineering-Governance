@@ -3579,13 +3579,16 @@ class CoverageAuditPreviewTests(unittest.TestCase):
                          {"added": [], "modified": ["c"]})
         self.assertEqual(p["duplicate_invocation_reviews"], [{"lanes": ["a", "b", "c", "d"],
             "status": "IDENTICAL_DECLARED_INVOCATION_REVIEW", "same_affected_obligations": False,
-            "pruning_allowed": False}])
+            "same_matched_units": False, "pruning_allowed": False}])
         by_edge = {(r["lane"], r["supersedes"]): r for r in p["supersedes_reviews"]}
         self.assertEqual(by_edge["b", "a"]["status"], "SEMANTIC_EQUIVALENCE_UNVERIFIED")
         self.assertEqual(by_edge["d", "b"]["status"], "AFFECTED_OBLIGATION_GAP")
         self.assertEqual(by_edge["d", "b"]["missing_obligation_count"], 2)
         self.assertEqual(p["selected_lane_ids"], ["a", "b", "c", "d"])
         self.assertEqual(p["pruned_lane_ids"], [])
+        self.assertEqual(p["obligation_counts"], {"declared_covered": 5, "missing": 1})
+        self.assertEqual(p["audit_status"], "REVIEW_REQUIRED")
+        self.assertEqual(by_edge["d", "b"]["missing_matched_unit_count"], 2)
         cfg["tests"].append(lane("e", ["src/b.py"], requires=["a"]))
         p = self.audit(cfg, paths, events=events)
         self.assertEqual(next(r for r in p["supersedes_reviews"] if r["lane"] == "b")["status"],
@@ -3614,6 +3617,40 @@ class CoverageAuditPreviewTests(unittest.TestCase):
             self.assertFalse(p["execution_allowed"])
         p = self.audit(cfg, [path], events={})
         self.assertEqual(p["path_audit"][0]["routing_status"], "UNRESOLVED")
+
+    def test_below_minimum_and_prerequisite_not_coverage_and_noop(self):
+        cfg = LightweightFoundationTests.cfg()
+        cfg["classification"] = {"SECURITY": ["src/auth.py"]}
+        cfg["tests"] = [
+            {"id": "setup", "tier": "V1", "scope": "focused", "paths": ["src/auth.py"],
+             "runner": ["ubuntu-latest"], "command": ["true"], "fork_safe": True},
+            {"id": "low", "tier": "V1", "scope": "module", "paths": ["src/auth.py"],
+             "runner": ["ubuntu-latest"], "command": ["true"], "fork_safe": True,
+             "requires": ["setup"]},
+            {"id": "other", "tier": "V2", "scope": "module", "paths": ["src/other.py"],
+             "runner": ["ubuntu-latest"], "command": ["true"], "fork_safe": True,
+             "supersedes": ["low"]},
+        ]
+        p = self.audit(cfg, ["src/auth.py", "src/other.py"])
+        by = {row["path"]: row for row in p["path_audit"]}
+        o = by["src/auth.py"]["obligations"][0]
+        self.assertEqual(o["declared_lanes"], [])
+        self.assertEqual(o["below_minimum_lanes"], ["low"])
+        self.assertEqual(o["routing_status"], "MISSING")
+        self.assertEqual(p["supersedes_reviews"][0]["status"], "MATCHED_UNIT_GAP")
+        self.assertEqual(p["supersedes_reviews"][0]["missing_obligation_count"], 0)
+        self.assertEqual(p["supersedes_reviews"][0]["missing_matched_unit_count"], 1)
+        self.assertEqual(next(x for x in p["lane_evidence"] if x["id"] == "setup")["matched_files"], [])
+        p = self.audit(cfg, [])
+        self.assertEqual(p["audit_status"], "NO_CHANGED_PATHS")
+        self.assertEqual(p["obligation_counts"], {"declared_covered": 0, "missing": 0})
+        self.assertEqual(p["selected_lane_ids"], [])
+        self.assertEqual(self.audit(cfg, ["src/auth.py"], stage="draft")["audit_status"], "DEFERRED")
+        cls = ci.classification_preview(cfg, [], "a"*40, "b"*40, "digest")
+        for changes in ({"worktree_included": True}, {"mode": "domain"},
+                        {"config_source": "LOCAL_FILE_PREVIEW"}, {"head": "c"*40}):
+            with self.assertRaises(ci.RouteError):
+                ci.coverage_audit_preview(cfg, dict(cls, **changes), [], Path("."), "b"*40)
 
     def test_cli_committed_read_only_and_legacy_isolation(self):
         with tempfile.TemporaryDirectory() as d:
@@ -3649,6 +3686,9 @@ class CoverageAuditPreviewTests(unittest.TestCase):
             self.assertEqual(p["contract"], ci.COVERAGE_AUDIT_PREVIEW)
             self.assertEqual(p["head"], head)
             self.assertEqual(p["config_ref"], base)
+            self.assertEqual(p["catalog_comparison"], "SAME_BYTES")
+            self.assertFalse(p["catalog_changed_in_diff"])
+            self.assertEqual(p["audit_status"], "DECLARATIONS_ONLY")
             self.assertEqual(p["path_audit"][0]["routing_status"], "DECLARED_COVERED")
             self.assertFalse((repo / "EXECUTED").exists())
             for flags in (["--worktree"], ["--config-source", "file"], ["--output", d+"/out"],
@@ -3658,7 +3698,37 @@ class CoverageAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "out").exists())
             self.assertEqual(invoke("plan").returncode, 2)
             self.assertEqual(invoke("run", "--trusted-ref", "auto").returncode, 2)
+            # Committed catalog drift remains visible even when source
+            # mappings look sufficient; the dirty file is never the source.
+            cfg["tests"][0]["paths"].append("src/new.py")
+            config_path.write_text(json.dumps(cfg))
+            git("add", "-A")
+            git("commit", "-qm", "catalog change")
+            head = git("rev-parse", "HEAD")
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["catalog_comparison"], "DIFFERENT_BYTES")
+            self.assertTrue(p["catalog_changed_in_diff"])
+            self.assertEqual(p["audit_status"], "REVIEW_REQUIRED")
+            self.assertNotEqual(p["head_catalog_sha256"], p["config_sha256"])
+            proc = invoke("coverage-audit", "--config-source", "head")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["catalog_comparison"], "SAME_BYTES")
+            self.assertEqual(p["audit_status"], "REVIEW_REQUIRED")
+            self.assertEqual(p["config_ref"], head)
+            config_path.write_text("invalid JSON")
+            git("commit", "-qam", "invalid proposed catalog")
+            head = git("rev-parse", "HEAD")
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["catalog_comparison"], "HEAD_CATALOG_UNAVAILABLE_OR_INVALID")
+            self.assertIsNone(p["head_catalog_sha256"])
+            self.assertEqual(p["audit_status"], "REVIEW_REQUIRED")
+            self.assertFalse((repo / "EXECUTED").exists())
 
- 
+
 if __name__ == "__main__":
     unittest.main()
