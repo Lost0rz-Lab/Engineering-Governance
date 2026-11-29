@@ -75,11 +75,10 @@ def run_unittest(pattern, report):
                  and len(result.outcomes) == result.testsRun and not counts["skipped"]) else 1
 
 
-def committed_group(root, folder, pattern):
-    """Match a bounded immediate directory against the checked-out HEAD tree."""
-    directory = test_path(root, folder, directory=True)
+def committed_group(root, folder, pattern, revision, *, verify_checkout=False):
+    """Enumerate regular matching paths from one exact committed tree."""
     result = subprocess.run(
-        ["git", "ls-tree", "-z", "HEAD:" + folder], cwd=root,
+        ["git", "ls-tree", "-z", revision + ":" + folder], cwd=root,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     matches = set()
     for entry in result.stdout.split(b"\0"):
@@ -93,24 +92,51 @@ def committed_group(root, folder, pattern):
         if mode not in (b"100644", b"100755") or kind != b"blob":
             raise ValueError("dynamic group includes nonregular committed entry")
         path = folder + "/" + name
-        test_path(root, path)
+        if verify_checkout:
+            test_path(root, path)
         matches.add(path)
-    actual = {folder + "/" + p.name for p in directory.iterdir()
-              if fnmatchcase(p.name, pattern)}
-    if not matches or actual != matches or len(matches) > MAX_FILES:
-        raise ValueError("dynamic group empty, excessive or differs from HEAD")
+    if not matches or len(matches) > MAX_FILES:
+        raise ValueError("dynamic group empty or excessive")
+    if verify_checkout:
+        directory = test_path(root, folder, directory=True)
+        actual = {folder + "/" + p.name for p in directory.iterdir()
+                  if fnmatchcase(p.name, pattern)}
+        if actual != matches:
+            raise ValueError("dynamic group differs from HEAD")
     return matches
 
 
-def dynamic_pytest_files(root, groups, validate_json_examples):
+def git_output(root, *args):
+    return subprocess.run(["git", *args], cwd=root, check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True).stdout.strip()
+
+
+def dynamic_pytest_files(root, groups, validate_json_examples, accepted_base):
     if (not groups or len(groups) > MAX_GROUPS or len(set(groups)) != len(groups)
             or any(not GROUP_PATTERN.fullmatch(p) for p in groups)):
         raise ValueError("bounded distinct test groups required")
-    files = sorted(set().union(*(committed_group(root, "tests", p) for p in groups)))
+    if not re.fullmatch(r"[0-9a-f]{40}", accepted_base):
+        raise ValueError("exact trusted accepted base SHA required")
+    if Path(git_output(root, "rev-parse", "--show-toplevel")).resolve() != root:
+        raise ValueError("dynamic recipe requires repository root")
+    if git_output(root, "rev-parse", accepted_base + "^{commit}") != accepted_base:
+        raise ValueError("accepted base must be a commit")
+    head = git_output(root, "rev-parse", "HEAD^{commit}")
+    git_output(root, "merge-base", "--is-ancestor", accepted_base, head)
+
+    def preserved_group(folder, pattern):
+        accepted = committed_group(root, folder, pattern, accepted_base)
+        tested = committed_group(root, folder, pattern, head, verify_checkout=True)
+        if not accepted.issubset(tested):
+            raise ValueError("accepted dynamic inventory removed or renamed; review required")
+        return tested
+
+    files = sorted(set().union(*(preserved_group("tests", p) for p in groups)))
     if len(files) > MAX_FILES or any(not TEST_FILE.fullmatch(p) for p in files):
         raise ValueError("unsupported dynamic pytest file inventory")
     if validate_json_examples:
-        for path in sorted(committed_group(root, "examples", "*.json")):
+        for path in sorted(preserved_group("examples", "*.json")):
             with (root / path).open(encoding="utf-8") as stream:
                 json.load(stream)
     return files
@@ -155,6 +181,8 @@ def main():
     pytest.add_argument("files", nargs="+")
     dynamic = commands.add_parser("pytest-groups")
     dynamic.add_argument("--group", action="append", required=True)
+    dynamic.add_argument("--accepted-base", required=True,
+                         help="Exact accepted commit supplied by trusted host")
     dynamic.add_argument("--validate-json-examples", action="store_true")
     args = parser.parse_args()
     root = Path.cwd().resolve()
@@ -167,7 +195,8 @@ def main():
             sys.path.insert(0, str(root))
             return run_unittest(args.pattern, report)
         if args.runner == "pytest-groups":
-            files = dynamic_pytest_files(root, args.group, args.validate_json_examples)
+            files = dynamic_pytest_files(root, args.group, args.validate_json_examples,
+                                         args.accepted_base)
             print("Selected committed test files:", *files, sep="\n", file=sys.stderr)
             return run_pytest(files, report, root)
         return run_pytest(args.files, report, root)
