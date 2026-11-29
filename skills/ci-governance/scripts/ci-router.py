@@ -866,6 +866,7 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
     issues = []
     evidence = []
     matched = {}
+    integration_matches = {}
     deferred = stage in ("draft", "none")
 
     def issue(code, **fields):
@@ -927,13 +928,27 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
                 continue
             if any(match(pattern, path) for pattern in lane.get("exclude_paths", [])):
                 continue
-            if members and (not members <= impacted or not members & impacted):
-                continue
             if stage not in _domain_preview_stages(lane):
+                continue
+            if lane["scope"] == "integration" and len(members) > 1:
+                if not doc_candidate and members & impacted:
+                    integration_matches.setdefault(lid, []).append((path, members & impacted))
+                continue
+            if members and not members <= impacted:
                 continue
             hits.append(lid)
             add(lid, "affected_path", path=path, domains=sorted(members))
         matched[path] = hits
+
+    # A multi-Domain integration lane needs evidence for every participant
+    # from paths that match THIS lane, not unrelated changes elsewhere in a PR.
+    for lid, matches in integration_matches.items():
+        members = set(lanes[lid]["domains"])
+        if not members <= set().union(*(impacts for _, impacts in matches)):
+            continue
+        for path, impacts in matches:
+            matched[path].append(lid)
+            add(lid, "integration_path", path=path, domains=sorted(impacts))
 
     if not deferred:
         if scope == "domain":

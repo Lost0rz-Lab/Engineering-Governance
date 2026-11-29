@@ -2127,6 +2127,25 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertEqual(self.ids(p), ["rfq-domain", "rfq-publication"])
         self.assertNotIn("full", self.ids(p))
 
+    def test_multi_domain_integration_requires_lane_matched_evidence(self):
+        cfg = self.cfg()
+        integration = next(x for x in cfg["tests"] if x["id"] == "rfq-publication")
+        integration["paths"] += ["src/rfq/workflow.py", "src/publication/writer.py"]
+        self.assertEqual(self.ids(self.plan(["src/rfq/workflow.py"], cfg)),
+                         ["rfq-unit", "rfq-domain"])
+        self.assertNotIn("rfq-publication",
+                         self.ids(self.plan(["src/rfq/workflow.py", "src/publication/other.py"], cfg)))
+        p = self.plan(["src/rfq/workflow.py", "src/publication/writer.py"], cfg)
+        self.assertIn("rfq-publication", self.ids(p))
+        lane = next(x for x in p["selected"] if x["id"] == "rfq-publication")
+        self.assertEqual(lane["reasons"],
+                         [{"reason": "integration_path", "path": "src/publication/writer.py",
+                           "domains": ["publication"]},
+                          {"reason": "integration_path", "path": "src/rfq/workflow.py",
+                           "domains": ["rfq"]}])
+        self.assertNotIn("delivery-contract", self.ids(p))
+        self.assertEqual(p["mapping_issues"], [])
+
     def test_unmapped_conflict_and_minimum_level_are_diagnostics(self):
         p = self.plan(["rogue.py", "unknown.bin"])
         self.assertEqual(self.ids(p), [])
