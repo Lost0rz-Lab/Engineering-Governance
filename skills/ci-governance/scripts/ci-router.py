@@ -921,7 +921,7 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
             members = set(lane.get("domains", []))
             if lane["scope"] in ("full", "focused"):
                 continue
-            if doc_candidate and not lane.get("include_docs", False):
+            if doc_candidate and (not lane.get("include_docs", False) or lane["tier"] != "V0"):
                 continue
             if not any(match(pattern, path) for pattern in lane["paths"]):
                 continue
@@ -1006,7 +1006,9 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
                 continue
             ids = [lid for lid in matched.get(path, []) if lid in selected_ids]
             item["matched_lanes"] = ids
-            if item["documentation_candidate"] and not ids:
+            if item["documentation_candidate"]:
+                # Descriptive prose does not require Domain business coverage.
+                # Any opted-in V0 check still has to satisfy its own prerequisites.
                 continue
             minimum = int(item["minimum_level"][1])
             impacted = set(item["direct_domains"]) | set(item["consumer_domains"])

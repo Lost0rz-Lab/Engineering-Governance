@@ -2098,6 +2098,15 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertEqual(self.ids(p), ["doc-check"])
         self.assertEqual(p["mapping_issues"], [])
         self.assertEqual(self.ids(self.plan([".github/workflows/ci.yml"])), ["ci-static"])
+        cfg = self.cfg()
+        cfg["documentation_paths"].append("src/rfq/docs/**")
+        cfg["tests"][0]["include_docs"] = True
+        cfg["tests"][1]["include_docs"] = False
+        cfg["tests"][2]["paths"].append("src/rfq/docs/**")
+        cfg["tests"][2]["include_docs"] = True
+        p = self.plan(["src/rfq/docs/plan.md"], cfg)
+        self.assertEqual(self.ids(p), [])
+        self.assertEqual(p["mapping_issues"], [])
 
     def test_contract_expansion_one_hop_and_stage_level(self):
         p = self.plan(["api/rfq.json"])
