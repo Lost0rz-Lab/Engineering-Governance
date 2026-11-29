@@ -3981,7 +3981,7 @@ def run_accepted_v2(args):
     The reviewed digest is a consistency check, not authorization from a
     remote service. Runner labels are host declarations, not attestations.
     """
-    if not args.head or not re.fullmatch(r"[0-9a-f]{64}", args.expect_plan_sha256 or ""):
+    if not SHA.fullmatch(args.head or "") or not re.fullmatch(r"[0-9a-f]{64}", args.expect_plan_sha256 or ""):
         raise RouteError("ACCEPTED_RUN_REQUIRES_HEAD_AND_PLAN_DIGEST")
     labels = args.runner_label
     if (not labels or len(labels) > 8 or len(set(labels)) != len(labels)
@@ -3995,7 +3995,7 @@ def run_accepted_v2(args):
     root = _verify_accepted_checkout(args.repo_root, plan)
     lanes = plan["lane_specs"]
     for lane in lanes:
-        if set(lane["runner"]) != set(labels):
+        if len(set(lane["runner"])) != len(lane["runner"]) or set(lane["runner"]) != set(labels):
             raise RouteError("ACCEPTED_RUN_RUNNER_LABEL_MISMATCH")
         cwd = (root / lane["cwd"]).resolve()
         if not cwd.is_relative_to(root) or not cwd.is_dir():
@@ -4036,6 +4036,7 @@ def run_accepted_v2(args):
               "accepted_ref": plan["accepted_ref"], "runner_labels": sorted(labels),
               "runner_identity_verified": False, "host_ref_provenance_verified": False,
               "checkout_git_boundary_checks_passed": workspace_verified,
+              "checkout_byte_attestation": False, "sandbox_provided": False,
               "selected_lane_ids": plan["selected_lane_ids"], "retained_lane_ids": plan["retained_lane_ids"],
               "pruned_lane_ids": [], "lane_receipts": rows, "stop_reason": stopped,
               "command_status": ("INCOMPLETE_OR_FAILED" if stopped else
