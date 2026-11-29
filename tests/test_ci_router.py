@@ -5131,5 +5131,86 @@ class MigrationCrosswalkTests(unittest.TestCase):
             self.assertIn("MIGRATION_REQUIRES_EXACT_COMMIT_SHA", result.stderr)
 
 
+
+class PythonReportAdapterTests(unittest.TestCase):
+    def test_generic_unittest_report_preserves_outcomes_and_rejects_stale_paths(self):
+        script = ROOT / "scripts/ci-python-junit.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            tests = project / "tests"
+            tests.mkdir(parents=True)
+            (project / "helper.py").write_text("VALUE = 1\n")
+            report_dir = root / "reports"
+            report_dir.mkdir()
+            report = report_dir / "junit.xml"
+            def invoke(*args, destination=report):
+                return subprocess.run([sys.executable, "-B", str(script), *args],
+                                      cwd=project, env=dict(os.environ, EG_CI_JUNIT_PATH=str(destination)),
+                                      capture_output=True, text=True)
+            (tests / "test_example.py").write_text(
+                "import unittest\nfrom helper import VALUE\n"
+                "class T(unittest.TestCase):\n def test_pass(self): self.assertEqual(VALUE, 1)\n")
+            p = invoke("unittest", "--pattern", "test_example.py")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            counts, _ = ci._junit_counts(report.read_text())
+            self.assertEqual(counts, {"tests": 1, "passed": 1, "failures": 0, "errors": 0, "skipped": 0})
+            original = report.read_bytes()
+            self.assertEqual(invoke("unittest", "--pattern", "test_example.py").returncode, 2)
+            self.assertEqual(report.read_bytes(), original)
+            report.unlink()
+            (tests / "test_example.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                " def test_pass(self): pass\n @unittest.skip('conditional')\n def test_skip(self): pass\n"
+                " def test_fail(self): self.fail('fixture')\n")
+            p = invoke("unittest", "--pattern", "test_example.py")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            counts, _ = ci._junit_counts(report.read_text())
+            self.assertEqual(counts, {"tests": 3, "passed": 1, "failures": 1, "errors": 0, "skipped": 1})
+            report.unlink()
+            self.assertEqual(invoke("unittest", "--pattern", "test_missing.py").returncode, 1)
+            self.assertEqual(ci._junit_counts(report.read_text())[0]["tests"], 0)
+            report.unlink()
+            for pattern in ("../test_*.py", "*", "test_?.py"):
+                self.assertEqual(invoke("unittest", "--pattern", pattern).returncode, 2)
+                self.assertFalse(report.exists())
+            self.assertEqual(invoke("unittest", "--pattern", "test_example.py",
+                                    destination=project / "junit.xml").returncode, 2)
+            self.assertFalse((project / "junit.xml").exists())
+
+    def test_pytest_adapter_bounded_argument_and_report_transport(self):
+        # Use a synthetic module to exercise the exact argv and report transport
+        # without adding pytest as a dependency of Governance self CI. Real
+        # pytest/plugin compatibility is a separate downstream acceptance.
+        script = ROOT / "scripts/ci-python-junit.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            tests = project / "tests"
+            tests.mkdir(parents=True)
+            (tests / "test_one.py").write_text("def test_one(): pass\n")
+            (project / "pytest.py").write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "args=sys.argv[1:]\nassert args[:3]==['-q','-p','no:cacheprovider']\n"
+                "assert args[3]=='--junitxml' and args[5:]==['--','tests/test_one.py']\n"
+                "Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"test_one\"/></testsuite>')\n")
+            report_dir = root / "reports"
+            report_dir.mkdir()
+            report = report_dir / "junit.xml"
+            def invoke(*files):
+                return subprocess.run([sys.executable, "-B", str(script), "pytest", *files],
+                                      cwd=project, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                      capture_output=True, text=True)
+            for files in (("tests/../test_one.py",), ("tests/test_missing.py",),
+                          ("tests/test_one.py", "tests/test_one.py"), ("--junitxml=other",)):
+                self.assertNotEqual(invoke(*files).returncode, 0)
+                self.assertFalse(report.exists())
+            p = invoke("tests/test_one.py")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
+            self.assertEqual(sorted(p.name for p in report_dir.iterdir()), ["junit.xml"])
+
+
+
 if __name__ == "__main__":
     unittest.main()
