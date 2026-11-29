@@ -2848,7 +2848,7 @@ class LightweightTargetPreviewTests(unittest.TestCase):
             with patch.object(ci, "_read_target_blob", side_effect=read):
                 p = ci.lightweight_target_preview(cfg, cls,
                     inventory + (["tests/package.json"] if nested_regular else []),
-                    Path("."), "b"*40",
+                    Path("."), "b"*40,
                     nonregular_paths=[] if nested_regular else ["tests/package.json"])
             self.assertTrue(all(x["status"] == "NODE_NESTED_PACKAGE_REQUIRES_ADAPTER_ROOT"
                                 and x["proposal"] is None for x in p["target_proposals"]))
