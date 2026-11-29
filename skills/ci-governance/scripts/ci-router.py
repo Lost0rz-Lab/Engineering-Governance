@@ -2735,8 +2735,11 @@ def _changed_head_lines(repo, base, head, path, old_raw, new_raw):
                 "--output-indicator-context= ", base, head, "--", path)
     changed, removed = [], 0
     previous_old, previous_new = 0, 0
+    old_lines = old_raw.split(b"\n")
+    new_lines = new_raw.split(b"\n")
     active = False
     remaining_old = remaining_new = 0
+    old_index = new_index = 0
     for line in patch.split(b"\n"):
         if line.startswith(b"@@"):
             if active and (remaining_old or remaining_new):
@@ -2756,11 +2759,18 @@ def _changed_head_lines(repo, base, head, path, old_raw, new_raw):
             previous_new = new_start + max(0, remaining_new - 1)
             changed.extend(range(new_start, new_start + remaining_new))
             removed += remaining_old
+            old_index, new_index = old_start - 1, new_start - 1
             active = True
         elif active:
             if line.startswith(b"+") and remaining_new:
+                if line[1:] != new_lines[new_index]:
+                    raise RouteError("LINE_DIFF_SOURCE_MISMATCH")
+                new_index += 1
                 remaining_new -= 1
             elif line.startswith(b"-") and remaining_old:
+                if line[1:] != old_lines[old_index]:
+                    raise RouteError("LINE_DIFF_SOURCE_MISMATCH")
+                old_index += 1
                 remaining_old -= 1
             elif line.startswith(b"\\ ") or (not line and not remaining_old and not remaining_new):
                 continue
@@ -2774,7 +2784,7 @@ def _changed_head_lines(repo, base, head, path, old_raw, new_raw):
 def _line_inventory(audit, repo, inventory, nonregular_paths):
     """Restrict evidence to current changed regular implementation/contract blobs."""
     base, head = audit["base"], audit["head"]
-    comparison = git(repo, "merge-base", base, head).decode("ascii").strip()
+    comparison = git(repo, "merge-base", "--all", base, head).decode("ascii").strip()
     if not SHA.fullmatch(comparison):
         raise RouteError("LINE_DIFF_BASE_INVALID")
     old_paths, old_special = tracked_entries(repo, comparison)
@@ -2835,6 +2845,15 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
     repeated = {lid for group in runtime["repeated_report_lane_groups"] for lid in group}
     eligible = {row["id"] for row in runtime["lane_reports"]
                 if row["status"] == "NONEMPTY_PASS_REPORTED" and row["id"] not in repeated}
+    initially_eligible = set(eligible)
+    # A reported pass cannot substitute for a missing or failed prerequisite.
+    while True:
+        blocked = {lane["id"] for lane in audit["lane_evidence"] if lane["id"] in eligible
+                   and not set(lane["requires"]) <= eligible}
+        if not blocked:
+            break
+        eligible -= blocked
+    prerequisite_blocked = initially_eligible - eligible
     if not isinstance(evidence["lane_coverage"], list) or len(evidence["lane_coverage"]) > 48:
         raise RouteError("LINE_LANE_REPORTS_INVALID")
     coverage, seen_lanes = {}, set()
@@ -2882,12 +2901,20 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
             declared = obligation["declared_lanes"]
             usable = sorted(lid for lid in declared if lid in eligible and (lid, path) in coverage)
             lane_rows = []
+            hit_lanes = {}
+            for lid in usable:
+                for number in lines:
+                    if coverage[lid, path].get(number, 0) > 0:
+                        hit_lanes.setdefault(number, []).append(lid)
             for lid in declared:
                 hits = coverage.get((lid, path))
-                lane_rows.append({"id": lid, "status": "RUNTIME_REPORT_NOT_ELIGIBLE" if lid not in eligible else
+                lane_rows.append({"id": lid, "status": "PREREQUISITE_REPORT_NOT_ELIGIBLE" if lid in prerequisite_blocked else
+                                  "RUNTIME_REPORT_NOT_ELIGIBLE" if lid not in eligible else
                                   "LINE_REPORT_MISSING" if hits is None else "LINE_REPORT_SUPPLIED",
                                   "reported_changed_hit_count": sum(hits.get(n, 0) > 0 for n in lines)
-                                  if hits is not None else None})
+                                  if hits is not None else None,
+                                  "unique_usable_hit_count": sum(ids == [lid] for ids in hit_lanes.values())
+                                  if lid in usable else None})
             hit, zero, missing = [], [], []
             for number in lines:
                 values = [coverage[lid, path][number] for lid in usable if number in coverage[lid, path]]
@@ -2896,6 +2923,7 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
                 "declared_lane_ids": declared, "usable_report_lane_ids": usable, "lane_reports": lane_rows,
                 "reported_hit_count": len(hit), "reported_zero_count": len(zero),
                 "missing_line_count": len(missing),
+                "overlapping_usable_hit_count": sum(len(ids) > 1 for ids in hit_lanes.values()),
                 "reported_zero_sample": zero[:32], "missing_line_sample": missing[:32],
                 "line_status": ("NO_DECLARED_LANES" if not declared else
                                 "NO_ELIGIBLE_LINE_REPORT" if not usable else
@@ -2905,6 +2933,7 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
             "comparison_base": comparison, "config_sha256": audit["config_sha256"],
             "audit_sha256": runtime["audit_sha256"], "runtime_audit": runtime,
             "source_inventory": sources, "line_obligations": obligations,
+            "prerequisite_blocked_lane_ids": sorted(prerequisite_blocked),
             "reported_line_entry_count": entry_count,
             "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED", "freshness_verified": False,
             "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
