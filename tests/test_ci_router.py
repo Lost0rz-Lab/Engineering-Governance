@@ -4274,5 +4274,153 @@ class RedundancyAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class AcceptedPlanTests(unittest.TestCase):
+    @staticmethod
+    def cfg(mode="lightweight"):
+        cfg = {"contract": ci.PREVIEW_CONTRACT, "mode": mode,
+               "documentation_paths": ["docs/**"]}
+        if mode == "lightweight":
+            cfg["adapter"] = "python-pytest"
+        else:
+            cfg["domains"] = [{"id": "worker", "paths": ["src/**"]}]
+        def lane(lid, tier, scope, paths, **extra):
+            row = {"id": lid, "tier": tier, "scope": scope, "paths": paths,
+                   "runner": ["ubuntu-latest"], "command": ["echo", lid], **extra}
+            if mode == "domain" and scope == "module":
+                row["domains"] = ["worker"]
+            return row
+        cfg["tests"] = [
+            lane("lint", "V0", "affected", ["src/**"]),
+            lane("unit", "V1", "module", ["src/**"], requires=["lint"]),
+            lane("integration", "V2", "module", ["src/**"], requires=["lint"], supersedes=["unit"]),
+            lane("full", "V3", "full", ["src/**"]),
+        ]
+        return cfg
+
+    def plan(self, cfg, paths, stage="ready", statuses=None):
+        events = {p: [{"status": (statuses or {}).get(p, "modified"), "git_status": "M"}] for p in paths}
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "c"*64, change_events=events)
+        return ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main",
+                                   ".github/ci-capabilities.json", stage=stage)
+
+    def test_both_modes_materialize_only_accepted_declared_lanes(self):
+        import hashlib
+        for mode in ("domain", "lightweight"):
+            cfg = self.cfg(mode)
+            p = self.plan(cfg, ["src/worker.py"])
+            self.assertEqual(p["contract"], ci.ACCEPTED_V2_PLAN)
+            self.assertEqual(p["plan_status"], "READY_FOR_HOST_REVIEW")
+            self.assertEqual(p["selected_lane_ids"], ["lint", "unit", "integration"])
+            self.assertEqual(p["selected_lane_ids"], p["retained_lane_ids"])
+            self.assertEqual(p["pruned_lane_ids"], [])
+            self.assertEqual([x["tier"] for x in p["lane_specs"]], ["V0", "V1", "V2"])
+            self.assertEqual([x["command"] for x in p["lane_specs"]], [["echo", x] for x in p["selected_lane_ids"]])
+            self.assertTrue(all(x["command_source"] == "ACCEPTED_CATALOG_DECLARATION" for x in p["lane_specs"]))
+            self.assertFalse(p["execution_allowed"])
+            self.assertFalse(p["static_candidates_executable"])
+            self.assertFalse(p["tested_checkout_verified"])
+            self.assertFalse(p["host_ref_provenance_verified"])
+            self.assertEqual(p["test_status"], "NOT_RUN")
+            self.assertTrue(p["review_required"])
+            self.assertEqual(p["execution_authority"], "NONE")
+            digest = p.pop("plan_sha256")
+            self.assertEqual(digest, hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":"),
+                                                             ensure_ascii=True).encode("ascii")).hexdigest())
+
+    def test_gaps_block_all_specs_and_no_implicit_full(self):
+        cfg = self.cfg()
+        p = self.plan(cfg, ["src/worker.py", "unknown.bin"])
+        self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(p["lane_specs"], [])
+        self.assertIn("ACCEPTED_PLAN_UNRESOLVED_CHANGE", [x["code"] for x in p["mapping_issues"]])
+        p = self.plan(cfg, ["src/worker.py"], statuses={"src/worker.py": "unknown"})
+        self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(p["lane_specs"], [])
+        cfg["tests"] = [cfg["tests"][-1]]
+        p = self.plan(cfg, ["src/worker.py"])
+        self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(p["selected_lane_ids"], [])
+        cfg["tests"] = []
+        p = self.plan(cfg, ["src/worker.py"])
+        self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertFalse(p["static_candidates_executable"])
+        for paths in ([], ["docs/guide.md"]):
+            p = self.plan(cfg, paths)
+            self.assertEqual(p["plan_status"], "NO_SELECTED_LANES")
+            self.assertEqual(p["test_status"], "NOT_RUN")
+
+    def test_stage_prerequisite_and_legacy_isolation(self):
+        cfg = self.cfg()
+        cfg["tests"][0]["stages"] = ["ready"]
+        p = self.plan(cfg, ["src/worker.py"], stage="milestone")
+        self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(p["lane_specs"], [])
+        self.assertIn("PREREQUISITE_BLOCKED", [x["code"] for x in p["mapping_issues"]])
+        with self.assertRaises(ci.RouteError):
+            self.plan(cfg, ["src/worker.py"], stage="release")
+        with self.assertRaises(ci.RouteError):
+            ci.validate(cfg)
+        with self.assertRaises(ci.RouteError):
+            self.plan(catalog(), ["src/worker.py"])
+
+    def test_cli_uses_accepted_default_catalog_and_never_runs_recipes(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            path = repo / ".github/ci-capabilities.json"
+            cfg = self.cfg()
+            cfg["tests"][1]["command"] = ["python3", "-c", "open('EXECUTED','w').close()"]
+            path.write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "src/worker.py").write_text("x=1\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            (repo / "src/worker.py").write_text("x=2\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            def invoke(*flags, mode="accepted-plan"):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--head", head, *flags], capture_output=True, text=True)
+            path.write_text("dirty invalid JSON")
+            proc = invoke("--trusted-ref", "auto")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["base"], base)
+            self.assertEqual(p["config_ref"], base)
+            self.assertEqual(p["head"], head)
+            self.assertEqual(p["plan_status"], "READY_FOR_HOST_REVIEW")
+            self.assertEqual(p["lane_specs"][1]["command"], cfg["tests"][1]["command"])
+            self.assertFalse((repo / "EXECUTED").exists())
+            for flags in ([], ["--trusted-ref", "refs/remotes/origin/other"],
+                          ["--trusted-ref", "auto", "--base", head],
+                          ["--trusted-ref", "auto", "--config-ref", head],
+                          ["--trusted-ref", "auto", "--default-branch", "other"],
+                          ["--trusted-ref", "auto", "--config-source", "head"],
+                          ["--trusted-ref", "auto", "--config-source", "file"],
+                          ["--trusted-ref", "auto", "--worktree"],
+                          ["--trusted-ref", "auto", "--source-trust", "fork"],
+                          ["--trusted-ref", "auto", "--stage", "draft"],
+                          ["--trusted-ref", "auto", "--output", d+"/out"],
+                          ["--trusted-ref", "auto", "--github-output", d+"/out"]):
+                self.assertEqual(invoke(*flags).returncode, 2, flags)
+            self.assertFalse((repo / "out").exists())
+            cfg["tests"][1]["command"] = ["echo", "unaccepted"]
+            path.write_text(json.dumps(cfg))
+            git("commit", "-qam", "catalog change")
+            head = git("rev-parse", "HEAD")
+            proc = invoke("--trusted-ref", "auto")
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW", proc.stderr)
+            self.assertFalse((repo / "EXECUTED").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
