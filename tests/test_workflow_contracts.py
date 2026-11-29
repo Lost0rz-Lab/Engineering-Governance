@@ -310,6 +310,7 @@ class WorkflowContractTests(unittest.TestCase):
             "${{ job.workflow_file_path }}",
             "steps.router_ref.outputs.ref",
             "steps.router_ref.outputs.sha",
+            "repository: ${{ steps.router_ref.outputs.repository }}",
             "git -C governance rev-parse HEAD",
         ):
             with self.subTest(value=value):
@@ -324,6 +325,10 @@ class WorkflowContractTests(unittest.TestCase):
         marketplace = json.loads(
             (ROOT / ".agents/plugins/marketplace.json").read_text(encoding="utf-8")
         )
+        self.assertEqual(marketplace["plugins"][0]["source"]["url"],
+                         "https://github.com/Lost0rz-Lab/Engineering-Governance.git")
+        self.assertEqual(json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["repository"],
+                         "https://github.com/Lost0rz-Lab/Engineering-Governance")
         pinned_ref = marketplace["plugins"][0]["source"]["ref"]
         self.assertRegex(pinned_ref, r"^[0-9a-f]{40}$")
         if (ROOT / ".git").exists():
@@ -388,7 +393,9 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertEqual(
                         output_path.read_text(encoding="utf-8").splitlines(),
-                        [f"ref={expected_ref}", f"sha={sha}"],
+                        [f"ref={expected_ref}",
+                         f"repository={'Lost0rz-Lab' if repo.lower().startswith('lost0rz-lab/') else 'Lost0rz'}/Engineering-Governance",
+                         f"sha={sha}"],
                     )
                 else:
                     self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -404,6 +411,23 @@ class WorkflowContractTests(unittest.TestCase):
         )
         run_case(f"{prefix}@v0.11.1", expected_ref="v0.11.1")
         run_case(f"{prefix}@{workflow_sha}", expected_ref=workflow_sha)
+        new_repo = "Lost0rz-Lab/Engineering-Governance"
+        new_prefix = f"{new_repo}/{workflow_path}"
+        for ref in ("refs/tags/v0.11.2", "v0.11.2", workflow_sha):
+            run_case(f"{new_prefix}@{ref}", repo=new_repo,
+                     expected_ref=ref.removeprefix("refs/tags/"))
+        run_case(f"{new_prefix.lower()}@v0.11.2",
+                 repo=new_repo.lower(), expected_ref="v0.11.2")
+        # Independently allowed identities must still match each other.
+        run_case(f"{prefix}@v0.11.2", repo=new_repo)
+        run_case(f"{new_prefix}@v0.11.2", repo=workflow_repo)
+        for bad_repo in ("Lost0rz-Lab-evil/Engineering-Governance",
+                         "Lost0rz-Lab/Engineering-Governance-copy",
+                         "evil/Engineering-Governance"):
+            run_case(f"{bad_repo}/{workflow_path}@v0.11.2", repo=bad_repo)
+        for ref in ("refs/heads/main", "refs/pull/1/merge", "refs/tags/latest", "v0.11.2-rc1", "b" * 40):
+            run_case(f"{new_prefix}@{ref}", repo=new_repo)
+        run_case(f"{new_prefix}@v0.11.2", repo=new_repo, path=".github/workflows/other.yml")
 
         for ref in (
             f"{prefix}@refs/heads/main",

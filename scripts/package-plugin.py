@@ -121,7 +121,7 @@ def build_manifests(original: dict) -> tuple[dict, dict]:
         "name": original["name"],
         "version": version,
         "description": original["description"],
-        "repository": original.get("repository", "https://github.com/Lost0rz/Engineering-Governance"),
+        "repository": original.get("repository", "https://github.com/Lost0rz-Lab/Engineering-Governance"),
         "license": original.get("license", "MIT"),
     }
     return codex_manifest, claude_manifest
