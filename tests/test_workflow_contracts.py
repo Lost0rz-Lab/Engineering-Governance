@@ -318,6 +318,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("vars.EG_SELF_READY_ENGINE != ''", select)
         self.assertIn("choose_v1 control_change", select)
         self.assertIn("choose_v1 accepted_control_pin_update_required", select)
+        self.assertIn("choose_v1 test_inventory_change", select)
         self.assertIn('git rev-list --parents -n 1 HEAD', select)
         self.assertIn("PIN: e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3", select)
         self.assertIn("name: Python governance contracts", v1)
@@ -337,6 +338,14 @@ class WorkflowContractTests(unittest.TestCase):
         script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
         cases = (
             ("ordinary", "README.md", False, {}, "v2"),
+            ("existing_suite", "tests/test_ci_router.py", False, {}, "v2"),
+            ("new_suite", "tests/test_new.py", False, {}, "v1"),
+            ("nested_suite", "tests/nested/test_new.py", False, {}, "v1"),
+            ("new_helper", "tests/helper.py", False, {}, "v1"),
+            ("deleted_suite", "tests/test_ci_router.py", False, {}, "v1"),
+            ("renamed_suite", "tests/test_ci_router.py", False, {}, "v1"),
+            ("accepted_extra", "README.md", False, {}, "v1"),
+            ("accepted_extra_removed", "tests/test_extra.py", False, {}, "v1"),
             ("control", ".github/ci-capabilities.json", False, {}, "v1"),
             ("host", "skills/ci-governance/scripts/ci-host-shadow.py", False, {}, "v1"),
             ("workflow", ".github/workflows/governance-contract-checks.yml", False, {}, "v1"),
@@ -365,6 +374,9 @@ class WorkflowContractTests(unittest.TestCase):
                 git("config", "commit.gpgsign", "false")
                 write("README.md", "base\n")
                 write("skills/ci-governance/scripts/ci-router.py", "base\n")
+                for name in ("routing_golden_cases.json", "test_ci_router.py",
+                             "test_plugin_packaging.py", "test_workflow_contracts.py"):
+                    write("tests/" + name, "base\n")
                 git("add", ".")
                 git("commit", "-qm", "pin")
                 pin = git("rev-parse", "HEAD")
@@ -372,10 +384,19 @@ class WorkflowContractTests(unittest.TestCase):
                     write("skills/ci-governance/scripts/ci-router.py", "accepted drift\n")
                     git("add", ".")
                     git("commit", "-qm", "accepted control drift")
+                if label in ("accepted_extra", "accepted_extra_removed"):
+                    write("tests/test_extra.py", "accepted extra\n")
+                    git("add", ".")
+                    git("commit", "-qm", "accepted inventory change")
                 base = git("rev-parse", "HEAD")
                 git("update-ref", "refs/remotes/origin/main", base)
                 git("checkout", "-qb", "candidate")
-                write(path, "candidate\n")
+                if label in ("deleted_suite", "accepted_extra_removed"):
+                    (project / path).unlink()
+                elif label == "renamed_suite":
+                    (project / path).rename(project / "tests/test_renamed.py")
+                else:
+                    write(path, "candidate\n")
                 git("add", ".")
                 git("commit", "-qm", "candidate")
                 head = git("rev-parse", "HEAD")
@@ -395,6 +416,9 @@ class WorkflowContractTests(unittest.TestCase):
                 else:
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertEqual(output.read_text().splitlines(), ["engine=" + expected])
+                    if label in ("new_suite", "nested_suite", "new_helper", "deleted_suite",
+                                 "renamed_suite", "accepted_extra", "accepted_extra_removed"):
+                        self.assertIn("V1_SELECTED_BEFORE_EXECUTION: test_inventory_change", proc.stdout)
 
     def test_ready_engine_result_rejects_skip_failure_and_ambiguous_execution(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
