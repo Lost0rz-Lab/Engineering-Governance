@@ -5227,7 +5227,9 @@ class PythonReportAdapterTests(unittest.TestCase):
                 "import sys\nfrom pathlib import Path\n"
                 "args=sys.argv[1:]\n"
                 "assert args[:3]==['-q','-p','no:cacheprovider']\n"
-                "assert args[5:]==['--','tests/test_bridge.py','tests/test_remotion.py','tests/test_remotion_bridge.py']\n"
+                "expected=['tests/test_bridge.py','tests/test_remotion.py','tests/test_remotion_bridge.py']\n"
+                "if Path('tests/test_new_bridge.py').is_file(): expected.append('tests/test_new_bridge.py')\n"
+                "assert args[5:]==['--',*sorted(expected)]\n"
                 "Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"one\"/></testsuite>')\n")
             def git(*args):
                 subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
@@ -5241,13 +5243,17 @@ class PythonReportAdapterTests(unittest.TestCase):
             report = reports / "junit.xml"
             groups = ("--group", "test_*remotion*.py", "--group", "test_*bridge*.py",
                       "--validate-json-examples")
-            def invoke(*args):
-                return subprocess.run([sys.executable, "-B", str(script), "pytest-groups", "--accepted-base", accepted, *args],
+            def invoke(*args, base=accepted):
+                return subprocess.run([sys.executable, "-B", str(script), "pytest-groups",
+                                       "--accepted-base", base, *args],
                                       cwd=project, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
                                       capture_output=True, text=True)
             for args in (("--group", "../test_*.py"), ("--group", "test_*absent*.py"),
                          ("--group", "test_*bridge*.py", "--group", "test_*bridge*.py")):
                 self.assertNotEqual(invoke(*args).returncode, 0)
+                self.assertFalse(report.exists())
+            for bad_base in ("HEAD", "0" * 40):
+                self.assertEqual(invoke(*groups, base=bad_base).returncode, 2)
                 self.assertFalse(report.exists())
             extra = tests / "test_untracked_bridge.py"
             extra.write_text("pass")
@@ -5271,6 +5277,15 @@ class PythonReportAdapterTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
             self.assertEqual(sorted(p.name for p in reports.iterdir()), ["junit.xml"])
+            report.unlink()
+            (tests / "test_new_bridge.py").write_text("def test_new(): pass\n")
+            git("add", "tests/test_new_bridge.py")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "add matching candidate test")
+            p = invoke(*groups)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("tests/test_new_bridge.py", p.stderr)
+            self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
             report.unlink()
             git("rm", "tests/test_bridge.py")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
