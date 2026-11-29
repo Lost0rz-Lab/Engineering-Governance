@@ -429,6 +429,77 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn("EG_RUNNER_TRUST_AUTHORIZED" if accepted else "EG_RUNNER_TRUST_DENIED",
                                   proc.stdout if accepted else proc.stderr)
 
+    def test_runner_trust_shadow_cannot_emit_mac_authority(self):
+        spec = importlib.util.spec_from_file_location(
+            "eg_runner_trust_shadow", ROOT / "scripts/ci-runner-trust.py")
+        trust = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trust)
+        sha = "c" * 40
+        repo = "Lost0rz-Lab/VideoWorkflowLab"
+        env = dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                   GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="1456302039",
+                   GITHUB_REF="refs/heads/main",
+                   GITHUB_WORKFLOW_REF=repo + "/.github/workflows/vwl-runner-trust-shadow.yml@refs/heads/main",
+                   GITHUB_ACTOR="Lost0rz", GITHUB_ACTOR_ID="123608299",
+                   GITHUB_TRIGGERING_ACTOR="Lost0rz", GITHUB_RUN_ATTEMPT="1",
+                   GITHUB_SHA=sha, GITHUB_WORKFLOW_SHA=sha)
+        event = {
+            "repository": {"full_name": repo, "id": 1456302039,
+                           "default_branch": "main"},
+            "sender": {"login": "Lost0rz", "id": 123608299},
+            "ref": "main", "inputs": {"expected_sha": sha},
+        }
+        self.assertIsNone(trust.check_shadow(env, event))
+        with self.assertRaisesRegex(ValueError, "TRUST_TARGET_NOT_ENABLED"):
+            trust.authorize(env, event)
+        for key, value in (
+            ("GITHUB_REPOSITORY_ID", "1407289329"),
+            ("GITHUB_REPOSITORY_ID", "999"),
+            ("GITHUB_REPOSITORY", "fork/VideoWorkflowLab"),
+            ("GITHUB_WORKFLOW_REF", repo + "/.github/workflows/other.yml@refs/heads/main"),
+            ("GITHUB_WORKFLOW_REF", repo + "/.github/workflows/vwl-runner-trust-shadow.yml@refs/heads/candidate"),
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_NAME", "pull_request_target"),
+            ("GITHUB_EVENT_NAME", "workflow_call"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("GITHUB_ACTOR_ID", "1"),
+            ("GITHUB_TRIGGERING_ACTOR", "contributor"),
+            ("GITHUB_WORKFLOW_SHA", "d" * 40),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError):
+                    trust.check_shadow(dict(env, **{key: value}), event)
+        for key, value in (
+            ("repository", dict(event["repository"], id=1407289329)),
+            ("sender", dict(event["sender"], id=1)),
+            ("inputs", {"expected_sha": "d" * 40}),
+            ("ref", "refs/heads/candidate"),
+        ):
+            with self.subTest(event_key=key, value=value):
+                with self.assertRaises(ValueError):
+                    trust.check_shadow(env, dict(event, **{key: value}))
+        with tempfile.TemporaryDirectory() as d:
+            event_path = Path(d) / "event.json"
+            output = Path(d) / "output"
+            env.update(GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
+            script = ROOT / "scripts/ci-runner-trust.py"
+            for args, payload, code in (
+                (["--shadow"], event, 0),
+                ([], event, 1),
+                (["--shadow", "--execute"], event, 1),
+                (["--shadow"], dict(event, inputs={}), 1),
+            ):
+                with self.subTest(args=args, code=code):
+                    event_path.write_text(json.dumps(payload), encoding="utf-8")
+                    output.write_text("", encoding="utf-8")
+                    proc = subprocess.run([sys.executable, "-I", "-B", str(script), *args],
+                                          env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, code, proc.stderr)
+                    self.assertEqual(output.read_text(encoding="utf-8"), "")
+                    self.assertNotIn("EG_RUNNER_TRUST_AUTHORIZED", proc.stdout)
+                    if code == 0:
+                        self.assertIn("EXECUTION_NOT_AUTHORIZED", proc.stdout)
+
     def test_v2_shadow_does_not_impersonate_required_ready_check(self):
         workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")
         self.assertIn("on:\n  workflow_call:", workflow)
