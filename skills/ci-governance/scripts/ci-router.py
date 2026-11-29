@@ -3830,24 +3830,24 @@ def _resolve_default_remote_ref(repo, default_branch=""):
     raise RouteError("DEFAULT_BRANCH_UNKNOWN_USE_DEFAULT_BRANCH")
 
 
-def accepted_v2_plan(config, classification, plan, accepted_ref, config_path):
+def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready"):
     """Materialize only accepted, explicitly declared lane recipes.
 
-    This is a host-review plan, not an execution token. The caller must obtain
-    classification and selection from the same accepted catalog and Git refs.
+    This is a host-review plan, not an execution token. Recompute selection
+    rather than accepting caller-supplied lane IDs or a preview report.
     """
     validate_preview_catalog(config)
     if (config.get("contract") != PREVIEW_CONTRACT
             or classification.get("contract") != PREVIEW_REPORT
             or classification.get("catalog_contract") != PREVIEW_CONTRACT
             or classification.get("mode") != config["mode"]
-            or plan.get("contract") != (DOMAIN_PLAN_PREVIEW if config["mode"] == "domain"
-                                        else LIGHTWEIGHT_PLAN_PREVIEW)
-            or any(plan.get(key) != classification.get(key) for key in
-                   ("base", "head", "config_sha256", "mode", "changes"))
-            or plan.get("scope") != "affected" or plan.get("source_trust") != "internal"
-            or plan.get("stage") not in ("ready", "milestone")):
+            or classification.get("worktree_included")
+            or not SHA.fullmatch(classification.get("base", ""))
+            or not SHA.fullmatch(classification.get("head", ""))
+            or stage not in ("ready", "milestone")):
         raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
+    plan = _affected_plan_preview(config, classification, stage=stage, scope="affected",
+                                  source_trust="internal")
     selected = [row["id"] for row in plan["selected"]]
     by_id = {lane["id"]: lane for lane in config.get("tests", [])}
     seen = set()
@@ -3872,7 +3872,7 @@ def accepted_v2_plan(config, classification, plan, accepted_ref, config_path):
     for row in plan["path_impacts"]:
         if row["unresolved"] or "unknown" in row["statuses"]:
             issues.append({"code": "ACCEPTED_PLAN_UNRESOLVED_CHANGE", "path": row["path"]})
-        if not row["documentation_candidate"] and not row["matched_lanes"]:
+        if not row["documentation_candidate"] and not row.get("matched_lanes", []):
             issues.append({"code": "ACCEPTED_PLAN_NO_MATCHED_LANE", "path": row["path"]})
     if not selected and any(not row["documentation_candidate"] for row in plan["path_impacts"]):
         issues.append({"code": "ACCEPTED_PLAN_NO_SELECTED_LANES"})
@@ -3931,9 +3931,9 @@ def run_accepted_v2_plan(args):
         if args.config_path not in tracked or args.config_path in special:
             raise RouteError("ACCEPTED_PLAN_REQUIRES_REGULAR_CATALOG")
     config, digest = read_catalog(repo, base, args.config_path, "base")
+    validate_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
-    validate_preview_catalog(config)
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
     changed = changes(repo, base, head)
     if head_digest != digest or args.config_path in changed:
@@ -3945,9 +3945,7 @@ def run_accepted_v2_plan(args):
         change_events=preview_change_events(repo, base, head, changed))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
-    plan = _affected_plan_preview(config, cls, stage=args.stage, scope="affected",
-                                  source_trust="internal")
-    return accepted_v2_plan(config, cls, plan, accepted_ref, args.config_path)
+    return accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
 
 
 def main():
