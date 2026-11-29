@@ -2074,6 +2074,8 @@ def _shell_target_recipe(relative, raw, config, selected, all_paths, root):
     Never interpret shell source or Bats declarations, or forward arbitrary
     lane commands, wrappers, setup steps, or flags.
     """
+    if set(config.get("adapter_options", {})) - {"root"}:
+        raise RouteError("SHELL_ADAPTER_OPTIONS_REQUIRE_REVIEW")
     if relative.endswith(".bats"):
         interpreters = {"bats": (b"#!/usr/bin/env bats", b"#!/usr/bin/bats", b"#!/bin/bats")}
     elif relative.endswith(".sh"):
@@ -2096,7 +2098,12 @@ def _shell_target_recipe(relative, raw, config, selected, all_paths, root):
                 or lane.get("setup") or lane.get("requires")):
             continue
         for runner in interpreters:
-            if lane["command"] in ([runner, relative], [runner, "./" + relative]):
+            # A bare basename can be resolved via PATH by some interpreters.
+            # Accept it only with an explicit directory component.
+            allowed = [[runner, "./" + relative]]
+            if "/" in relative:
+                allowed.append([runner, relative])
+            if lane["command"] in allowed:
                 matching.append((lane["id"], runner))
     if not matching:
         raise RouteError("SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED")
