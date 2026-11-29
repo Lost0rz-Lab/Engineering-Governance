@@ -4529,6 +4529,8 @@ class AcceptedRunTests(unittest.TestCase):
                     xml = '<testsuite><testcase name="skip"><skipped/></testcase></testsuite>'
                 elif lid == "unit" and behavior == "junit-partial":
                     xml = '<testsuite><testcase name="pass"/><testcase name="skip"><skipped/></testcase></testsuite>'
+                elif lid == "unit" and behavior == "junit-policy":
+                    xml = '<testsuite><testcase name="pass"/><testcase classname="C" name="optional"><skipped type="pytest.skip"/></testcase></testsuite>'
                 elif lid == "unit" and behavior == "junit-zero":
                     xml = '<testsuite tests="0"/>'
                 elif lid == "unit" and behavior == "junit-conflict":
@@ -4555,6 +4557,10 @@ class AcceptedRunTests(unittest.TestCase):
             cfg["tests"][1]["command"] = [sys.executable, "-c",
                 "from pathlib import Path; Path('vendor/dependency/hidden').write_text('dirty')"]
         (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+        if behavior == "junit-policy":
+            (root / ".github/ci-skip-policy.json").write_text(json.dumps({
+                "contract": "EG_SKIP_POLICY_V1", "lane_id": "unit", "rules": [
+                    {"classname": "C", "name": "optional", "condition": "runtime-unavailable"}]}))
         (root / ".gitignore").write_text("ignored/\n")
         (root / "src/worker.py").write_text("x=1\n")
         if gitlink:
@@ -4777,6 +4783,57 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(result["test_validity"], "UNVERIFIED")
                 self.assertTrue(result["review_required"])
 
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_accepted_skip_review_is_bound_to_report_but_cannot_pass_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            git, invoke, run, plan, _ = self.fixture(root, behavior="junit-policy")
+            path = root / ".github/ci-skip-policy.json"
+            digest = ci.hashlib.sha256(path.read_bytes()).hexdigest()
+            flags = ("--collect-junit", "--skip-policy-preview-digest", digest,
+                     "--skip-policy-condition", "runtime-unavailable=true")
+            strict = run("--collect-junit")
+            self.assertEqual(strict.returncode, 1, strict.stderr)
+            self.assertNotIn("skip_policy_preview", strict.stdout)
+            p = run(*flags)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            receipt = json.loads(p.stdout)
+            self.assertEqual(receipt["plan_sha256"], plan["plan_sha256"])
+            self.assertEqual(receipt["stop_reason"], "LANE_TEST_REPORT_REVIEW_REQUIRED")
+            row = receipt["lane_receipts"][1]
+            report = row["test_report"]
+            preview = report["skip_policy_preview"]
+            self.assertEqual(report["status"], "PARTIAL_SKIP_REPORTED")
+            self.assertEqual(preview["status"], "PARTIAL_SKIP_POLICY_MATCH_REPORTED")
+            self.assertEqual(preview["accepted_ref"], plan["base"])
+            self.assertEqual(preview["accepted_policy_blob_sha256"], digest)
+            self.assertEqual(preview["report_sha256"], report["report_sha256"])
+            self.assertEqual(preview["command_exit_code"], row["command_exit_code"])
+            self.assertFalse(preview["host_context_verified"])
+            self.assertEqual(receipt["lane_receipts"][2]["status"], "NOT_RUN")
+            self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
+            for bad in (
+                ("--collect-junit", "--skip-policy-preview-digest", "0" * 64,
+                 "--skip-policy-condition", "runtime-unavailable=true"),
+                ("--collect-junit", "--skip-policy-preview-digest", digest),
+                flags + ("--skip-policy-condition", "runtime-unavailable=false"),
+                flags[1:],
+            ):
+                rejected = run(*bad)
+                self.assertNotEqual(rejected.returncode, 0, rejected.stderr)
+                self.assertNotIn("lane_receipts", rejected.stdout)
+            self.assertNotEqual(invoke("accepted-plan", *flags).returncode, 0)
+            denied = run(*flags[:-1], "runtime-unavailable=false")
+            self.assertEqual(denied.returncode, 1, denied.stderr)
+            self.assertEqual(json.loads(denied.stdout)["lane_receipts"][1]["test_report"]
+                             ["skip_policy_preview"]["status"], "SKIP_POLICY_REVIEW_REQUIRED")
+            path.write_text(path.read_text() + "\n")
+            git("add", ".github/ci-skip-policy.json")
+            git("commit", "-qm", "candidate changes accepted policy")
+            changed = dict(plan, head=git("rev-parse", "HEAD"))
+            with self.assertRaisesRegex(ci.RouteError, "SKIP_POLICY_CHANGE_REQUIRES_REVIEW"):
+                ci._load_skip_policy_review(root, changed, digest, ["runtime-unavailable=true"])
 
     def test_shadow_success_requires_per_lane_report_consistency(self):
         import copy
