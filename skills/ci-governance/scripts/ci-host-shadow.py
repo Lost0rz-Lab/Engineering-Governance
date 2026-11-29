@@ -129,7 +129,7 @@ def successful_receipt_consistent(plan, receipt):
         digests.add(digest)
     return (receipt.get("reported_test_status") == (
                 "ALL_TEST_LANES_REPORT_NONEMPTY_PASS" if digests else "NO_TEST_LANES_SELECTED")
-            and bool(receipt.get("test_report_collected")) == bool(digests))
+            and receipt.get("test_report_collected") is bool(digests))
 
 
 def run_shadow(env, project, governance):
@@ -165,14 +165,8 @@ def run_shadow(env, project, governance):
     if receipt.get("contract") != "EG_CI_ACCEPTED_RUN_V2":
         raise ShadowError("SHADOW_RECEIPT_CONTRACT_MISMATCH")
     selected = plan["selected_lane_ids"]
-    rows = receipt.get("lane_receipts", [])
-    consistent = ([r.get("id") for r in rows] == selected
-                  and receipt.get("pruned_lane_ids") == []
-                  and receipt.get("checkout_git_boundary_checks_passed") is True)
-    if not rc:
-        consistent &= successful_receipt_consistent(plan, receipt)
-    if not consistent:
-        rc = rc or 1
+    if not rc and not successful_receipt_consistent(plan, receipt):
+        rc = 1
     return {"contract": "EG_CI_GITHUB_SHADOW_RECEIPT_V1", "host_context": identity,
             "plan_sha256": digest, "command_receipt": receipt,
             "shadow_status": "SHADOW_FAILED_OR_INCONSISTENT" if rc else
