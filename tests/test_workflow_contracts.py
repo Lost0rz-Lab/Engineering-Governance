@@ -133,7 +133,7 @@ class WorkflowContractTests(unittest.TestCase):
             for p in (ROOT / "skills/ci-governance/scripts").iterdir()
             if p.name not in ("__pycache__", ".DS_Store") and not p.name.endswith((".pyc", ".pyo"))
         )
-        self.assertEqual(scripts, ["ci-router.py"])
+        self.assertEqual(scripts, ["ci-host-shadow.py", "ci-router.py"])
 
     def test_no_self_granted_writer_permission(self):
         p = json.loads(
