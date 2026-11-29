@@ -2415,7 +2415,7 @@ class LightweightFoundationTests(unittest.TestCase):
 
     def test_adapter_candidates_root_and_ambiguity(self):
         for adapter, source, matches in (
-            ("python-unittest", "pkg/src/worker.py", ["pkg/tests/test_worker.py", "pkg/tests/worker_test.py"]),
+            ("python-unittest", "pkg/src/worker.py", ["pkg/tests/test_worker.py", "pkg/other/tests/test_worker.py"]),
             ("node", "pkg/src/worker.ts", ["pkg/tests/worker.test.ts", "pkg/tests/worker.spec.ts"]),
             ("swift-xcode", "pkg/Sources/Window.swift", ["pkg/AppTests/WindowTests.swift", "pkg/Tests/WindowTests.swift"]),
             ("swift-package", "pkg/Sources/Window.swift", ["pkg/Tests/WindowTests.swift", "pkg/OtherTests/WindowTests.swift"]),
@@ -2427,6 +2427,15 @@ class LightweightFoundationTests(unittest.TestCase):
             self.assertEqual(p["test_candidates"][0]["status"], "AMBIGUOUS_TEST_CANDIDATES", adapter)
             self.assertEqual(p["test_candidates"][0]["candidate_files"], sorted(matches), adapter)
             self.assertEqual(p["selected"], [])
+
+    def test_candidate_helpers_and_duplicate_source_names_are_not_proof(self):
+        p = self.plan(["src/app.py"], ["src/app.py", "tests/app.py"])
+        self.assertEqual(p["test_candidates"][0]["status"], "TEST_MAPPING_REQUIRED")
+        p = self.plan(["src/app.py"], ["src/app.py", "other/app.py", "tests/test_app.py"])
+        item = p["test_candidates"][0]
+        self.assertEqual(item["status"], "AMBIGUOUS_SOURCE_CANDIDATES")
+        self.assertEqual(item["other_source_candidates"], ["other/app.py"])
+        self.assertFalse(item["coverage_proven"])
 
     def test_filter_exclusion_order_and_unknown_status(self):
         record = {"path": ".github/workflows/ci.yml", "statuses": ["modified"]}
@@ -2471,11 +2480,15 @@ class LightweightFoundationTests(unittest.TestCase):
             candidates = {x["path"]: x for x in out["test_candidates"]}
             self.assertEqual(candidates["src/new.py"]["candidate_files"], ["tests/test_new.py"])
             (repo / "src/local.py").write_text("x = 2\n")
+            (repo / "src/old.py").write_text("x = 3\n")
             p = invoke("lightweight-plan", "--worktree")
             self.assertEqual(p.returncode, 0, p.stderr)
             local = next(x for x in json.loads(p.stdout)["changes"] if x["path"] == "src/local.py")
             self.assertEqual(local["statuses"], ["added"])
             self.assertEqual(local["change_events"][0]["git_status"], "UNTRACKED")
+            old = next(x for x in json.loads(p.stdout)["changes"] if x["path"] == "src/old.py")
+            self.assertEqual(old["statuses"], ["added", "deleted"])
+            self.assertFalse(old["removed"])
             for mode, flags in (("lightweight-plan", ["--output", str(repo / "out")]),
                                 ("lightweight-plan", ["--github-output", str(repo / "out")]),
                                 ("lightweight-plan", ["--preview-scope", "domain"]),

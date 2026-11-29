@@ -605,9 +605,18 @@ def preview_change_events(repo, base, head, changed, include_worktree=False):
         else:
             add(names[0], {"A": "added", "M": "modified", "D": "deleted", "T": "type_changed"}
                 .get(code, "unknown"), raw)
-    for path in changed:
-        if path not in events:
-            add(path, "added" if include_worktree else "unknown", "UNTRACKED" if include_worktree else "UNKNOWN")
+    if include_worktree:
+        raw = git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+        try:
+            untracked = [p.decode("utf-8", "strict") for p in raw.split(b"\0") if p]
+        except UnicodeError as exc:
+            raise RouteError("INVALID_PATH_ENCODING") from exc
+        if any(not safe_path(path) for path in untracked):
+            raise RouteError("UNSAFE_UNTRACKED_PATH")
+        for path in untracked:
+            add(path, "added", "UNTRACKED")
+    if set(events) != set(changed):
+        raise RouteError("PREVIEW_CHANGESET_MISMATCH")
     return events
 
 
@@ -933,7 +942,7 @@ def _domain_preview_stages(lane):
 
 def domain_plan_preview(config, classification, *, stage="ready", scope="affected",
                         domain="", focused="", source_trust="internal"):
-    if config.get("mode") != "domain":
+    if not isinstance(config, dict) or config.get("mode") != "domain":
         raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
     return _affected_plan_preview(config, classification, stage=stage, scope=scope,
                                   domain=domain, focused=focused, source_trust=source_trust)
@@ -1214,7 +1223,19 @@ def lightweight_test_candidates(config, classification, inventory):
     def test_file(path):
         name = path.rsplit("/", 1)[-1]
         kind, _ = _preview_builtin_kind(path, name.lower(), path.lower().split("/"))
-        return (inside(path) and name.lower().endswith(suffixes) and kind == "TEST_ONLY")
+        if not (inside(path) and name.lower().endswith(suffixes) and kind == "TEST_ONLY"):
+            return False
+        stem = Path(path).stem
+        if adapter == "python-pytest":
+            return stem.startswith("test_") or stem.endswith("_test")
+        if adapter == "python-unittest":
+            return stem.startswith("test")  # filename convention only, not discovery proof
+        if adapter == "node":
+            return (stem.endswith((".test", ".spec")) or "__tests__" in path.split("/")[:-1]
+                    or stem.startswith("test-"))
+        if adapter.startswith("swift-"):
+            return stem.endswith(("Tests", "Test"))
+        return stem.startswith("test_") or stem.endswith("_test")
     def key(path):
         stem = Path(path).stem
         if adapter.startswith("python-"):
@@ -1226,12 +1247,21 @@ def lightweight_test_candidates(config, classification, inventory):
             return stem.removesuffix("Tests").removesuffix("Test")
         return stem.removeprefix("test_").removesuffix("_test")
     available = sorted(set(inventory))
+    if any(not safe_path(path) for path in available):
+        raise RouteError("INVALID_CANDIDATE_INVENTORY")
     removed_or_special = {record["path"] for record in classification["changes"]
                           if record["removed"] or record["nonregular"]}
-    by_key = {}
+    by_key, source_by_key = {}, {}
     for path in available:
-        if path not in removed_or_special and test_file(path):
+        if path in removed_or_special or not inside(path) or not path.lower().endswith(suffixes):
+            continue
+        if test_file(path):
             by_key.setdefault(key(path), []).append(path)
+        else:
+            name = path.rsplit("/", 1)[-1]
+            builtin, _ = _preview_builtin_kind(path, name.lower(), path.lower().split("/"))
+            if builtin is None:
+                source_by_key.setdefault(key(path), []).append(path)
     result = []
     for record in classification["changes"]:
         path = record["path"]
@@ -1247,9 +1277,13 @@ def lightweight_test_candidates(config, classification, inventory):
             status = "CHANGED_TEST_CANDIDATE" if candidates else "TEST_NOT_IN_COMMIT_INVENTORY"
         else:
             candidates = by_key.get(key(path), [])
-            status = ("CONVENTION_CANDIDATE" if len(candidates) == 1 else
+            other_sources = sorted(set(source_by_key.get(key(path), [])) - {path})
+            status = ("AMBIGUOUS_SOURCE_CANDIDATES" if candidates and other_sources else
+                      "CONVENTION_CANDIDATE" if len(candidates) == 1 else
                       "AMBIGUOUS_TEST_CANDIDATES" if candidates else "TEST_MAPPING_REQUIRED")
         result.append({"path": path, "candidate_files": candidates, "status": status,
+                       "other_source_candidates": (sorted(set(source_by_key.get(key(path), [])) - {path})
+                                                   if kind == "IMPLEMENTATION" else []),
                        "coverage_proven": False})
     return result
 
