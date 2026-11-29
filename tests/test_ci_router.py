@@ -4556,8 +4556,11 @@ class AcceptedRunTests(unittest.TestCase):
         if behavior == "gitlink-dirty":
             cfg["tests"][1]["command"] = [sys.executable, "-c",
                 "from pathlib import Path; Path('vendor/dependency/hidden').write_text('dirty')"]
+        if behavior == "junit-policy-gate":
+            cfg["tests"][1]["command"] = ["python3", "scripts/ci-python-junit.py", "pytest",
+                                           "--reject-xpass", "tests/test_probe.py"]
         (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
-        if behavior in ("junit-policy", "junit-policy-missing"):
+        if behavior in ("junit-policy", "junit-policy-missing", "junit-policy-gate"):
             (root / ".github/ci-skip-policy.json").write_text(json.dumps({
                 "contract": "EG_SKIP_POLICY_V1", "lane_id": "unit", "rules": [
                     {"classname": "C", "name": "optional", "condition": "runtime-unavailable"}]}))
@@ -4855,6 +4858,86 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(receipt["skip_policy_review_request"]["accepted_policy_blob_sha256"], digest)
             self.assertNotIn("skip_policy_preview", receipt["lane_receipts"][1]["test_report"])
             self.assertEqual(receipt["lane_receipts"][2]["status"], "NOT_RUN")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_policy_execution_opt_in_binds_recipe_and_retains_strict_evidence(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            _, _, run, plan, _ = self.fixture(root, behavior="junit-policy-gate")
+            digest = ci.hashlib.sha256((root / ".github/ci-skip-policy.json").read_bytes()).hexdigest()
+            hashes = {name: ci.hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
+                      for name in ("ci-python-junit.py", "ci-pytest-strict.py", "ci-unittest-junit.py")}
+            bundle = ci.hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":"),
+                                                  ensure_ascii=True).encode("ascii")).hexdigest()
+            flags = ["--collect-junit", "--skip-policy-preview-digest", digest,
+                     "--skip-policy-condition", "runtime-unavailable=true",
+                     "--allow-policy-skips", "--skip-policy-adapter-digest", bundle]
+            review = ci._load_skip_policy_review(root, plan, digest, ["runtime-unavailable=true"])
+            recipe = ci._policy_lane_recipe(root, plan, review, bundle)
+            self.assertEqual(recipe["command"][:4],
+                             [sys.executable, "-I", "-B", str(ROOT / "scripts/ci-python-junit.py")])
+            with self.assertRaisesRegex(ci.RouteError, "ADAPTER_DIGEST_MISMATCH"):
+                ci._policy_lane_recipe(root, plan, review, "0" * 64)
+            import copy
+            dynamic = copy.deepcopy(plan)
+            lane = next(lane for lane in dynamic["lane_specs"] if lane["id"] == "unit")
+            lane["command"] = ["python3", "scripts/ci-python-junit.py", "pytest-groups", "--reject-xpass",
+                               "--accepted-base", "@accepted-base", "--group", "test_*probe.py"]
+            self.assertIn(plan["base"], ci._policy_lane_recipe(root, dynamic, review, bundle)["command"])
+            lane["command"].remove("--reject-xpass")
+            with self.assertRaisesRegex(ci.RouteError, "STRICT_PYTEST_RECIPE"):
+                ci._policy_lane_recipe(root, dynamic, review, bundle)
+            original = ci._run_lane_with_junit
+            def exercise(xml, exit_code=0, condition="true"):
+                def collect(idx, total, lane, project, lock, report_root, *, skip_review=None):
+                    if lane["id"] != "unit":
+                        return original(idx, total, lane, project, lock, report_root, skip_review=skip_review)
+                    self.assertEqual(lane["command"], recipe["command"])
+                    with tempfile.TemporaryDirectory(dir=report_root) as temp:
+                        (Path(temp) / "junit.xml").write_text(xml)
+                        fd = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+                        try:
+                            report = ci._read_collected_junit(fd, skip_review=skip_review,
+                                                             command_exit_code=exit_code)
+                        finally:
+                            os.close(fd)
+                    return {"exit_code": exit_code, "outcome": "FAILED", "duration_ms": 1}, report
+                argv = [str(SCRIPT), "accepted-run", "--repo-root", str(root),
+                        "--trusted-ref", "auto", "--head", plan["head"],
+                        "--expect-plan-sha256", plan["plan_sha256"], "--runner-label", "ubuntu-latest",
+                        *[("runtime-unavailable=" + condition) if flag == "runtime-unavailable=true" else flag
+                          for flag in flags]]
+                out = StringIO()
+                with patch.object(sys, "argv", argv), patch.object(ci, "_run_lane_with_junit", side_effect=collect), redirect_stdout(out):
+                    rc = ci.main()
+                return rc, json.loads(out.getvalue())
+            good = '<testcase classname="C" name="pass"/>'
+            skip = '<testcase classname="C" name="optional"><skipped type="pytest.skip"/></testcase>'
+            xml = "<testsuite>" + good + skip + "</testsuite>"
+            rc, receipt = exercise(xml)
+            self.assertEqual(rc, 0)
+            self.assertEqual(receipt["reported_test_status"], "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED")
+            self.assertEqual(receipt["lane_receipts"][1]["test_report"]["status"], "PARTIAL_SKIP_REPORTED")
+            self.assertEqual(receipt["lane_receipts"][1]["policy_gate_status"], "POLICY_PARTIAL_SKIP_ACCEPTED")
+            self.assertEqual(receipt["lane_receipts"][2]["status"], "COMMAND_SEQUENCE_EXIT_ZERO")
+            self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
+            for bad_xml, code, condition in ((xml, 0, "false"), (xml, 1, "true"),
+                    (xml.replace("pytest.skip", "pytest.xfail"), 0, "true"),
+                    ("<testsuite>" + good + "</testsuite>", 0, "true"),
+                    ("<testsuite>" + skip + "</testsuite>", 0, "true"),
+                    ("<testsuite/>", 0, "true"),
+                    (xml.replace('name="optional"', 'name="other"'), 0, "true")):
+                with self.subTest(xml=bad_xml, code=code, condition=condition):
+                    rc, blocked = exercise(bad_xml, code, condition)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(blocked["lane_receipts"][1]["policy_gate_status"], "POLICY_REVIEW_REQUIRED")
+                    self.assertEqual(blocked["lane_receipts"][2]["status"], "NOT_RUN")
+            bad = run(*flags[:-1], "0" * 64)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("ADAPTER_DIGEST_MISMATCH", bad.stderr)
 
     def test_shadow_success_requires_per_lane_report_consistency(self):
         import copy
