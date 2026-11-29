@@ -4459,6 +4459,8 @@ class AcceptedRunTests(unittest.TestCase):
                     xml = '<testsuite><testcase name="same"/></testsuite>'
                 elif lid == "unit" and behavior == "junit-skip":
                     xml = '<testsuite><testcase name="skip"><skipped/></testcase></testsuite>'
+                elif lid == "unit" and behavior == "junit-partial":
+                    xml = '<testsuite><testcase name="pass"/><testcase name="skip"><skipped/></testcase></testsuite>'
                 elif lid == "unit" and behavior == "junit-zero":
                     xml = '<testsuite tests="0"/>'
                 elif lid == "unit" and behavior == "junit-conflict":
@@ -4574,7 +4576,9 @@ class AcceptedRunTests(unittest.TestCase):
         for mode in ("domain", "lightweight"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
                 _, _, run, plan, _ = self.fixture(Path(d)/"repo", mode, "junit-pass")
-                p = run("--collect-junit")
+                from unittest.mock import patch
+                with patch.dict(os.environ, {"EG_CI_JUNIT_PATH": "/stale/report.xml"}):
+                    p = run("--collect-junit")
                 self.assertEqual(p.returncode, 0, p.stderr)
                 result = json.loads(p.stdout)
                 self.assertEqual(result["plan_sha256"], plan["plan_sha256"])
@@ -4597,6 +4601,7 @@ class AcceptedRunTests(unittest.TestCase):
             ("junit-missing", "TEST_REPORT_MISSING", 1),
             ("junit-zero", "ZERO_TESTS_REPORTED", 1),
             ("junit-skip", "ALL_TESTS_SKIPPED_REPORTED", 1),
+            ("junit-partial", "PARTIAL_SKIP_REPORTED", 1),
             ("junit-conflict", "EXIT_REPORT_CONFLICT", 1),
             ("junit-symlink", "INVALID_TEST_REPORT", 1),
             ("junit-fifo", "INVALID_TEST_REPORT", 1),
