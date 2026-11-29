@@ -84,6 +84,9 @@
         "ubuntu-latest"
       ],
       "fork_safe": true,
+      "requires": [
+        "workflow-contracts"
+      ],
       "command": [
         "python3",
         "-B",
@@ -108,6 +111,9 @@
         "ubuntu-latest"
       ],
       "fork_safe": true,
+      "requires": [
+        "workflow-contracts"
+      ],
       "command": [
         "python3",
         "-B",
