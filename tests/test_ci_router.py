@@ -2268,6 +2268,12 @@ class DomainPlanPreviewTests(unittest.TestCase):
                        "domain": "rfq", "minimum_level": "V3"}, p["mapping_issues"])
         self.assertEqual(self.plan(["src/rfq/service.py"], cfg, stage="milestone")["path_impacts"][0]["minimum_level"], "V1")
         self.assertEqual(self.plan(["api/rfq.json"], cfg)["path_impacts"][0]["minimum_level"], "V2")
+        cfg["documentation_paths"].append("src/rfq/docs/**")
+        cfg["tests"][0]["include_docs"] = True
+        p = self.plan(["src/rfq/docs/plan.md"], cfg)
+        self.assertTrue(p["path_impacts"][0]["documentation_candidate"])
+        self.assertEqual(p["path_impacts"][0]["minimum_level"], "V0")
+        self.assertEqual(self.ids(p), [])
         cfg["minimum_levels"].append({"paths": ["README.md"], "minimum_level": {"ready": "V2"}})
         p = self.plan(["README.md"], cfg)
         self.assertFalse(p["path_impacts"][0]["documentation_candidate"])

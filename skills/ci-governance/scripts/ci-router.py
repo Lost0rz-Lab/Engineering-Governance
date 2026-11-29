@@ -924,9 +924,13 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         else:
             minimum = 1
         baseline_minimum = minimum
+        # Broad source policies must not accidentally promote descriptive
+        # documentation to business testing. A deliberate exact-path policy can.
+        ordinary_doc = record["kind"] == "DOCUMENTATION" and not flags - {"DOCUMENTATION"}
         policy_levels = [rule["minimum_level"][stage] for rule in config.get("minimum_levels", [])
                          if stage in rule["minimum_level"]
-                         and any(match(pattern, path) for pattern in rule["paths"])]
+                         and (path in rule["paths"] if ordinary_doc
+                              else any(match(pattern, path) for pattern in rule["paths"]))]
         minimum = max([minimum] + [int(level[1]) for level in policy_levels])
         unresolved = bool(record["kind"] == "UNKNOWN" or record["classification_conflict"]
                           or record["nonregular"] or len(owners) > 1
