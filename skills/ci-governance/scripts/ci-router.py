@@ -4361,6 +4361,24 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if skip_review is not None:
+        policy = skip_review["policy"]
+        row = next(row for row in rows if row["id"] == policy["lane_id"])
+        report = row.get("test_report", {})
+        preview = report.get("skip_policy_preview")
+        result["skip_policy_review_request"] = {
+            "lane_id": policy["lane_id"], "accepted_ref": policy["accepted_ref"],
+            "accepted_policy_blob_sha256": skip_review["blob_sha256"],
+            "host_conditions_sha256": hashlib.sha256(json.dumps(
+                skip_review["conditions"], sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "status": ("NOT_EVALUATED" if preview is None else
+                       "REPEATED_REPORT_REVIEW_REQUIRED" if report.get("status") == "REPEATED_REPORT_BYTES"
+                       else preview["status"]),
+            "strict_report_status": report.get("status"),
+            "lane_command_status": row["status"],
+            "host_context_verified": False, "merge_readiness": "UNVERIFIED",
+        }
     if allowed_gitlinks:
         result["host_declared_inert_gitlinks"] = inert_pins
         result["submodule_contents_verified"] = False
