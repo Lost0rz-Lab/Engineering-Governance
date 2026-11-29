@@ -147,10 +147,23 @@ def run_pilot(args, project, governance, runtime, env):
               "policy_expected": expected, "host_context_origin": "LOCAL_RUNTIME_AND_DECLARED_LABELS",
               "policy_conditions_verified": False, "independent_provenance_verified": False,
               "merge_readiness": "UNVERIFIED", "review_required": True}
+    # Bind execution to the reviewed host context, not just the lane plan.
+    # Exclude the per-invocation scratch path so a later invocation can match.
+    binding = {"contract": "EG_CI_MACOS_PILOT_BINDING_V1",
+               "plan_sha256": plan["plan_sha256"], "governance_sha": args.governance_sha,
+               "project": str(project), "governance": str(governance),
+               "runtime": runtime, "venv": str(Path(sys.prefix).resolve()),
+               "interpreter": str(Path(sys.executable).absolute()),
+               "environment": {k: v for k, v in env.items() if k not in ("TMPDIR", "TMP", "TEMP")},
+               "policy_expected": expected, "inert_gitlinks": sorted(args.allow_inert_gitlink)}
+    result["pilot_sha256"] = digest(binding)
+    result["pilot_binding"] = binding
     if not args.execute:
         return dict(result, pilot_status="PLAN_REVIEW_ONLY"), 0
     if args.expect_plan_sha256 != plan["plan_sha256"]:
         raise HostError("MAC_HOST_REQUIRES_REVIEWED_PLAN_DIGEST")
+    if args.expect_pilot_sha256 != result["pilot_sha256"]:
+        raise HostError("MAC_HOST_REQUIRES_REVIEWED_PILOT_DIGEST")
     flags = ["--expect-plan-sha256", args.expect_plan_sha256, "--collect-junit"]
     for label in runtime["runner_labels"]:
         flags.extend(["--runner-label", label])
@@ -194,13 +207,15 @@ def main():
     parser.add_argument("--policy-condition", action="append", default=[])
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--expect-plan-sha256", default="")
+    parser.add_argument("--expect-pilot-sha256", default="")
     args = parser.parse_args()
     try:
         if not all(re.fullmatch(r"[0-9a-f]{40}", x) for x in
                    (args.governance_sha, args.base, args.head)):
             raise HostError("MAC_HOST_REQUIRES_EXACT_COMMIT_SHAS")
-        if (args.execute and not re.fullmatch(r"[0-9a-f]{64}", args.expect_plan_sha256)
-                or not args.execute and args.expect_plan_sha256):
+        if (args.execute and not all(re.fullmatch(r"[0-9a-f]{64}", x) for x in
+                                     (args.expect_plan_sha256, args.expect_pilot_sha256))
+                or not args.execute and (args.expect_plan_sha256 or args.expect_pilot_sha256)):
             raise HostError("MAC_HOST_REQUIRES_EXPLICIT_REVIEWED_EXECUTION")
         project = args.project.resolve(strict=True)
         governance = Path(__file__).resolve().parents[3]
