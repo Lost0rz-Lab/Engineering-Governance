@@ -3752,8 +3752,15 @@ class SkipPolicyPreviewTests(unittest.TestCase):
         self.assertEqual(r["merge_readiness"], "UNVERIFIED")
         self.assertFalse(r["host_context_verified"])
         self.assertFalse(r["policy_provenance_verified"])
-        self.assertEqual(evaluate(good + smoke, conditions={"runtime-unavailable": False})["status"],
-                         "SKIP_POLICY_REVIEW_REQUIRED")
+        self.assertEqual(r["command_exit_code"], 0)
+        blocked = evaluate(good + smoke, conditions={"runtime-unavailable": False})
+        self.assertEqual(blocked["status"], "SKIP_POLICY_REVIEW_REQUIRED")
+        self.assertNotEqual(blocked["host_conditions_sha256"], r["host_conditions_sha256"])
+        self.assertEqual(blocked["report_sha256"], r["report_sha256"])
+        self.assertEqual(blocked["policy_sha256"], r["policy_sha256"])
+        self.assertEqual(evaluate(good + smoke, exit_code=1)["command_exit_code"], 1)
+        self.assertNotEqual(evaluate(good + smoke, selected_policy=dict(policy, rules=[]))["policy_sha256"],
+                            r["policy_sha256"])
         self.assertEqual(evaluate(good + smoke, conditions={})["unknown_condition_count"], 1)
         self.assertEqual(evaluate(good)["missing_policy_case_count"], 1)
         self.assertEqual(evaluate(good + smoke.replace("pytest.skip", "pytest.xfail"))["denied_skip_count"], 1)
