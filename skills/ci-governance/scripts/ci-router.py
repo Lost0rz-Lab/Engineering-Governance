@@ -27,6 +27,11 @@ LIGHTWEIGHT_TARGET_PREVIEW = "EG_CI_LIGHTWEIGHT_TARGET_PREVIEW_V1"
 COVERAGE_AUDIT_PREVIEW = "EG_CI_COVERAGE_AUDIT_PREVIEW_V1"
 RUNTIME_EVIDENCE_INPUT = "EG_CI_RUNTIME_EVIDENCE_INPUT_V1"
 RUNTIME_AUDIT_PREVIEW = "EG_CI_RUNTIME_AUDIT_PREVIEW_V1"
+LINE_EVIDENCE_INPUT = "EG_CI_LINE_EVIDENCE_INPUT_V1"
+LINE_AUDIT_PREVIEW = "EG_CI_LINE_AUDIT_PREVIEW_V1"
+LINE_PATH_LIMIT = 64
+LINE_FILE_LIMIT = 10000
+LINE_TOTAL_LIMIT = 20000
 RUNTIME_INPUT_LIMIT = 2000000
 JUNIT_REPORT_LIMIT = 512000
 JUNIT_CASE_LIMIT = 10000
@@ -2704,8 +2709,212 @@ def runtime_audit_preview(audit, evidence):
             "review_required": True, "full_suite_claim": False, "pruned_lane_ids": []}
 
 
+def _line_source(raw):
+    """Bounded UTF-8 source; LF is the physical Git line boundary."""
+    if b"\x00" in raw or b"\r" in raw.replace(b"\r\n", b""):
+        raise RouteError("LINE_SOURCE_NOT_SUPPORTED_TEXT")
+    try:
+        raw.decode("utf-8", "strict")
+    except UnicodeError as exc:
+        raise RouteError("LINE_SOURCE_NOT_SUPPORTED_TEXT") from exc
+    count = raw.count(b"\n") + bool(raw and not raw.endswith(b"\n"))
+    if count > LINE_FILE_LIMIT:
+        raise RouteError("LINE_SOURCE_LIMIT_EXCEEDED")
+    return count
+
+
+def _changed_head_lines(repo, base, head, path, old_raw, new_raw):
+    """Use zero-context Git hunks, not a worktree diff or report-supplied spans."""
+    old_count, new_count = _line_source(old_raw), _line_source(new_raw)
+    if old_raw == new_raw:
+        return [], 0
+    patch = git(repo, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+                "--no-color", "--no-renames", "--text", "--unified=0",
+                "--inter-hunk-context=0", "--diff-algorithm=myers", "--no-indent-heuristic",
+                "--output-indicator-new=+", "--output-indicator-old=-",
+                "--output-indicator-context= ", base, head, "--", path)
+    changed, removed = [], 0
+    previous_old, previous_new = 0, 0
+    active = False
+    remaining_old = remaining_new = 0
+    for line in patch.split(b"\n"):
+        if line.startswith(b"@@"):
+            if active and (remaining_old or remaining_new):
+                raise RouteError("LINE_DIFF_HUNK_MISMATCH")
+            match_ = re.fullmatch(rb"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@.*", line)
+            if not match_:
+                raise RouteError("LINE_DIFF_HUNK_INVALID")
+            old_start, new_start = int(match_[1]), int(match_[3])
+            remaining_old = int(match_[2]) if match_[2] is not None else 1
+            remaining_new = int(match_[4]) if match_[4] is not None else 1
+            if (old_start < previous_old or new_start < previous_new
+                    or old_start > old_count or new_start > new_count
+                    or (remaining_old and (old_start < 1 or old_start + remaining_old - 1 > old_count))
+                    or (remaining_new and (new_start < 1 or new_start + remaining_new - 1 > new_count))):
+                raise RouteError("LINE_DIFF_HUNK_OUT_OF_RANGE")
+            previous_old = old_start + max(0, remaining_old - 1)
+            previous_new = new_start + max(0, remaining_new - 1)
+            changed.extend(range(new_start, new_start + remaining_new))
+            removed += remaining_old
+            active = True
+        elif active:
+            if line.startswith(b"+") and remaining_new:
+                remaining_new -= 1
+            elif line.startswith(b"-") and remaining_old:
+                remaining_old -= 1
+            elif line.startswith(b"\\ ") or (not line and not remaining_old and not remaining_new):
+                continue
+            else:
+                raise RouteError("LINE_DIFF_HUNK_MISMATCH")
+    if not active or remaining_old or remaining_new or len(changed) != len(set(changed)):
+        raise RouteError("LINE_DIFF_HUNK_MISMATCH")
+    return changed, removed
+
+
+def _line_inventory(audit, repo, inventory, nonregular_paths):
+    """Restrict evidence to current changed regular implementation/contract blobs."""
+    base, head = audit["base"], audit["head"]
+    comparison = git(repo, "merge-base", base, head).decode("ascii").strip()
+    if not SHA.fullmatch(comparison):
+        raise RouteError("LINE_DIFF_BASE_INVALID")
+    old_paths, old_special = tracked_entries(repo, comparison)
+    old_regular = set(old_paths) - set(old_special)
+    regular = set(inventory) - set(nonregular_paths)
+    rows, total, attempted = [], 0, 0
+    kinds = {"IMPLEMENTATION", "PUBLIC_CONTRACT", "SHARED_RUNTIME", "SECURITY"}
+    for path_row in audit["path_audit"]:
+        path = path_row["path"]
+        row = {"path": path, "status": "NOT_SOURCE_SCOPE", "source_sha256": None,
+               "source_line_count": None, "changed_head_lines": [], "removed_line_count": None}
+        rows.append(row)
+        if path_row["removed"]:
+            row["status"] = "REMOVED_PATH_REVIEW"
+            continue
+        if path_row["nonregular"] or path in nonregular_paths:
+            row["status"] = "NONREGULAR_PATH_REVIEW"
+            continue
+        if path_row["routing_status"] == "UNRESOLVED":
+            row["status"] = "UNRESOLVED_PATH_REVIEW"
+            continue
+        if path_row["kind"] not in kinds:
+            continue
+        if attempted >= LINE_PATH_LIMIT:
+            row["status"] = "LINE_PATH_BUDGET_EXCEEDED"
+            continue
+        attempted += 1
+        try:
+            if path not in regular or path in old_special:
+                raise RouteError("LINE_SOURCE_NOT_REGULAR")
+            new_raw = _read_target_blob(repo, head, path, regular)
+            new_count = _line_source(new_raw)
+            old_raw = _read_target_blob(repo, comparison, path, old_regular) if path in old_regular else b""
+            lines, removed = _changed_head_lines(repo, comparison, head, path, old_raw, new_raw)
+        except RouteError as exc:
+            row.update(status="LINE_SOURCE_REVIEW", diagnostic=str(exc))
+            continue
+        if total + len(lines) > LINE_TOTAL_LIMIT:
+            row["status"] = "LINE_TOTAL_BUDGET_EXCEEDED"
+            continue
+        total += len(lines)
+        row.update(status="CHANGED_HEAD_LINES" if lines else "NO_CHANGED_HEAD_LINES_REVIEW",
+                   source_sha256=hashlib.sha256(new_raw).hexdigest(), source_line_count=new_count,
+                   changed_head_lines=lines, removed_line_count=removed)
+    return comparison, rows
+
+
+def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
+    """Join normalized, unverified line reports with per-obligation lane evidence."""
+    if not isinstance(evidence, dict) or set(evidence) != {
+            "contract", "runtime_evidence", "lane_coverage"} or evidence["contract"] != LINE_EVIDENCE_INPUT:
+        raise RouteError("LINE_EVIDENCE_INVALID")
+    runtime = runtime_audit_preview(audit, evidence["runtime_evidence"])
+    comparison, sources = _line_inventory(audit, repo, inventory, nonregular_paths)
+    source_by_path = {row["path"]: row for row in sources if row["status"] == "CHANGED_HEAD_LINES"}
+    selected = set(audit["selected_lane_ids"])
+    supplied_runtime = {row["id"] for row in runtime["lane_reports"] if row["exit_code"] is not None}
+    repeated = {lid for group in runtime["repeated_report_lane_groups"] for lid in group}
+    eligible = {row["id"] for row in runtime["lane_reports"]
+                if row["status"] == "NONEMPTY_PASS_REPORTED" and row["id"] not in repeated}
+    if not isinstance(evidence["lane_coverage"], list) or len(evidence["lane_coverage"]) > 48:
+        raise RouteError("LINE_LANE_REPORTS_INVALID")
+    coverage, seen_lanes = {}, set()
+    entry_count = 0
+    for lane in evidence["lane_coverage"]:
+        if not isinstance(lane, dict) or set(lane) != {"id", "files"}:
+            raise RouteError("LINE_LANE_REPORT_INVALID")
+        lid = lane["id"]
+        if not isinstance(lid, str) or lid not in selected or lid not in supplied_runtime or lid in seen_lanes:
+            raise RouteError("LINE_UNSELECTED_UNREPORTED_OR_DUPLICATE_LANE")
+        seen_lanes.add(lid)
+        if not isinstance(lane["files"], list) or len(lane["files"]) > LINE_PATH_LIMIT:
+            raise RouteError("LINE_FILES_INVALID")
+        for file in lane["files"]:
+            if not isinstance(file, dict) or set(file) != {"path", "source_sha256", "lines"}:
+                raise RouteError("LINE_FILE_INVALID")
+            path = file["path"]
+            if not isinstance(path, str) or path not in source_by_path or (lid, path) in coverage:
+                raise RouteError("LINE_PATH_NOT_IN_SCOPE_OR_DUPLICATE")
+            source = source_by_path[path]
+            if file["source_sha256"] != source["source_sha256"]:
+                raise RouteError("LINE_SOURCE_DIGEST_MISMATCH")
+            if not isinstance(file["lines"], list) or len(file["lines"]) > LINE_FILE_LIMIT:
+                raise RouteError("LINE_ENTRIES_INVALID")
+            hits = {}
+            for pair in file["lines"]:
+                if (not isinstance(pair, list) or len(pair) != 2
+                        or any(type(v) is not int for v in pair)
+                        or not 1 <= pair[0] <= source["source_line_count"]
+                        or not 0 <= pair[1] <= 2147483647 or pair[0] in hits):
+                    raise RouteError("LINE_ENTRY_INVALID_OR_DUPLICATE")
+                hits[pair[0]] = pair[1]
+                entry_count += 1
+                if entry_count > LINE_TOTAL_LIMIT:
+                    raise RouteError("LINE_REPORT_ENTRY_BUDGET_EXCEEDED")
+            coverage[lid, path] = hits
+    path_rows = {row["path"]: row for row in audit["path_audit"]}
+    obligations = []
+    for source in sources:
+        if source["status"] != "CHANGED_HEAD_LINES":
+            continue
+        path = source["path"]
+        lines = source["changed_head_lines"]
+        for obligation in path_rows[path]["obligations"]:
+            declared = obligation["declared_lanes"]
+            usable = sorted(lid for lid in declared if lid in eligible and (lid, path) in coverage)
+            lane_rows = []
+            for lid in declared:
+                hits = coverage.get((lid, path))
+                lane_rows.append({"id": lid, "status": "RUNTIME_REPORT_NOT_ELIGIBLE" if lid not in eligible else
+                                  "LINE_REPORT_MISSING" if hits is None else "LINE_REPORT_SUPPLIED",
+                                  "reported_changed_hit_count": sum(hits.get(n, 0) > 0 for n in lines)
+                                  if hits is not None else None})
+            hit, zero, missing = [], [], []
+            for number in lines:
+                values = [coverage[lid, path][number] for lid in usable if number in coverage[lid, path]]
+                (hit if any(v > 0 for v in values) else zero if values else missing).append(number)
+            obligations.append({"path": path, "domain": obligation["domain"], "status": obligation["status"],
+                "declared_lane_ids": declared, "usable_report_lane_ids": usable, "lane_reports": lane_rows,
+                "reported_hit_count": len(hit), "reported_zero_count": len(zero),
+                "missing_line_count": len(missing),
+                "reported_zero_sample": zero[:32], "missing_line_sample": missing[:32],
+                "line_status": ("NO_DECLARED_LANES" if not declared else
+                                "NO_ELIGIBLE_LINE_REPORT" if not usable else
+                                "ALL_CHANGED_LINES_REPORTED_HIT" if len(hit) == len(lines) else
+                                "LINE_GAPS_REPORTED")})
+    return {"contract": LINE_AUDIT_PREVIEW, "base": audit["base"], "head": audit["head"],
+            "comparison_base": comparison, "config_sha256": audit["config_sha256"],
+            "audit_sha256": runtime["audit_sha256"], "runtime_audit": runtime,
+            "source_inventory": sources, "line_obligations": obligations,
+            "reported_line_entry_count": entry_count,
+            "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED", "freshness_verified": False,
+            "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
+            "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
+            "execution_authority": "NONE", "execution_allowed": False,
+            "review_required": True, "full_suite_claim": False, "pruned_lane_ids": []}
+
+
 def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False, lightweight_targets=False,
-                               coverage_audit=False, runtime_audit=False):
+                               coverage_audit=False, runtime_audit=False, line_audit=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -2713,7 +2922,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
                                 or args.preview_lane or args.preview_domain):
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
-    coverage_audit = coverage_audit or runtime_audit
+    coverage_audit = coverage_audit or runtime_audit or line_audit
     if coverage_audit and (args.worktree or args.config_source == "file"
                            or args.preview_scope or args.preview_domain or args.preview_lane
                            or args.require_complete_mapping):
@@ -2763,6 +2972,9 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
                 or args.config_source == "head") and audit["audit_status"] != "DEFERRED":
             audit["audit_status"] = "REVIEW_REQUIRED"
         audit["audit_sha256"] = _runtime_binding(audit)
+        if line_audit:
+            return line_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer), args.repo_root,
+                                      sorted(set(tracked) - set(special)), special)
         if runtime_audit:
             return runtime_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer))
         return audit
@@ -3428,7 +3640,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -3460,12 +3672,13 @@ def main():
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit"):
+        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit"):
             result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
                                                 lightweight_plan=args.mode == "lightweight-plan",
                                                 lightweight_targets=args.mode == "lightweight-targets",
                                                 coverage_audit=args.mode == "coverage-audit",
-                                                runtime_audit=args.mode == "runtime-audit")
+                                                runtime_audit=args.mode == "runtime-audit",
+                                                line_audit=args.mode == "line-audit")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
