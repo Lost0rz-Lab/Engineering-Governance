@@ -308,20 +308,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("ci-v2-shadow.yml", legacy)
         self.assertIn("EG Ready verification", legacy)
 
-    def test_self_shadow_probe_caller_is_exact_and_bounded(self):
+    def test_completed_self_shadow_probe_is_not_implicitly_invoked(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
-        shadow = workflow.split("\n  self-shadow:\n", 1)[1]
-        conditions = [line.strip() for line in shadow.splitlines() if line.strip().startswith("if:")]
-        self.assertEqual(conditions, [
-            "if: github.event_name == 'pull_request' && github.event.pull_request.draft == false "
-            "&& github.event.pull_request.head.repo.full_name == github.repository && "
-            "(github.event.pull_request.head.ref == 'feat/eg-ci06c-readme-20261129' || "
-            "github.event.pull_request.head.ref == 'feat/eg-ci06c-manifest-20261129' || "
-            "github.event.pull_request.head.ref == 'feat/eg-ci06c-shared-20261129')"
-        ])
-        self.assertIn("uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@4fc3f057bbc5613a24b4375907f8b9632debdb1e", shadow)
-        self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", shadow)
-        self.assertIn("name: Python governance contracts", workflow.split("\n  self-shadow:\n", 1)[0])
+        self.assertNotIn("\n  self-shadow:", workflow)
+        self.assertNotIn("ci-v2-shadow.yml@", workflow)
+        self.assertNotIn("feat/eg-ci06c-", workflow)
+        self.assertIn("name: Python governance contracts", workflow)
 
     def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
         workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
