@@ -1723,9 +1723,12 @@ def _parse_xcode_openstep(raw):
     literal values. Duplicate keys and unsupported grammar fail closed.
     """
     try:
-        source = raw.decode("utf-8")
+        source = raw.decode("utf-8").replace("\r\n", "\n")
     except UnicodeError as exc:
         raise RouteError("XCODE_PROJECT_PARSE_FAILED") from exc
+    if any((unicodedata.category(ch).startswith("C") or ch.isspace()) and ch not in " \t\n"
+           for ch in source):
+        raise RouteError("XCODE_PROJECT_PARSE_FAILED")
     pattern = re.compile(r'\s+|//[^\r\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\[\s\S])*"|[{}()=;,]|(?:[^\s{}()=;,"/]|/(?![/*]))+')
     tokens = []
     offset = 0
@@ -1767,7 +1770,8 @@ def _parse_xcode_openstep(raw):
             result = {}
             while peek() != "}":
                 key = scalar()
-                if key in result:
+                # Escaped keys could alias an otherwise literal graph field.
+                if key in result or "\\" in key:
                     fail()
                 take("=")
                 result[key] = parse(depth + 1)
@@ -1814,7 +1818,8 @@ def _xcode_static_target(project_raw, scheme_raw, identity):
         xml = scheme_raw.decode("utf-8")
         # No DTD, entity declarations, processing instructions beyond the
         # optional XML header, or control characters in this narrow format.
-        if "<!" in xml or "\x00" in xml or "\\" in xml:
+        if ("<!" in xml or "\x00" in xml or "\\" in xml
+                or "<?" in re.sub(r"\A<\?xml\s[^?]*\?>", "", xml, count=1)):
             raise RouteError("XCODE_SCHEME_PARSE_FAILED")
         root = ET.fromstring(xml)
     except (UnicodeError, ET.ParseError) as exc:
@@ -1879,14 +1884,24 @@ def _xcode_static_target(project_raw, scheme_raw, identity):
     product = obj(test_target.get("productReference"), "PBXFileReference")
     if (product.get("sourceTree") != "BUILT_PRODUCTS_DIR"
             or not isinstance(product.get("path"), str)
-            or not product["path"].endswith(".xctest")
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]*\.xctest", product["path"])
             or ref.get("BuildableName") != product["path"]):
         raise RouteError("XCODE_PROJECT_TARGET_UNVERIFIED")
-    config_list = obj(test_target.get("buildConfigurationList"), "XCConfigurationList")
-    configs = [obj(identifier, "XCBuildConfiguration").get("name")
-               for identifier in ids(config_list.get("buildConfigurations"))]
-    if configs.count(configuration) != 1:
-        raise RouteError("XCODE_PROJECT_CONFIGURATION_UNVERIFIED")
+    for config_owner in (owner, test_target):
+        config_list = obj(config_owner.get("buildConfigurationList"), "XCConfigurationList")
+        configs = [obj(identifier, "XCBuildConfiguration")
+                   for identifier in ids(config_list.get("buildConfigurations"))]
+        matching_configs = [value for value in configs if value.get("name") == configuration]
+        if len(matching_configs) != 1:
+            raise RouteError("XCODE_PROJECT_CONFIGURATION_UNVERIFIED")
+        selected_config = matching_configs[0]
+        settings = selected_config.get("buildSettings", {})
+        if (selected_config.get("baseConfigurationReference") or selected_config.get("baseConfigurationReferenceAnchor")
+                or selected_config.get("baseConfigurationReferenceRelativePath")
+                or not isinstance(settings, dict)
+                or any(key.split("[", 1)[0] in ("EXCLUDED_SOURCE_FILE_NAMES", "INCLUDED_SOURCE_FILE_NAMES")
+                       for key in settings)):
+            raise RouteError("XCODE_PROJECT_SOURCE_SETTINGS_REQUIRE_REVIEW")
     phases = [obj(identifier) for identifier in ids(test_target.get("buildPhases"))]
     sources = [phase for phase in phases if phase.get("isa") == "PBXSourcesBuildPhase"]
     if len(sources) != 1 or sources[0].get("runOnlyForDeploymentPostprocessing", "0") != "0":
@@ -2057,6 +2072,8 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             project, scheme, target = identity
             if members.get(relative.casefold()) != relative:
                 raise RouteError("XCODE_CANDIDATE_NOT_IN_TARGET_SOURCES")
+            if any(other != path and other.casefold() == path.casefold() for other in all_paths):
+                raise RouteError("XCODE_CANDIDATE_PATH_AMBIGUOUS")
             recipe = "xcode-unit-test-target"
             argv = ["xcodebuild", "-project", "./" + project, "-scheme", scheme,
                     "-configuration", configuration, "-only-testing:" + target, "test"]
