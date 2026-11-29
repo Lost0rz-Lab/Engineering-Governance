@@ -502,6 +502,61 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", execute)
         self.assertNotIn("fetch-depth: 0", execute)
 
+    def test_identical_catalog_check_reuse_preserves_trusted_gate(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        start = "          # Compare standalone routers in the same isolated Python environment."
+        end = "\n      - name: Execute planned PR checks"
+        self.assertEqual(workflow.count(start), 1)
+        block = workflow.split(start, 1)[1].split(end, 1)[0]
+        block = "\n".join(line[10:] for line in block.splitlines())
+        condition = '$' + '{{ steps.scope.outputs.has_trusted_router }}'
+        self.assertEqual(block.count(condition), 1)
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        for trusted, mode, trusted_rc, candidate_rc, expected, rc in (
+            (True, "same", 0, 0, ["trusted"], 0),
+            (True, "different", 0, 0, ["trusted", "candidate"], 0),
+            (True, "same", 7, 0, ["trusted"], 7),
+            (True, "different", 0, 8, ["trusted", "candidate"], 8),
+            (False, "same", 0, 0, ["candidate"], 0),
+            (True, "missing", 0, 9, ["trusted", "candidate"], 9),
+            (True, "symlink", 0, 0, ["trusted", "candidate"], 0),
+        ):
+            with self.subTest(trusted=trusted, mode=mode, trusted_rc=trusted_rc, candidate_rc=candidate_rc):
+                with tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    candidate = root / "skills/ci-governance/scripts/ci-router.py"
+                    candidate.parent.mkdir(parents=True)
+                    temp = root / "runner"
+                    temp.mkdir()
+                    trusted_path = temp / "trusted-ci-router.py"
+                    trusted_path.write_text("same")
+                    if mode == "symlink":
+                        candidate.symlink_to(trusted_path)
+                    elif mode != "missing":
+                        candidate.write_text("same" if mode == "same" else "different")
+                    # Capture the real workflow branch and check the same
+                    # isolated invocation arguments, without executing a router.
+                    stub = """python3() {
+  [[ "$1" == "-I" && "$3" == "check-catalog" && "$4" == "--repo-root" && "$5" == "." && "$6" == "--require-complete-mapping" && "$#" == 6 ]] || return 99
+  if [[ "$2" == "$RUNNER_TEMP/trusted-ci-router.py" ]]; then
+    echo trusted >> calls
+    return "$TRUSTED_RC"
+  fi
+  [[ "$2" == "skills/ci-governance/scripts/ci-router.py" ]] || return 99
+  echo candidate >> calls
+  return "$CANDIDATE_RC"
+}
+"""
+                    script = "set -euo pipefail\n" + stub + block.replace(condition, "true" if trusted else "false")
+                    env = dict(os.environ, RUNNER_TEMP=str(temp), TRUSTED_RC=str(trusted_rc),
+                               CANDIDATE_RC=str(candidate_rc))
+                    proc = subprocess.run([bash, "-c", script], cwd=root, env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                    self.assertEqual((root / "calls").read_text().splitlines(), expected)
+                    self.assertEqual("CATALOG_CHECK_REUSED_IDENTICAL_ROUTER" in proc.stdout,
+                                     trusted and mode == "same" and trusted_rc == 0)
+
     def test_ci_draft_is_skipped_and_manual_scope_available(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
         self.assertIn("github.event.pull_request.draft == false", workflow)
