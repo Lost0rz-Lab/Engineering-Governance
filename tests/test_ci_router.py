@@ -3731,6 +3731,67 @@ class CoverageAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class SkipPolicyPreviewTests(unittest.TestCase):
+    def test_exact_case_conditions_and_failure_precedence(self):
+        accepted = "a" * 40
+        lane = "production-tests"
+        policy = {"contract": "EG_SKIP_POLICY_V1", "accepted_ref": accepted,
+                  "lane_id": lane, "rules": [
+                      {"classname": "test_real", "name": "test_smoke", "condition": "runtime-unavailable"}]}
+        good = '<testcase classname="test_unit" name="test_pass"/>'
+        smoke = '<testcase classname="test_real" name="test_smoke"><skipped type="pytest.skip"/></testcase>'
+        def evaluate(cases, *, conditions=None, exit_code=0, selected_policy=policy):
+            return ci.skip_policy_preview("<testsuite>" + cases + "</testsuite>", selected_policy,
+                                          accepted_ref=accepted, lane_id=lane,
+                                          host_conditions={"runtime-unavailable": True} if conditions is None else conditions,
+                                          command_exit_code=exit_code)
+        r = evaluate(good + smoke)
+        self.assertEqual(r["status"], "PARTIAL_SKIP_POLICY_MATCH_REPORTED")
+        self.assertEqual(r["counts"]["skipped"], 1)
+        self.assertEqual(r["allowed_skip_count"], 1)
+        self.assertEqual(r["merge_readiness"], "UNVERIFIED")
+        self.assertFalse(r["host_context_verified"])
+        self.assertFalse(r["policy_provenance_verified"])
+        self.assertEqual(evaluate(good + smoke, conditions={"runtime-unavailable": False})["status"],
+                         "SKIP_POLICY_REVIEW_REQUIRED")
+        self.assertEqual(evaluate(good + smoke, conditions={})["unknown_condition_count"], 1)
+        self.assertEqual(evaluate(good)["missing_policy_case_count"], 1)
+        self.assertEqual(evaluate(good + smoke.replace("pytest.skip", "pytest.xfail"))["denied_skip_count"], 1)
+        self.assertEqual(evaluate(good + smoke.replace(' type="pytest.skip"', ""))["denied_skip_count"], 1)
+        self.assertEqual(evaluate(good + smoke + smoke.replace("test_smoke", "test_other"))["denied_skip_count"], 1)
+        self.assertEqual(evaluate(smoke)["status"], "NO_PASSING_TESTS")
+        self.assertEqual(evaluate("")["status"], "NO_PASSING_TESTS")
+        self.assertEqual(evaluate(good + smoke, exit_code=1)["status"], "COMMAND_OR_TEST_FAILURE")
+        self.assertEqual(evaluate(good + smoke.replace('<skipped type="pytest.skip"/>', '<failure/>'))["status"],
+                         "COMMAND_OR_TEST_FAILURE")
+        passed = '<testcase classname="test_real" name="test_smoke"/>'
+        self.assertEqual(evaluate(good + passed, conditions={"runtime-unavailable": False})["status"],
+                         "NONEMPTY_PASS_REPORTED")
+        self.assertEqual(evaluate(good + smoke, selected_policy=dict(policy, rules=[]))["denied_skip_count"], 1)
+
+    def test_invalid_policy_and_report_are_rejected(self):
+        accepted = "a" * 40
+        policy = {"contract": "EG_SKIP_POLICY_V1", "accepted_ref": accepted,
+                  "lane_id": "lane", "rules": [
+                      {"classname": "C", "name": "case", "condition": "optional"}]}
+        case = '<testcase classname="C" name="case"/>'
+        def run(p=policy, report="<testsuite>" + case + "</testsuite>", conditions=None):
+            return ci.skip_policy_preview(report, p, accepted_ref=accepted, lane_id="lane",
+                                          host_conditions={"optional": True} if conditions is None else conditions,
+                                          command_exit_code=0)
+        for bad in (dict(policy, accepted_ref="b" * 40), dict(policy, lane_id="other"),
+                    dict(policy, rules=policy["rules"] * 2), dict(policy, rules=[{}]),
+                    dict(policy, extra=True)):
+            with self.assertRaises(ci.RouteError):
+                run(bad)
+        with self.assertRaises(ci.RouteError):
+            run(conditions={"optional": 1})
+        with self.assertRaises(ci.RouteError):
+            run(report="<testsuite>" + case * 2 + "</testsuite>")
+        with self.assertRaises(ci.RouteError):
+            run(report='<testsuite tests="2">' + case + "</testsuite>")
+
+
 class RuntimeAuditPreviewTests(unittest.TestCase):
     @staticmethod
     def audit(ids=("unit",)):
