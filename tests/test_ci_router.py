@@ -4293,7 +4293,7 @@ class AcceptedPlanTests(unittest.TestCase):
             lane("lint", "V0", "affected", ["src/**"]),
             lane("unit", "V1", "module", ["src/**"], requires=["lint"]),
             lane("integration", "V2", "module", ["src/**"], requires=["lint"], supersedes=["unit"]),
-            lane("full", "V3", "full", ["src/**"]),
+            lane("full", "V3", "full", []),
         ]
         return cfg
 
@@ -4329,6 +4329,10 @@ class AcceptedPlanTests(unittest.TestCase):
 
     def test_gaps_block_all_specs_and_no_implicit_full(self):
         cfg = self.cfg()
+        invalid = self.cfg()
+        invalid["tests"][-1]["paths"] = ["src/**"]
+        with self.assertRaisesRegex(ci.RouteError, "V2_FULL_SCOPE_MUST_BE_EXPLICIT"):
+            self.plan(invalid, ["src/worker.py"])
         p = self.plan(cfg, ["src/worker.py", "unknown.bin"])
         self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
         self.assertEqual(p["lane_specs"], [])
