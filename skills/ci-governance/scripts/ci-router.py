@@ -554,6 +554,8 @@ def _preview_patterns(value, *, docs=False, required=False):
             or len(set(value)) != len(value)):
         raise RouteError("INVALID_V2_PATTERNS")
     for pattern in value:
+        if pattern.startswith("!"):
+            raise RouteError("V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY")
         if docs:
             validate_doc_pattern(pattern)
         else:
@@ -593,8 +595,6 @@ def preview_structured_rules(config, lane, field):
         if not isinstance(rule, dict) or set(rule) - {"paths", "path_groups", "statuses"}:
             raise RouteError("INVALID_V2_FILTER_RULE")
         patterns = preview_rule_patterns(config, rule, required=True)
-        if any(p.startswith("!") for p in patterns):
-            raise RouteError("V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY")
         statuses = preview_statuses(rule.get("statuses", []))
         if "statuses" in rule and not statuses:
             raise RouteError("EMPTY_V2_FILTER_RULE_STATUSES")
@@ -638,37 +638,46 @@ def preview_lane_patterns(config, lane):
 def preview_filter_evidence(record, filters):
     """Evaluate each distinct status independently, with final exclusion.
 
-    The lane-wide status constraint intersects every rule. Unconditional
-    excludes veto all statuses; a conditional exclude vetoes only its status.
-    A re-created rename source may have both added and deleted events.
+    Path matching is shared across status checks. Preserve path candidates
+    even if a status constraint or exclusion prevents acceptance.
     """
     path = record["path"]
     statuses = sorted(set(record.get("statuses") or ["unknown"]))
     if any(status not in CHANGE_STATUSES for status in statuses):
         raise RouteError("INVALID_PREVIEW_CHANGE_STATUS")
-    def matching(rules, status):
-        hits = []
+
+    def path_matches(rules):
+        result = []
         for rule in rules:
-            if rule["statuses"] and status not in rule["statuses"]:
-                continue
             patterns = [p for p in rule["patterns"] if match(p, path)]
             if patterns:
-                hits.append({"rule": rule["rule"], "patterns": patterns})
-        return hits
+                result.append({"rule": rule["rule"], "patterns": patterns,
+                               "statuses": list(rule["statuses"])})
+        return result
+
+    def status_matches(rules, status):
+        return [{"rule": rule["rule"], "patterns": rule["patterns"]} for rule in rules
+                if not rule["statuses"] or status in rule["statuses"]]
+
+    path_includes = path_matches(filters["include"])
+    path_excludes = path_matches(filters["exclude"])
     evidence = []
     for status in statuses:
         if filters["statuses"] and status not in filters["statuses"]:
-            evidence.append({"status": status, "matched": False,
-                             "reason": "LANE_STATUS_NOT_MATCHED", "includes": [], "excludes": []})
-            continue
-        includes = matching(filters["include"], status)
-        excludes = matching(filters["exclude"], status)
-        accepted = bool(includes) and not excludes
-        evidence.append({"status": status, "matched": accepted,
-                         "reason": "MATCHED" if accepted else
-                                   "EXCLUDED" if excludes else "NO_POSITIVE_MATCH",
-                         "includes": includes, "excludes": excludes})
+            hit = {"status": status, "matched": False, "reason": "LANE_STATUS_NOT_MATCHED",
+                   "includes": [], "excludes": []}
+        else:
+            includes = status_matches(path_includes, status)
+            excludes = status_matches(path_excludes, status)
+            accepted = bool(includes) and not excludes
+            hit = {"status": status, "matched": accepted,
+                   "reason": "MATCHED" if accepted else "EXCLUDED" if excludes else "NO_POSITIVE_MATCH",
+                   "includes": includes, "excludes": excludes}
+        if not hit["matched"] and path_includes:
+            hit["include_candidates"] = path_includes
+        evidence.append(hit)
     return evidence
+
 
 
 def preview_filter_match(record, patterns, excludes=(), statuses=()):
@@ -913,11 +922,12 @@ def _preview_builtin_kind(path, name, parts):
     explicit_test_dir = any(part in ("test", "tests", "__tests__", "selftests", "e2e")
                             for part in parts[:-1])
     swift_test_target = any(part.endswith("Tests") for part in original_parts[:-1])
-    source_like = name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".swift", ".go", ".rs"))
+    source_like = name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx",
+                                 ".mts", ".cts", ".swift", ".go", ".rs", ".sh"))
     if (explicit_test_dir or swift_test_target
             or (source_like and (any(part in ("spec", "specs") for part in parts[:-1])
                                 or name.startswith("test_")
-                                or re.search(r"(?:_test|[.]test|[.]spec)[.](?:py|js|jsx|mjs|cjs|ts|tsx|swift|go|rs)$", name)
+                                or re.search(r"(?:_test|[.]test|[.]spec)[.](?:py|js|jsx|mjs|cjs|ts|tsx|mts|cts|swift|go|rs|sh)$", name)
                                 or original_parts[-1].endswith("Tests.swift")))):
         return "TEST_ONLY", "test_path_convention"
     return None, None
@@ -984,7 +994,7 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
     elif doc and (any(match(p, path) for p in config.get("documentation_paths", []))
                   or (v2 and "/" not in path and name in ROOT_DOCS)):
         kind, reason = "DOCUMENTATION", "descriptive_document_candidate"
-    elif name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".swift",
+    elif name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".swift",
                         ".go", ".rs", ".java", ".kt", ".sh", ".c", ".h", ".cpp")):
         kind, reason = "IMPLEMENTATION", "source_extension"
     else:
@@ -1065,6 +1075,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     evidence = []
     matched = {}
     filter_hits = {}
+    filter_rejections = {}
+    filter_rejection_counts = {}
     integration_matches = {}
     deferred = stage in ("draft", "none")
 
@@ -1104,8 +1116,9 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                          and (path in rule["paths"] if ordinary_doc
                               else any(match(pattern, path) for pattern in rule["paths"]))]
         minimum = max([minimum] + [int(level[1]) for level in policy_levels])
+        unknown_event = any(event["status"] == "unknown" for event in record.get("change_events", []))
         unresolved = bool(record["kind"] == "UNKNOWN" or record["classification_conflict"]
-                          or record["nonregular"] or len(owners) > 1
+                          or unknown_event or record["nonregular"] or len(owners) > 1
                           or (len(contracts) > 1 and not owners)
                           or (bool(owners) and bool(contracts) and not contracts <= owners))
         doc_candidate = (record["kind"] == "DOCUMENTATION" and not unresolved
@@ -1128,6 +1141,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             continue
         if unresolved:
             issue("UNRESOLVED_CHANGE", path=path)
+            if unknown_event:
+                issue("UNRESOLVED_GIT_STATUS", path=path)
             continue
         hits = []
         for lid, lane in lanes.items():
@@ -1138,6 +1153,11 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                 continue
             hits_for_status = preview_filter_evidence(record, lane_filters[lid])
             if not any(hit["matched"] for hit in hits_for_status):
+                if any(hit.get("include_candidates") for hit in hits_for_status):
+                    filter_rejection_counts[lid] = filter_rejection_counts.get(lid, 0) + 1
+                    rejected = filter_rejections.setdefault(lid, [])
+                    if len(rejected) < 32:
+                        rejected.append({"path": path, "events": hits_for_status})
                 continue
             filter_hits[lid, path] = hits_for_status
             if stage not in _domain_preview_stages(lane):
@@ -1295,7 +1315,12 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
                               else "DEFERRED" if deferred
                               else "FULL_SCOPE_NOT_REQUESTED" if lanes[lid]["scope"] == "full" and scope != "full"
-                              else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT")}
+                              else "FILTER_REJECTED" if lid in filter_rejections
+                                   and not any(key[0] == lid for key in filter_hits)
+                              else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT"),
+                             "filter_rejections": filter_rejections.get(lid, []),
+                             "filter_rejection_count": filter_rejection_counts.get(lid, 0),
+                             "filter_rejections_truncated": filter_rejection_counts.get(lid, 0) > 32}
                             for lid in sorted(lanes) if lid not in selected_ids],
                   effective_level=max((lanes[lid]["tier"] for lid in ordered), default="V0"),
                   coverage="PREVIEW_ONLY", test_status="NOT_RUN",
@@ -1336,27 +1361,36 @@ def lightweight_test_candidates(config, classification, inventory):
         if adapter.startswith("swift-"):
             return stem.endswith(("Tests", "Test"))
         return stem.startswith("test_") or stem.endswith("_test")
-    def key(path):
+    def key(path, *, is_test=False):
         stem = Path(path).stem
         if adapter.startswith("python-"):
             stem = stem.replace("-", "_")
-            return stem.removeprefix("test_").removesuffix("_test")
+        if not is_test:
+            return stem
+        if adapter == "python-unittest":
+            return stem.removeprefix("test_") if stem.startswith("test_") else stem.removeprefix("test")
         if adapter == "node":
-            return stem.removesuffix(".test").removesuffix(".spec")
+            return stem.removesuffix(".test").removesuffix(".spec").removeprefix("test-")
         if adapter.startswith("swift-"):
             return stem.removesuffix("Tests").removesuffix("Test")
         return stem.removeprefix("test_").removesuffix("_test")
     available = sorted(set(inventory))
     if any(not safe_path(path) for path in available):
         raise RouteError("INVALID_CANDIDATE_INVENTORY")
+    worktree_only = {record["path"] for record in classification["changes"]
+                     if any(event["git_status"] == "UNTRACKED" for event in record.get("change_events", []))}
     removed_or_special = {record["path"] for record in classification["changes"]
-                          if record["removed"] or record["nonregular"]}
+                          if record["removed"] or record["nonregular"]
+                          or any(event["status"] == "unknown" for event in record.get("change_events", []))}
+    removed_or_special |= worktree_only
     by_key, source_by_key = {}, {}
     for path in available:
         if path in removed_or_special or not inside(path) or not path.lower().endswith(suffixes):
             continue
         if test_file(path):
-            by_key.setdefault(key(path), []).append(path)
+            name_key = key(path, is_test=True)
+            if name_key:
+                by_key.setdefault(name_key, []).append(path)
         else:
             name = path.rsplit("/", 1)[-1]
             builtin, _ = _preview_builtin_kind(path, name.lower(), path.lower().split("/"))
@@ -1368,13 +1402,16 @@ def lightweight_test_candidates(config, classification, inventory):
         kind = record["kind"]
         if (kind not in ("IMPLEMENTATION", "TEST_ONLY") or record["nonregular"]
                 or record["classification_conflict"] or not inside(path)
+                or any(event["status"] == "unknown" for event in record.get("change_events", []))
                 or not path.lower().endswith(suffixes)):
             continue
         if record["removed"] and kind == "TEST_ONLY":
             candidates, status = [], "DELETED_TEST_REVIEW"
         elif kind == "TEST_ONLY":
-            candidates = [path] if path in available and test_file(path) else []
-            status = "CHANGED_TEST_CANDIDATE" if candidates else "TEST_NOT_IN_COMMIT_INVENTORY"
+            candidates = [path] if path in available and path not in removed_or_special and test_file(path) else []
+            status = ("CHANGED_TEST_CANDIDATE" if candidates else
+                      "WORKTREE_ONLY_TEST_REVIEW" if path in worktree_only else
+                      "TEST_CONVENTION_UNVERIFIED" if path in available else "TEST_NOT_IN_COMMIT_INVENTORY")
         else:
             candidates = by_key.get(key(path), [])
             other_sources = sorted(set(source_by_key.get(key(path), [])) - {path})

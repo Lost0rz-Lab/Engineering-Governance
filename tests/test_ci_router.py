@@ -2611,5 +2611,97 @@ class FilterFusionTests(unittest.TestCase):
                                      [(x["status"], x["matched"], x["reason"]) for x in b])
 
 
+
+class FilterFusionAuditTests(unittest.TestCase):
+    def test_v2_polarity_rejected_in_every_shorthand_and_group(self):
+        for field, value in (("paths", ["!src/**"]), ("exclude_paths", ["!src/**"]),
+                             ("include_rules", [{"paths": ["!src/**"]}]),
+                             ("exclude_rules", [{"paths": ["!src/**"]}])):
+            cfg = FilterFusionTests.cfg()
+            cfg["tests"][0][field] = value
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ci.RouteError, "V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY"):
+                    ci.validate_preview_catalog(cfg)
+        cfg = FilterFusionTests.cfg()
+        cfg["path_groups"]["source"] = ["!src/**"]
+        with self.assertRaisesRegex(ci.RouteError, "V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY"):
+            ci.validate_preview_catalog(cfg)
+
+    def test_rejected_lane_records_exact_path_rule_and_status(self):
+        cfg = FilterFusionTests.cfg()
+        events = {"src/rfq/legacy.py": ["added"], "src/rfq/other.py": ["deleted"],
+                  "unrelated.py": ["added"]}
+        p = FilterFusionTests.plan(cfg, events)
+        self.assertEqual(p["selected"], [])
+        lane = p["excluded"][0]
+        self.assertEqual(lane["reason"], "FILTER_REJECTED")
+        self.assertEqual(lane["filter_rejection_count"], 2)
+        self.assertFalse(lane["filter_rejections_truncated"])
+        by = {x["path"]: x["events"][0] for x in lane["filter_rejections"]}
+        self.assertEqual(by["src/rfq/legacy.py"]["reason"], "EXCLUDED")
+        self.assertEqual(by["src/rfq/legacy.py"]["excludes"][0]["rule"], "exclude_rules[0]")
+        self.assertEqual(by["src/rfq/other.py"]["reason"], "NO_POSITIVE_MATCH")
+        self.assertEqual(by["src/rfq/other.py"]["include_candidates"][0]["statuses"],
+                         ["added", "modified"])
+        self.assertNotIn("unrelated.py", by)
+        cfg["tests"][0]["change_statuses"] = ["modified"]
+        p = FilterFusionTests.plan(cfg, {"src/rfq/new.py": ["added"]})
+        self.assertEqual(p["excluded"][0]["filter_rejections"][0]["events"][0]["reason"],
+                         "LANE_STATUS_NOT_MATCHED")
+
+    def test_rejection_report_is_bounded_and_not_a_false_exclusion_reason(self):
+        cfg = FilterFusionTests.cfg()
+        paths = {f"src/rfq/item{i:02}.py": ["deleted"] for i in range(40)}
+        p = FilterFusionTests.plan(cfg, paths)
+        lane = p["excluded"][0]
+        self.assertEqual(lane["filter_rejection_count"], 40)
+        self.assertEqual(len(lane["filter_rejections"]), 32)
+        self.assertTrue(lane["filter_rejections_truncated"])
+        cfg["tests"][0]["stages"] = ["release"]
+        paths["src/rfq/current.py"] = ["modified"]
+        p = FilterFusionTests.plan(cfg, paths)
+        self.assertEqual(p["excluded"][0]["reason"], "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT")
+        self.assertEqual(p["excluded"][0]["filter_rejection_count"], 40)
+
+    def test_explicit_unknown_git_status_does_not_prove_coverage(self):
+        for mode in ("domain", "lightweight"):
+            cfg = FilterFusionTests.cfg(mode)
+            cfg["tests"][0]["include_rules"] = [{"path_groups": ["source"], "statuses": ["unknown"]}]
+            p = FilterFusionTests.plan(cfg, {"src/rfq/a.py": ["unknown"]})
+            self.assertEqual(p["selected"], [])
+            self.assertEqual({x["code"] for x in p["mapping_issues"]},
+                             {"UNRESOLVED_CHANGE", "UNRESOLVED_GIT_STATUS"})
+            self.assertTrue(p["path_impacts"][0]["unresolved"])
+
+    def test_candidate_normalization_agrees_with_supported_framework_names(self):
+        helper = LightweightFoundationTests()
+        for adapter, source, test in (
+            ("node", "src/worker.mts", "tests/worker.test.mts"),
+            ("node", "src/worker.cts", "tests/worker.spec.cts"),
+            ("node", "src/worker.js", "tests/test-worker.js"),
+            ("python-unittest", "src/worker.py", "tests/testworker.py"),
+            ("python-unittest", "src/Worker.py", "tests/testWorker.py"),
+            ("shell", "src/worker.sh", "test_worker.sh"),
+            ("swift-xcode", "Sources/WindowTest.swift", "Tests/WindowTestTests.swift"),
+        ):
+            with self.subTest(adapter=adapter, test=test):
+                cfg = helper.cfg(adapter)
+                p = helper.plan([source], [source, test], cfg)
+                self.assertEqual(p["test_candidates"][0]["candidate_files"], [test])
+                self.assertFalse(p["test_candidates"][0]["coverage_proven"])
+
+    def test_local_recreated_test_is_not_available_commit_evidence(self):
+        helper = LightweightFoundationTests()
+        cfg = helper.cfg()
+        events = {"tests/test_worker.py": [{"status": "deleted", "git_status": "D"},
+                                          {"status": "added", "git_status": "UNTRACKED"}]}
+        p = helper.plan(["src/worker.py", "tests/test_worker.py"],
+                        ["src/worker.py", "tests/test_worker.py"], cfg, change_events=events)
+        by = {x["path"]: x for x in p["test_candidates"]}
+        self.assertEqual(by["src/worker.py"]["candidate_files"], [])
+        self.assertEqual(by["tests/test_worker.py"]["status"], "WORKTREE_ONLY_TEST_REVIEW")
+        self.assertEqual(by["tests/test_worker.py"]["candidate_files"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
