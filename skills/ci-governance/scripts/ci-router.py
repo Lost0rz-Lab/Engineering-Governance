@@ -1572,8 +1572,9 @@ def _node_framework_target_recipe(relative, manifest_raw, all_paths, root):
     """Default-discovery Jest/Vitest proposals, not runtime verification."""
     try:
         manifest = json.loads(manifest_raw)
-    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
-        raise RouteError("NODE_MANIFEST_INVALID") from exc
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        # Keep native Node's existing error handling and recipe semantics.
+        return None
     scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
     script = scripts.get("test") if isinstance(scripts, dict) else None
     tokens = script.split() if isinstance(script, str) else []
@@ -1604,16 +1605,27 @@ def _node_framework_target_recipe(relative, manifest_raw, all_paths, root):
             declarations.append((field, table[framework]))
     if (len(declarations) != 1 or declarations[0][0] not in ("dependencies", "devDependencies")
             or not isinstance(declarations[0][1], str)
-            or not re.fullmatch(r"[\^~]?[0-9]+\.[0-9]+\.[0-9]+", declarations[0][1])):
+            or not re.fullmatch(r"[\^~]?(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})",
+                                declarations[0][1])):
         raise RouteError("NODE_FRAMEWORK_DEPENDENCY_UNVERIFIED")
+    major = int(declarations[0][1].lstrip("^~").split(".")[0])
+    if major not in ({"jest": (29, 30), "vitest": (1, 2, 3, 4)}[framework]):
+        raise RouteError("NODE_FRAMEWORK_VERSION_REQUIRES_REVIEW")
     if any(key in manifest for key in ("workspaces", "jest", "vitest")):
         raise RouteError("NODE_FRAMEWORK_CONFIG_REQUIRES_REVIEW")
+    if any(part.casefold() in ("node_modules", "dist", "build", "coverage", "vendor", "cypress")
+           or part.startswith(".") for part in relative.split("/")[:-1]):
+        raise RouteError("NODE_FRAMEWORK_DEFAULT_EXCLUDED_PATH")
     prefix = "" if root == "." else root + "/"
     target_path = prefix + relative
     ancestors = {""}
     if root != ".":
         parts = root.casefold().split("/")
         ancestors.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    relative_parts = relative.casefold().split("/")[:-1]
+    candidate_parents = {prefix.casefold().rstrip("/")}
+    candidate_parents.update(prefix.casefold() + "/".join(relative_parts[:i])
+                             for i in range(1, len(relative_parts) + 1))
     for path in all_paths:
         parent, _, name = path.casefold().rpartition("/")
         if parent not in ancestors and not path.casefold().startswith(prefix.casefold()):
@@ -1622,7 +1634,8 @@ def _node_framework_target_recipe(relative, manifest_raw, all_paths, root):
                 or re.fullmatch(r"vitest\.(?:workspace|projects)(?:\..+)?", name)
                 or name in ("pnpm-workspace.yaml", ".yarnrc.yml", ".pnp.cjs", ".pnp.js")):
             raise RouteError("NODE_FRAMEWORK_CONFIG_REQUIRES_REVIEW")
-        if name == "package.json" and parent in ancestors and path != prefix + "package.json":
+        if (name == "package.json" and parent in (ancestors | candidate_parents)
+                and path != prefix + "package.json"):
             raise RouteError("NODE_FRAMEWORK_PACKAGE_BOUNDARY_REQUIRES_REVIEW")
     filename = relative.rsplit("/", 1)[-1]
     if framework == "jest":
