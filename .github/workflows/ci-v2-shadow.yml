@@ -3,6 +3,12 @@ name: Engineering Governance V2 shadow verification
 # Explicit opt-in caller only. This is not the V1 required Ready check.
 on:
   workflow_call:
+    inputs:
+      capabilities_path:
+        description: Accepted catalog path (self-shadow pilot path is Governance-only)
+        type: string
+        default: .github/ci-capabilities.json
+        required: false
 
 permissions:
   contents: read
@@ -65,6 +71,7 @@ jobs:
           EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
           EG_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EG_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EG_CAPABILITIES_PATH: ${{ inputs.capabilities_path }}
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/eg-v2-shadow-receipt.json"

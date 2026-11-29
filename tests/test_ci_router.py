@@ -4667,7 +4667,9 @@ class AcceptedRunTests(unittest.TestCase):
                             {"EG_BASE_REF": "feature"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
                             {"EG_WORKFLOW_REF": workflow_repo+"/"+workflow_path+"@main"},
                             {"EG_ROUTER_SHA": "0"*40}, {"GITHUB_RUN_ATTEMPT": "0"},
-                            {"GITHUB_SHA": plan["head"]}, {"EG_HEAD_SHA": plan["base"]}):
+                            {"GITHUB_SHA": plan["head"]}, {"EG_HEAD_SHA": plan["base"]},
+                            {"EG_CAPABILITIES_PATH": "scripts/self-shadow-capabilities.json"},
+                            {"EG_CAPABILITIES_PATH": "unaccepted.json"}):
                 p = invoke(**changes)
                 self.assertEqual(p.returncode, 2, (changes, p.stdout, p.stderr))
             p = invoke()
@@ -4686,6 +4688,58 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertTrue(result["review_required"])
             git("update-ref", "refs/remotes/origin/main", plan["head"])
             self.assertIn("SHADOW_MERGE_TREE_OR_ACCEPTED_REF_MISMATCH", invoke().stderr)
+
+
+class SelfShadowBaselineTests(unittest.TestCase):
+    def test_pilot_catalog_retains_all_disjoint_suites_for_critical_change(self):
+        path = "scripts/self-shadow-capabilities.json"
+        cfg = json.loads((ROOT / path).read_text())
+        ci.validate_preview_catalog(cfg)
+        self.assertEqual(cfg["mode"], "lightweight")
+        for changed in (".github/workflows/governance-contract-checks.yml",
+                        "tests/test_ci_router.py", "scripts/ci-unittest-junit.py"):
+            with self.subTest(changed=changed):
+                cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
+                    change_events={changed: [{"status": "modified", "git_status": "M"}]})
+                plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
+                self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW", plan["mapping_issues"])
+                self.assertEqual(set(plan["selected_lane_ids"]),
+                    {"workflow-contracts", "packaging-contracts", "router-contracts"})
+                self.assertEqual(plan["pruned_lane_ids"], [])
+                self.assertEqual({lane["command"][-1] for lane in plan["lane_specs"]},
+                    {"test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py"})
+        self.assertEqual(json.loads((ROOT / ".github/ci-capabilities.json").read_text())["contract"], ci.CONTRACT)
+
+    def test_unittest_adapter_reports_observed_cases_without_false_pass(self):
+        wrapper = ROOT / "scripts/ci-unittest-junit.py"
+        cases = [
+            ("def test_ok(self):\n        self.assertTrue(True)\n", 0, {"passed": 1}),
+            ("def test_fail(self):\n        self.fail('failure')\n", 1, {"failures": 1}),
+            ("def test_error(self):\n        raise RuntimeError('error')\n", 1, {"errors": 1}),
+            ("def test_skip(self):\n        self.skipTest('skip')\n", 1, {"skipped": 1}),
+            ("def test_sub(self):\n        for i in range(3):\n            with self.subTest(i=i):\n                self.assertTrue(i == 0)\n", 1, {"failures": 1}),
+            ("def test_sub(self):\n        for i in range(3):\n            with self.subTest(i=i):\n                self.assertTrue(i >= 0)\n", 0, {"passed": 1}),
+        ]
+        for method, expected, fields in cases:
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "tests").mkdir()
+                (root / "tests/test_ci_router.py").write_text("import unittest\nclass Example(unittest.TestCase):\n    "+method)
+                report = root / "report.xml"
+                proc = subprocess.run([sys.executable, "-B", str(wrapper), "--pattern", "test_ci_router.py"],
+                                      cwd=root, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, expected, proc.stderr)
+                counts, _ = ci._junit_counts(report.read_text())
+                self.assertEqual(counts["tests"], 1)
+                for key, value in fields.items():
+                    self.assertEqual(counts[key], value)
+                old = report.read_bytes()
+                again = subprocess.run([sys.executable, "-B", str(wrapper), "--pattern", "test_ci_router.py"],
+                                      cwd=root, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                      capture_output=True, text=True)
+                self.assertNotEqual(again.returncode, 0)
+                self.assertEqual(report.read_bytes(), old)
 
 
 if __name__ == "__main__":
