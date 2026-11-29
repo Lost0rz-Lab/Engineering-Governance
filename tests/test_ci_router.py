@@ -2754,6 +2754,136 @@ class LightweightTargetPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ci.RouteError, "NODE_NATIVE_EXTENSION_UNVERIFIED"):
             ci._node_native_target_recipe("tests/worker.test.ts", manifest("node --test tests/*.test.ts"))
 
+    def test_node_framework_default_recipes_and_negative_boundaries(self):
+        def manifest(script, framework, version=None, **extra):
+            version = version or ("^30.0.0" if framework == "jest" else "^3.0.0")
+            return json.dumps({"scripts": {"test": script}, "devDependencies": {framework: version},
+                               **extra}).encode()
+        jest = manifest("jest --runInBand", "jest")
+        vitest = manifest("vitest run", "vitest")
+        for relative, raw, recipe, argv, scope in (
+            ("tests/worker.test.js", jest, "jest-test-file",
+             ["./node_modules/.bin/jest", "--runInBand", "--runTestsByPath", "--",
+              "./tests/worker.test.js"], "test-file"),
+            ("tests/worker.test.ts", vitest, "vitest-file-filter",
+             ["./node_modules/.bin/vitest", "run", "./tests/worker.test.ts"], "file-filter"),
+        ):
+            result = ci._node_framework_target_recipe(relative, raw, {relative, "package.json"}, ".")
+            self.assertEqual(result[:2], (recipe, argv))
+            self.assertEqual(result[3], scope)
+        self.assertIsNone(ci._node_framework_target_recipe("tests/a.test.js",
+            b'{"scripts":{"test":"node --test tests/*.test.js"}}', set(), "."))
+        for raw, relative, paths, root in (
+            (manifest("jest --passWithNoTests", "jest"), "tests/a.test.js", set(), "."),
+            (manifest("vitest run --config custom.ts", "vitest"), "tests/a.test.ts", set(), "."),
+            (manifest("vitest run", "vitest", "workspace:*"), "tests/a.test.ts", set(), "."),
+            (manifest("jest", "jest", jest={"testMatch": []}), "tests/a.test.js", set(), "."),
+            (manifest("jest", "jest", dependencies={"jest": "1.2.3"}), "tests/a.test.js", set(), "."),
+            (b'{"scripts":{"test":"jest","test":"jest"},"devDependencies":{"jest":"1.2.3"}}',
+             "tests/a.test.js", set(), "."),
+            (b'{"scripts":{"test":"vitest run","pretest":"build"},"devDependencies":{"vitest":"1.2.3"}}',
+             "tests/a.test.ts", set(), "."),
+            (jest, "tests/a.test.ts", set(), "."),
+            (vitest, "tests/test-a.ts", set(), "."),
+            (vitest, "tests/a.test.ts", {"vitest.config.ts"}, "."),
+            (vitest, "tests/a.test.ts", {"packages/foo/tests/a.test.ts"}, "."),
+            (vitest, "tests/a.test.ts", {"vite.config.js"}, "pkg"),
+            (jest, "tests/a.test.js", {"package.json"}, "pkg"),
+            (jest, "tests/a.test.js", {"tests/A.TEST.JS"}, "."),
+            (jest, "tests/a.test.js", {"Tests/Package.JSON"}, "."),
+            (jest, "node_modules/a.test.js", set(), "."),
+            (vitest, "dist/a.test.ts", set(), "."),
+            (manifest("jest", "jest", "28.0.0"), "tests/a.test.js", set(), "."),
+            (manifest("vitest run", "vitest", "999.0.0"), "tests/a.test.ts", set(), "."),
+        ):
+            with self.subTest(relative=relative, paths=paths, raw=raw):
+                with self.assertRaises(ci.RouteError):
+                    ci._node_framework_target_recipe(relative, raw, paths, root)
+
+    def test_node_framework_preview_evidence_and_deferred_gates(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg("node")
+        for framework, extension, scope in (("jest", "js", "test-file"), ("vitest", "ts", "file-filter")):
+            paths = [f"src/worker.{extension}", f"tests/worker.test.{extension}"]
+            inventory = paths + ["package.json"]
+            cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+            raw = json.dumps({"scripts": {"test": "jest" if framework == "jest" else "vitest run"},
+                              "devDependencies": {framework: "30.0.0" if framework == "jest" else "3.2.1"}}).encode()
+            def read(repo, head, path, inventory):
+                return raw if path == "package.json" else b"// test source"
+            with patch.object(ci, "_read_target_blob", side_effect=read) as mocked:
+                p = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40)
+            self.assertEqual(mocked.call_count, 2)
+            self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+            proposal = p["target_proposals"][0]["proposal"]
+            self.assertEqual(proposal["target_scope"], scope)
+            self.assertEqual(proposal["execution_authority"], "NONE")
+            self.assertFalse(proposal["runtime_discovery_verified"])
+            self.assertFalse(proposal["coverage_proven"])
+            self.assertEqual([x["path"] for x in proposal["evidence_blobs"]], [paths[1], "package.json"])
+            for special in (False, True):
+                config_path = framework + ".config.js"
+                with patch.object(ci, "_read_target_blob", side_effect=read):
+                    p = ci.lightweight_target_preview(cfg, cls, inventory + ([] if special else [config_path]),
+                        Path("."), "b"*40, nonregular_paths=[config_path] if special else [])
+                self.assertTrue(all(x["status"] == "NODE_FRAMEWORK_CONFIG_REQUIRES_REVIEW"
+                                    and x["proposal"] is None for x in p["target_proposals"]))
+            for stage, trust in (("draft", "internal"), ("ready", "fork")):
+                with patch.object(ci, "_read_target_blob") as mocked:
+                    p = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40,
+                                                       stage=stage, source_trust=trust)
+                mocked.assert_not_called()
+                self.assertTrue(all(x["proposal"] is None for x in p["target_proposals"]))
+
+    def test_node_framework_cli_committed_manifest_and_test_evidence(self):
+        import hashlib
+        for framework, ext, script, version in (
+            ("jest", "js", "jest", "29.7.0"), ("vitest", "ts", "vitest run", "3.2.1")
+        ):
+            with self.subTest(framework=framework), tempfile.TemporaryDirectory() as d:
+                repo = Path(d)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+                git("init", "-q")
+                git("config", "user.name", "test")
+                git("config", "user.email", "test@example.invalid")
+                (repo / ".github").mkdir()
+                (repo / ".github/ci-capabilities.json").write_text(
+                    json.dumps(LightweightFoundationTests.cfg("node")))
+                source = repo / f"src/worker.{ext}"
+                candidate = repo / f"tests/worker.test.{ext}"
+                source.parent.mkdir()
+                candidate.parent.mkdir()
+                source.write_text("export const x = 1;\n")
+                candidate.write_text("// static evidence; no runner invoked\n")
+                manifest = repo / "package.json"
+                manifest.write_text(json.dumps({"scripts": {"test": script},
+                                                "devDependencies": {framework: version}}))
+                committed = manifest.read_bytes()
+                test_blob = candidate.read_bytes()
+                git("add", "-A")
+                git("commit", "-qm", "base")
+                base = git("rev-parse", "HEAD")
+                source.write_text("export const x = 2;\n")
+                git("commit", "-qam", "head")
+                head = git("rev-parse", "HEAD")
+                manifest.write_text("invalid local JSON")
+                candidate.write_text("invalid local test")
+                proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                       "--repo-root", d, "--base", base, "--head", head],
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                report = json.loads(proc.stdout)
+                row = report["target_proposals"][0]
+                self.assertEqual(row["status"], "STATIC_RECIPE_PROPOSED")
+                proposal = row["proposal"]
+                self.assertEqual(proposal["head"], head)
+                self.assertEqual([b["sha256"] for b in proposal["evidence_blobs"]],
+                                 [hashlib.sha256(test_blob).hexdigest(), hashlib.sha256(committed).hexdigest()])
+                self.assertEqual(report["test_status"], "NOT_RUN")
+                self.assertFalse(report["execution_allowed"])
+                self.assertFalse((repo / "node_modules").exists())
+
     def test_target_path_grammar(self):
         self.assertEqual(ci._target_relative("pkg", "pkg/tests/test worker.py"), "tests/test worker.py")
         for path in ("other/test.py", "pkg/../test.py", "pkg/tests/test*.py", "pkg/.hidden/test.py",

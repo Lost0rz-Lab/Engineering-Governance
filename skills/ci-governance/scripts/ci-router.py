@@ -1568,6 +1568,102 @@ def _node_native_target_recipe(relative, manifest_raw):
     return "node-native-test-file", argv + ["./" + relative], ["package.json:scripts.test"]
 
 
+def _node_framework_target_recipe(relative, manifest_raw, all_paths, root):
+    """Default-discovery Jest/Vitest proposals, not runtime verification."""
+    try:
+        manifest = json.loads(manifest_raw)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        # Keep native Node's existing error handling and recipe semantics.
+        return None
+    scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    tokens = script.split() if isinstance(script, str) else []
+    if not tokens or tokens[0] not in ("jest", "vitest"):
+        return None
+    framework = tokens[0]
+
+    def strict_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise RouteError("NODE_FRAMEWORK_MANIFEST_DUPLICATE_KEY")
+            result[key] = value
+        return result
+
+    manifest = json.loads(manifest_raw, object_pairs_hook=strict_object)
+    if "pretest" in scripts or "posttest" in scripts:
+        raise RouteError("NODE_TEST_LIFECYCLE_REQUIRES_REVIEW")
+    supported = {"jest": ("jest", "jest --runInBand"), "vitest": ("vitest run",)}
+    if script not in supported[framework]:
+        raise RouteError("NODE_FRAMEWORK_TEST_SCRIPT_REQUIRES_REVIEW")
+    declarations = []
+    for field in ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies"):
+        table = manifest.get(field, {})
+        if not isinstance(table, dict):
+            raise RouteError("NODE_FRAMEWORK_DEPENDENCY_UNVERIFIED")
+        if framework in table:
+            declarations.append((field, table[framework]))
+    if (len(declarations) != 1 or declarations[0][0] not in ("dependencies", "devDependencies")
+            or not isinstance(declarations[0][1], str)
+            or not re.fullmatch(r"[\^~]?(?:0|[1-9][0-9]{0,2})\.(?:0|[1-9][0-9]{0,4})\.(?:0|[1-9][0-9]{0,4})",
+                                declarations[0][1])):
+        raise RouteError("NODE_FRAMEWORK_DEPENDENCY_UNVERIFIED")
+    major = int(declarations[0][1].lstrip("^~").split(".")[0])
+    if major not in ({"jest": (29, 30), "vitest": (1, 2, 3, 4)}[framework]):
+        raise RouteError("NODE_FRAMEWORK_VERSION_REQUIRES_REVIEW")
+    if any(key in manifest for key in ("workspaces", "jest", "vitest")):
+        raise RouteError("NODE_FRAMEWORK_CONFIG_REQUIRES_REVIEW")
+    if any(part.casefold() in ("node_modules", "dist", "build", "coverage", "vendor", "cypress")
+           or part.startswith(".") for part in relative.split("/")[:-1]):
+        raise RouteError("NODE_FRAMEWORK_DEFAULT_EXCLUDED_PATH")
+    prefix = "" if root == "." else root + "/"
+    target_path = prefix + relative
+    ancestors = {""}
+    if root != ".":
+        parts = root.casefold().split("/")
+        ancestors.update("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+    relative_parts = relative.casefold().split("/")[:-1]
+    candidate_parents = {prefix.casefold().rstrip("/")}
+    candidate_parents.update(prefix.casefold() + "/".join(relative_parts[:i])
+                             for i in range(1, len(relative_parts) + 1))
+    for path in all_paths:
+        parent, _, name = path.casefold().rpartition("/")
+        if parent not in ancestors and not path.casefold().startswith(prefix.casefold()):
+            continue
+        if (re.fullmatch(r"(?:jest|vitest|vite)\.config(?:\..+)?", name)
+                or re.fullmatch(r"vitest\.(?:workspace|projects)(?:\..+)?", name)
+                or name in ("pnpm-workspace.yaml", ".yarnrc.yml", ".pnp.cjs", ".pnp.js")):
+            raise RouteError("NODE_FRAMEWORK_CONFIG_REQUIRES_REVIEW")
+        if (name == "package.json" and parent in (ancestors | candidate_parents)
+                and path != prefix + "package.json"):
+            raise RouteError("NODE_FRAMEWORK_PACKAGE_BOUNDARY_REQUIRES_REVIEW")
+    filename = relative.rsplit("/", 1)[-1]
+    if framework == "jest":
+        if (not relative.endswith((".js", ".jsx"))
+                or not (re.search(r"\.(?:test|spec)\.jsx?$", filename)
+                        or "__tests__" in relative.split("/")[:-1])):
+            raise RouteError("JEST_DEFAULT_DISCOVERY_UNVERIFIED")
+        argv = ["./node_modules/.bin/jest"]
+        if script.endswith(" --runInBand"):
+            argv.append("--runInBand")
+        argv += ["--runTestsByPath", "--", "./" + relative]
+        recipe, scope = "jest-test-file", "test-file"
+    else:
+        if not re.search(r"\.(?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$", filename):
+            raise RouteError("VITEST_DEFAULT_DISCOVERY_UNVERIFIED")
+        # Vitest's positional argument matches substrings of paths.
+        if any(path != target_path and relative.casefold() in path.casefold()
+               for path in all_paths):
+            raise RouteError("VITEST_FILE_FILTER_AMBIGUOUS")
+        argv = ["./node_modules/.bin/vitest", "run", "./" + relative]
+        recipe, scope = "vitest-file-filter", "file-filter"
+    if any(path != target_path and path.casefold() == target_path.casefold()
+           for path in all_paths):
+        raise RouteError("NODE_FRAMEWORK_TARGET_PATH_AMBIGUOUS")
+    return recipe, argv, ["package.json:scripts.test",
+                          "package.json:" + declarations[0][0] + "." + framework], scope
+
+
 def _swift_package_target_recipe(relative, manifest_raw, options):
     """Propose a target-scoped filter for a deliberately literal SwiftPM subset.
 
@@ -2040,6 +2136,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             _xcode_adapter_identity(config.get("adapter_options", {}))
         raw = read_blob(path)
         blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
+        framework_scope = None
         if adapter == "node":
             # Do not let an outer package's glob claim an inner package's tests.
             parts = relative.split("/")[:-1]
@@ -2050,7 +2147,11 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
                     raise RouteError("NODE_NESTED_PACKAGE_REQUIRES_ADAPTER_ROOT")
             manifest = "package.json" if root == "." else root + "/package.json"
             manifest_raw = read_blob(manifest)
-            recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
+            framework = _node_framework_target_recipe(relative, manifest_raw, all_paths, root)
+            if framework is None:
+                recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
+            else:
+                recipe, argv, declarations, framework_scope = framework
             blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
         elif adapter == "swift-package":
             manifest = "Package.swift" if root == "." else root + "/Package.swift"
@@ -2090,6 +2191,9 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             proposal["target_scope"] = "test-target"
         if adapter == "swift-xcode":
             proposal["runtime_parameters_required"] = ["destination", "runner", "build_settings"]
+        if framework_scope:
+            proposal["target_scope"] = framework_scope
+            proposal["runtime_parameters_required"] = ["installed_framework", "effective_config", "discovery"]
         return proposal
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
