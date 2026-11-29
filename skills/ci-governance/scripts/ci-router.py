@@ -32,6 +32,7 @@ LINE_AUDIT_PREVIEW = "EG_CI_LINE_AUDIT_PREVIEW_V1"
 LINE_PATH_LIMIT = 64
 LINE_FILE_LIMIT = 10000
 LINE_TOTAL_LIMIT = 20000
+LINE_OBLIGATION_WORK_LIMIT = 2000000
 RUNTIME_INPUT_LIMIT = 2000000
 JUNIT_REPORT_LIMIT = 512000
 JUNIT_CASE_LIMIT = 10000
@@ -2892,6 +2893,7 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
             coverage[lid, path] = hits
     path_rows = {row["path"]: row for row in audit["path_audit"]}
     obligations = []
+    work_units = 0
     for source in sources:
         if source["status"] != "CHANGED_HEAD_LINES":
             continue
@@ -2899,6 +2901,15 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
         lines = source["changed_head_lines"]
         for obligation in path_rows[path]["obligations"]:
             declared = obligation["declared_lanes"]
+            work = len(lines) * max(1, len(declared))
+            if work_units + work > LINE_OBLIGATION_WORK_LIMIT:
+                obligations.append({"path": path, "domain": obligation["domain"], "status": obligation["status"],
+                    "declared_lane_ids": declared, "usable_report_lane_ids": [], "lane_reports": [],
+                    "reported_hit_count": None, "reported_zero_count": None, "missing_line_count": None,
+                    "overlapping_usable_hit_count": None, "reported_zero_sample": [], "missing_line_sample": [],
+                    "line_status": "LINE_OBLIGATION_BUDGET_EXCEEDED"})
+                continue
+            work_units += work
             usable = sorted(lid for lid in declared if lid in eligible and (lid, path) in coverage)
             lane_rows = []
             hit_lanes = {}
@@ -2934,7 +2945,10 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
             "audit_sha256": runtime["audit_sha256"], "runtime_audit": runtime,
             "source_inventory": sources, "line_obligations": obligations,
             "prerequisite_blocked_lane_ids": sorted(prerequisite_blocked),
-            "reported_line_entry_count": entry_count,
+            "reported_line_entry_count": entry_count, "obligation_work_units": work_units,
+            "supplied_line_envelope_sha256": hashlib.sha256(
+                json.dumps(evidence, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            ).hexdigest(),
             "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED", "freshness_verified": False,
             "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
             "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
