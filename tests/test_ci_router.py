@@ -3982,6 +3982,12 @@ class LineAuditPreviewTests(unittest.TestCase):
         self.assertFalse(p["execution_allowed"])
         self.assertFalse(p["freshness_verified"])
         self.assertEqual(p["pruned_lane_ids"], [])
+        self.assertEqual(len(p["supplied_line_envelope_sha256"]), 64)
+        with patch.object(ci, "LINE_OBLIGATION_WORK_LIMIT", 5):
+            limited = audit(evidence)
+        self.assertEqual(limited["line_obligations"][0]["line_status"], "LINE_OBLIGATION_BUDGET_EXCEEDED")
+        self.assertIsNone(limited["line_obligations"][0]["reported_hit_count"])
+        self.assertTrue(limited["review_required"])
         # Remove the setup report; a claimed passing dependent is ineligible.
         evidence["runtime_evidence"]["lanes"] = lanes[1:]
         p = audit(evidence)
