@@ -316,9 +316,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Python governance contracts", v1)
         self.assertNotIn("ci-v2-shadow.yml@", v1)
         self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("if:")],
-                         ["if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && (github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-full-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-empty-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-negative-20261129')"])
+                         ["if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && (github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-full-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-empty-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-negative-20261129')"])
         self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("uses:")],
-                         ["uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e075deffc2c59a643f5f4ae6dc8d35ba01950e75"])
+                         ["uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3"])
         self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", pilot)
         self.assertNotIn("secrets:", pilot)
 
