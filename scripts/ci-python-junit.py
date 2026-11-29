@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from fnmatch import fnmatchcase
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -24,6 +26,9 @@ spec.loader.exec_module(adapter)
 PATTERN = re.compile(r"test_[A-Za-z0-9_]*\.py|test_\*\.py")
 TEST_FILE = re.compile(r"tests/(?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_]+\.py")
 MAX_REPORT = 512000
+GROUP_PATTERN = re.compile(r"test_[A-Za-z0-9_*]{1,100}\.py")
+MAX_GROUPS = 8
+MAX_FILES = 512
 
 
 def test_path(root, value, *, directory=False):
@@ -70,6 +75,47 @@ def run_unittest(pattern, report):
                  and len(result.outcomes) == result.testsRun and not counts["skipped"]) else 1
 
 
+def committed_group(root, folder, pattern):
+    """Match a bounded immediate directory against the checked-out HEAD tree."""
+    directory = test_path(root, folder, directory=True)
+    result = subprocess.run(
+        ["git", "ls-tree", "-z", "HEAD:" + folder], cwd=root,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    matches = set()
+    for entry in result.stdout.split(b"\0"):
+        if not entry:
+            continue
+        header, name = entry.split(b"\t", 1)
+        name = os.fsdecode(name)
+        if not fnmatchcase(name, pattern):
+            continue
+        mode, kind, _ = header.split()
+        if mode not in (b"100644", b"100755") or kind != b"blob":
+            raise ValueError("dynamic group includes nonregular committed entry")
+        path = folder + "/" + name
+        test_path(root, path)
+        matches.add(path)
+    actual = {folder + "/" + p.name for p in directory.iterdir()
+              if fnmatchcase(p.name, pattern)}
+    if not matches or actual != matches or len(matches) > MAX_FILES:
+        raise ValueError("dynamic group empty, excessive or differs from HEAD")
+    return matches
+
+
+def dynamic_pytest_files(root, groups, validate_json_examples):
+    if (not groups or len(groups) > MAX_GROUPS or len(set(groups)) != len(groups)
+            or any(not GROUP_PATTERN.fullmatch(p) for p in groups)):
+        raise ValueError("bounded distinct test groups required")
+    files = sorted(set().union(*(committed_group(root, "tests", p) for p in groups)))
+    if len(files) > MAX_FILES or any(not TEST_FILE.fullmatch(p) for p in files):
+        raise ValueError("unsupported dynamic pytest file inventory")
+    if validate_json_examples:
+        for path in sorted(committed_group(root, "examples", "*.json")):
+            with (root / path).open(encoding="utf-8") as stream:
+                json.load(stream)
+    return files
+
+
 def run_pytest(files, report, root):
     for name in files:
         if not TEST_FILE.fullmatch(name):
@@ -107,6 +153,9 @@ def main():
     unit.add_argument("--pattern", required=True)
     pytest = commands.add_parser("pytest")
     pytest.add_argument("files", nargs="+")
+    dynamic = commands.add_parser("pytest-groups")
+    dynamic.add_argument("--group", action="append", required=True)
+    dynamic.add_argument("--validate-json-examples", action="store_true")
     args = parser.parse_args()
     root = Path.cwd().resolve()
     try:
@@ -117,8 +166,12 @@ def main():
                 raise ValueError("unsupported unittest pattern")
             sys.path.insert(0, str(root))
             return run_unittest(args.pattern, report)
+        if args.runner == "pytest-groups":
+            files = dynamic_pytest_files(root, args.group, args.validate_json_examples)
+            print("Selected committed test files:", *files, sep="\n", file=sys.stderr)
+            return run_pytest(files, report, root)
         return run_pytest(args.files, report, root)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print("EG_CI_PYTHON_REPORT_FAILED: " + str(exc), file=sys.stderr)
         return 2
 
