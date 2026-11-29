@@ -162,10 +162,22 @@ jobs:
           assert (root / ".github/ISSUE_TEMPLATE/task-plan.md").is_file()
           assert not (root / ".github/ISSUE_TEMPLATE/execution-spec.yml").exists()
           PY
+          # Compare standalone routers in the same isolated Python environment.
+          # A trusted check is never removed. Recheck the candidate when its
+          # bytes differ, its file identity is uncertain, or no trusted check ran.
+          candidate_router="skills/ci-governance/scripts/ci-router.py"
+          trusted_router="$RUNNER_TEMP/trusted-ci-router.py"
           if [[ "${{ steps.scope.outputs.has_trusted_router }}" == "true" ]]; then
-            python3 "$RUNNER_TEMP/trusted-ci-router.py" check-catalog --repo-root . --require-complete-mapping
+            python3 -I "$trusted_router" check-catalog --repo-root . --require-complete-mapping
+            if [[ -f "$candidate_router" && ! -L "$candidate_router" && -f "$trusted_router" && ! -L "$trusted_router" ]] &&
+                cmp -s -- "$trusted_router" "$candidate_router"; then
+              echo "CATALOG_CHECK_REUSED_IDENTICAL_ROUTER"
+            else
+              python3 -I "$candidate_router" check-catalog --repo-root . --require-complete-mapping
+            fi
+          else
+            python3 -I "$candidate_router" check-catalog --repo-root . --require-complete-mapping
           fi
-          python3 skills/ci-governance/scripts/ci-router.py check-catalog --repo-root . --require-complete-mapping
 
       - name: Execute planned PR checks
         if: steps.scope.outputs.use_plan == 'true'
