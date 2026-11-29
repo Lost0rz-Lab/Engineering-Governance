@@ -25,6 +25,11 @@ DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
 LIGHTWEIGHT_PLAN_PREVIEW = "EG_CI_LIGHTWEIGHT_PLAN_PREVIEW_V1"
 LIGHTWEIGHT_TARGET_PREVIEW = "EG_CI_LIGHTWEIGHT_TARGET_PREVIEW_V1"
 COVERAGE_AUDIT_PREVIEW = "EG_CI_COVERAGE_AUDIT_PREVIEW_V1"
+RUNTIME_EVIDENCE_INPUT = "EG_CI_RUNTIME_EVIDENCE_INPUT_V1"
+RUNTIME_AUDIT_PREVIEW = "EG_CI_RUNTIME_AUDIT_PREVIEW_V1"
+RUNTIME_INPUT_LIMIT = 2000000
+JUNIT_REPORT_LIMIT = 512000
+JUNIT_CASE_LIMIT = 10000
 TARGET_BLOB_LIMIT = 256000
 TARGET_COUNT_LIMIT = 64
 CHANGE_STATUSES = ("added", "modified", "deleted", "type_changed", "copied_from", "unknown")
@@ -2467,8 +2472,240 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
             "review_required": True, "full_suite_claim": False}
 
 
+def _runtime_binding(audit):
+    """Canonical plan identity; not a signature or a proof of provenance."""
+    payload = {key: value for key, value in audit.items() if key != "audit_sha256"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True).encode("ascii")).hexdigest()
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RouteError("RUNTIME_DUPLICATE_JSON_KEY")
+        result[key] = value
+    return result
+
+
+def _read_runtime_evidence(stream):
+    raw = stream.read(RUNTIME_INPUT_LIMIT + 1)
+    if len(raw) > RUNTIME_INPUT_LIMIT:
+        raise RouteError("RUNTIME_EVIDENCE_TOO_LARGE")
+    def reject_constant(_):
+        raise RouteError("RUNTIME_EVIDENCE_INVALID_JSON")
+    try:
+        return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_unique_json_object,
+                          parse_constant=reject_constant)
+    except (ValueError, UnicodeError, RecursionError) as exc:
+        if isinstance(exc, RouteError):
+            raise
+        raise RouteError("RUNTIME_EVIDENCE_INVALID_JSON") from exc
+
+
+def _junit_counts(report):
+    """Narrow flat JUnit XML dialect. Recount testcase outcomes, not summaries.
+
+    The report is supplied data, never an attestation or a source of commands.
+    Testcase names/output are not emitted. Retried/duplicate identities and
+    unsupported structures require review rather than inflating counts.
+    """
+    import xml.etree.ElementTree as ET
+    if not isinstance(report, str):
+        raise RouteError("JUNIT_REPORT_INVALID")
+    try:
+        raw = report.encode("utf-8", "strict")
+    except UnicodeError as exc:
+        raise RouteError("JUNIT_REPORT_INVALID") from exc
+    if len(raw) > JUNIT_REPORT_LIMIT:
+        raise RouteError("JUNIT_REPORT_TOO_LARGE")
+    # No DTD, entity definitions, processing instructions or exotic encodings.
+    body = raw
+    if body.startswith(b"\xef\xbb\xbf"):
+        raise RouteError("JUNIT_XML_DECLARATION_UNSUPPORTED")
+    if body.startswith(b"<?xml "):
+        end = body.find(b"?>")
+        if end < 0 or not re.fullmatch(
+                rb"""<\?xml version=["']1\.0["'](?: encoding=["'](?:UTF-8|utf-8)["'])?(?: standalone=["'](?:yes|no)["'])? ?\?>""",
+                body[:end + 2]):
+            raise RouteError("JUNIT_XML_DECLARATION_UNSUPPORTED")
+        body = body[end + 2:]
+    if b"<!" in body or b"<?" in body or b"\x00" in raw:
+        raise RouteError("JUNIT_XML_UNSAFE_OR_UNSUPPORTED")
+    try:
+        root = ET.fromstring(body)
+    except (ET.ParseError, ValueError, RecursionError) as exc:
+        raise RouteError("JUNIT_XML_INVALID") from exc
+    totals = {"tests": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0}
+    seen = set()
+    summary_attrs = set(totals) | {"name", "time", "timestamp", "hostname", "id", "package",
+                                  "file", "assertions"}
+    def check_structure(node, allowed):
+        if set(node.attrib) - allowed:
+            raise RouteError("JUNIT_ATTRIBUTES_UNSUPPORTED")
+        if (node.text or "").strip() or any((child.tail or "").strip() for child in node):
+            raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+    def check_summary(node, counts):
+        for name in ("tests", "failures", "errors", "skipped", "passed"):
+            if name in node.attrib:
+                value = node.attrib[name]
+                if not re.fullmatch(r"(?:0|[1-9][0-9]{0,5})", value) or int(value) != counts[name]:
+                    raise RouteError("JUNIT_SUMMARY_MISMATCH")
+    def metadata(node):
+        if node.tag in ("system-out", "system-err"):
+            return not len(node)
+        if node.tag == "properties":
+            return all(child.tag == "property" and not len(child) for child in node)
+        return False
+    if root.tag == "testsuite":
+        suites = [root]
+    elif root.tag == "testsuites":
+        suites = [node for node in root if node.tag == "testsuite"]
+        if any(node.tag != "testsuite" and not metadata(node) for node in root):
+            raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+    else:
+        raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+    if root.tag == "testsuites":
+        check_structure(root, summary_attrs)
+    for suite in suites:
+        check_structure(suite, summary_attrs)
+        counts = dict.fromkeys(totals, 0)
+        for case in suite:
+            if metadata(case):
+                continue
+            if case.tag != "testcase":
+                raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+            check_structure(case, {"name", "classname", "time", "file", "line", "assertions"})
+            name, classname = case.get("name"), case.get("classname", "")
+            if not name or not name.strip() or len(name) > 2048 or len(classname) > 2048:
+                raise RouteError("JUNIT_CASE_ID_INVALID")
+            identity = (classname, name)
+            if identity in seen:
+                raise RouteError("JUNIT_DUPLICATE_CASE")
+            seen.add(identity)
+            if len(seen) > JUNIT_CASE_LIMIT:
+                raise RouteError("JUNIT_CASE_LIMIT_EXCEEDED")
+            outcomes = []
+            for child in case:
+                if metadata(child):
+                    continue
+                if child.tag not in ("failure", "error", "skipped") or len(child):
+                    raise RouteError("JUNIT_CASE_OUTCOME_UNSUPPORTED")
+                outcomes.append(child.tag)
+            if len(outcomes) > 1:
+                raise RouteError("JUNIT_CASE_OUTCOME_AMBIGUOUS")
+            counts["tests"] += 1
+            counts[{"failure": "failures", "error": "errors", "skipped": "skipped"}[outcomes[0]]
+                   if outcomes else "passed"] += 1
+        check_summary(suite, counts)
+        for key in totals:
+            totals[key] += counts[key]
+    if root.tag == "testsuites":
+        check_summary(root, totals)
+    return totals, hashlib.sha256(raw).hexdigest()
+
+
+def runtime_audit_preview(audit, evidence):
+    """Validate supplied lane reports against a recomputed committed audit.
+
+    Evidence origin and freshness are not established by matching identifiers.
+    No execution, readiness verdict, coverage attribution or pruning is allowed.
+    """
+    if (audit.get("contract") != COVERAGE_AUDIT_PREVIEW
+            or audit.get("stage") not in VALID_LANE_STAGES
+            or audit.get("source_trust") != "internal"
+            or audit.get("config_source") != "BASE_COMMIT_PREVIEW"
+            or audit.get("config_ref") != audit.get("base")
+            or audit.get("catalog_comparison") != "SAME_BYTES"
+            or audit.get("catalog_changed_in_diff")):
+        raise RouteError("RUNTIME_AUDIT_REQUIRES_STABLE_INTERNAL_BASE_PREVIEW")
+    binding = _runtime_binding(audit)
+    if audit.get("audit_sha256", binding) != binding:
+        raise RouteError("RUNTIME_AUDIT_BINDING_INCONSISTENT")
+    if not isinstance(evidence, dict) or set(evidence) != {
+            "contract", "audit_sha256", "tested_head", "run_id", "attempt", "lanes"}:
+        raise RouteError("RUNTIME_EVIDENCE_INVALID")
+    if evidence["contract"] != RUNTIME_EVIDENCE_INPUT:
+        raise RouteError("RUNTIME_EVIDENCE_CONTRACT_MISMATCH")
+    if evidence["audit_sha256"] != binding or evidence["tested_head"] != audit["head"]:
+        raise RouteError("RUNTIME_EVIDENCE_BINDING_MISMATCH")
+    run_id, attempt = evidence["run_id"], evidence["attempt"]
+    if (not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", run_id)
+            or type(attempt) is not int or not 1 <= attempt <= 1000000):
+        raise RouteError("RUNTIME_EVIDENCE_RUN_ID_INVALID")
+    selected = audit["selected_lane_ids"]
+    if not isinstance(evidence["lanes"], list) or len(evidence["lanes"]) > 48:
+        raise RouteError("RUNTIME_LANE_REPORTS_INVALID")
+    supplied = {}
+    for lane in evidence["lanes"]:
+        if not isinstance(lane, dict) or set(lane) != {"id", "exit_code", "junit_xml"}:
+            raise RouteError("RUNTIME_LANE_REPORT_INVALID")
+        lid, code = lane["id"], lane["exit_code"]
+        if not isinstance(lid, str) or lid not in selected or lid in supplied:
+            raise RouteError("RUNTIME_UNSELECTED_OR_DUPLICATE_LANE")
+        if type(code) is not int or not 0 <= code <= 255:
+            raise RouteError("RUNTIME_LANE_EXIT_CODE_INVALID")
+        if lane["junit_xml"] is not None and not isinstance(lane["junit_xml"], str):
+            raise RouteError("JUNIT_REPORT_INVALID")
+        supplied[lid] = lane
+    rows = []
+    for lid in selected:
+        row = {"id": lid, "status": "NO_LANE_REPORT", "exit_code": None,
+               "counts": None, "report_sha256": None, "diagnostic": None}
+        lane = supplied.get(lid)
+        if lane is not None:
+            code, report = lane["exit_code"], lane["junit_xml"]
+            row["exit_code"] = code
+            if report is None:
+                row["status"] = "COMMAND_FAILED_REPORTED" if code else "TEST_REPORT_MISSING"
+            else:
+                try:
+                    counts, digest = _junit_counts(report)
+                except RouteError as exc:
+                    row["status"] = "INVALID_TEST_REPORT"
+                    row["diagnostic"] = str(exc)
+                else:
+                    row.update(counts=counts, report_sha256=digest)
+                    if counts["failures"] or counts["errors"]:
+                        row["status"] = "TEST_FAILURE_REPORTED" if code else "EXIT_REPORT_CONFLICT"
+                    elif code:
+                        row["status"] = "COMMAND_FAILED_REPORTED"
+                    elif counts["tests"] == 0:
+                        row["status"] = "ZERO_TESTS_REPORTED"
+                    elif counts["passed"] == 0:
+                        row["status"] = "ALL_TESTS_SKIPPED_REPORTED"
+                    elif counts["skipped"]:
+                        row["status"] = "PARTIAL_SKIP_REPORTED"
+                    else:
+                        row["status"] = "NONEMPTY_PASS_REPORTED"
+        rows.append(row)
+    counts_by_status = {}
+    report_groups = {}
+    for row in rows:
+        status = row["status"]
+        counts_by_status[status] = counts_by_status.get(status, 0) + 1
+        if row["report_sha256"]:
+            report_groups.setdefault(row["report_sha256"], []).append(row["id"])
+    repeated_reports = [sorted(ids) for ids in report_groups.values() if len(ids) > 1]
+    return {"contract": RUNTIME_AUDIT_PREVIEW, "base": audit["base"], "head": audit["head"],
+            "config_sha256": audit["config_sha256"], "config_ref": audit["config_ref"],
+            "audit_sha256": binding, "stage": audit["stage"], "source_trust": audit["source_trust"],
+            "reported_run_id": run_id, "reported_attempt": attempt,
+            "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED", "freshness_verified": False,
+            "routing_audit_status": audit["audit_status"], "routing_counts": audit["routing_counts"],
+            "lane_reports": rows, "lane_status_counts": counts_by_status,
+            "repeated_report_lane_groups": sorted(repeated_reports),
+            "reported_execution_status": ("NO_SELECTED_LANES" if not rows else
+                "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS" if not repeated_reports and all(
+                    row["status"] == "NONEMPTY_PASS_REPORTED" for row in rows) else "REVIEW_REQUIRED"),
+            "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
+            "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
+            "execution_authority": "NONE", "execution_allowed": False,
+            "review_required": True, "full_suite_claim": False, "pruned_lane_ids": []}
+
+
 def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False, lightweight_targets=False,
-                               coverage_audit=False):
+                               coverage_audit=False, runtime_audit=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -2476,6 +2713,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
                                 or args.preview_lane or args.preview_domain):
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
+    coverage_audit = coverage_audit or runtime_audit
     if coverage_audit and (args.worktree or args.config_source == "file"
                            or args.preview_scope or args.preview_domain or args.preview_lane
                            or args.require_complete_mapping):
@@ -2524,6 +2762,9 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         if (audit["catalog_changed_in_diff"] or audit["catalog_comparison"] != "SAME_BYTES"
                 or args.config_source == "head") and audit["audit_status"] != "DEFERRED":
             audit["audit_status"] = "REVIEW_REQUIRED"
+        audit["audit_sha256"] = _runtime_binding(audit)
+        if runtime_audit:
+            return runtime_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer))
         return audit
     if lightweight_plan or lightweight_targets:
         if args.preview_domain or args.preview_scope == "domain":
@@ -3187,7 +3428,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -3219,11 +3460,12 @@ def main():
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit"):
+        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit"):
             result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
                                                 lightweight_plan=args.mode == "lightweight-plan",
                                                 lightweight_targets=args.mode == "lightweight-targets",
-                                                coverage_audit=args.mode == "coverage-audit")
+                                                coverage_audit=args.mode == "coverage-audit",
+                                                runtime_audit=args.mode == "runtime-audit")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
