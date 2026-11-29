@@ -2814,6 +2814,57 @@ class LightweightTargetPreviewTests(unittest.TestCase):
                 self.assertFalse((repo / "out").exists())
             self.assertFalse((repo / "EXECUTED").exists())
 
+
+    def test_target_head_binding_and_blob_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg()
+        paths = ["src/worker.py", "tests/test_worker.py"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        with self.assertRaisesRegex(ci.RouteError, "TARGET_PREVIEW_HEAD_MISMATCH"):
+            ci.lightweight_target_preview(cfg, cls, paths, Path("."), "c"*40)
+        with patch.object(ci, "_read_target_blob", return_value=b"def test_worker(): pass\n") as read:
+            p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(len(p["target_proposals"]), 2)
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+        self.assertEqual(p["target_proposals"][0]["proposal"], p["target_proposals"][1]["proposal"])
+        self.assertEqual(p["target_proposals"][0]["proposal"]["config_sha256"], "digest")
+
+    def test_node_nested_package_and_manifest_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg("node")
+        paths = ["src/worker.js", "tests/worker.test.js", "tests/other.test.js"]
+        inventory = paths + ["package.json"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        def read(repo, head, path, inventory):
+            if path == "package.json":
+                return b'{"scripts":{"test":"node --test tests/*.test.js"}}'
+            return b"// test file"
+        with patch.object(ci, "_read_target_blob", side_effect=read) as mocked:
+            p = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40)
+        self.assertEqual(mocked.call_count, 3)  # two tests and one manifest
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+        for nested_regular in (True, False):
+            with patch.object(ci, "_read_target_blob", side_effect=read):
+                p = ci.lightweight_target_preview(cfg, cls,
+                    inventory + (["tests/package.json"] if nested_regular else []),
+                    Path("."), "b"*40",
+                    nonregular_paths=[] if nested_regular else ["tests/package.json"])
+            self.assertTrue(all(x["status"] == "NODE_NESTED_PACKAGE_REQUIRES_ADAPTER_ROOT"
+                                and x["proposal"] is None for x in p["target_proposals"]))
+
+    def test_distinct_target_budget_and_failed_read_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg()
+        paths = ["tests/test_a.py", "tests/test_b.py", "src/a.py"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        with patch.object(ci, "TARGET_COUNT_LIMIT", 1), patch.object(
+                ci, "_read_target_blob", side_effect=ci.RouteError("TARGET_BLOB_TOO_LARGE")) as read:
+            p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([x["status"] for x in p["target_proposals"]],
+                         ["TARGET_BLOB_TOO_LARGE", "TARGET_BLOB_TOO_LARGE", "TARGET_PREVIEW_BUDGET_EXCEEDED"])
+
     def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
         for adapter, path, inventory, status in (
             ("swift-package", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),

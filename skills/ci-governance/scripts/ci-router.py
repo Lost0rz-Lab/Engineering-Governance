@@ -1483,7 +1483,7 @@ def _python_target_recipe(adapter, relative, raw, inventory, root):
         raise RouteError("PYTHON_TARGET_PARSE_FAILED") from exc
     def test_function(node):
         return (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name.startswith("test") and not node.name.startswith("test__"))
+                and node.name.startswith("test"))
     if adapter == "python-pytest":
         def pytest_function(node):
             return test_function(node) and node.name.startswith("test_")
@@ -1569,21 +1569,59 @@ def _node_native_target_recipe(relative, manifest_raw):
 
 
 def lightweight_target_preview(config, classification, inventory, repo, head, *,
-                               stage="ready", source_trust="internal"):
+                               nonregular_paths=(), stage="ready", source_trust="internal"):
     """Static target/argv proposals only; no test collection, no execution authority."""
     validate_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT or config.get("mode") != "lightweight":
         raise RouteError("LIGHTWEIGHT_PLAN_REQUIRES_V2_LIGHTWEIGHT")
     if classification.get("worktree_included"):
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_TREE")
+    if not SHA.fullmatch(head) or classification.get("head") != head:
+        raise RouteError("TARGET_PREVIEW_HEAD_MISMATCH")
     plan = lightweight_plan_preview(config, classification, inventory, stage=stage,
                                     source_trust=source_trust)
     inventory = set(inventory)
+    all_paths = inventory | set(nonregular_paths)
     root = config.get("adapter_options", {}).get("root", ".")
     adapter = config["adapter"]
     targets = []
-    used = set()
+    cache = {}
+    blob_cache = {}
     deferred = stage in ("draft", "none")
+
+    def read_blob(path):
+        if path not in blob_cache:
+            try:
+                blob_cache[path] = (None, _read_target_blob(repo, head, path, inventory))
+            except RouteError as exc:
+                blob_cache[path] = (str(exc), None)
+        error, raw = blob_cache[path]
+        if error:
+            raise RouteError(error)
+        return raw
+
+    def build_proposal(path):
+        relative = _target_relative(root, path)
+        raw = read_blob(path)
+        blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
+        if adapter == "node":
+            # Do not let an outer package's glob claim an inner package's tests.
+            parts = relative.split("/")[:-1]
+            for i in range(1, len(parts) + 1):
+                nested = "/".join(parts[:i]) + "/package.json"
+                nested = nested if root == "." else root + "/" + nested
+                if nested in all_paths:
+                    raise RouteError("NODE_NESTED_PACKAGE_REQUIRES_ADAPTER_ROOT")
+            manifest = "package.json" if root == "." else root + "/package.json"
+            manifest_raw = read_blob(manifest)
+            recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
+            blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
+        else:
+            recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, all_paths, root)
+        return {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
+                "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
+                "declarations": declarations, "runtime_discovery_verified": False,
+                "execution_authority": "NONE", "coverage_proven": False}
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
                   "status": candidate["status"], "proposal": None}
@@ -1594,31 +1632,18 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         if candidate["status"] not in ("CONVENTION_CANDIDATE", "CHANGED_TEST_CANDIDATE"):
             continue
         path = candidate["candidate_files"][0]
-        if path not in used and len(used) >= TARGET_COUNT_LIMIT:
-            record["status"] = "TARGET_PREVIEW_BUDGET_EXCEEDED"
-            continue
-        used.add(path)
         if adapter not in ("python-pytest", "python-unittest", "node"):
             record["status"] = "FRAMEWORK_TARGET_VALIDATION_REQUIRED"
             continue
-        try:
-            relative = _target_relative(root, path)
-            raw = _read_target_blob(repo, head, path, inventory)
-            blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
-            if adapter == "node":
-                manifest = "package.json" if root == "." else root + "/package.json"
-                manifest_raw = _read_target_blob(repo, head, manifest, inventory)
-                recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
-                blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
-            else:
-                recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, inventory, root)
-            record["status"] = "STATIC_RECIPE_PROPOSED"
-            record["proposal"] = {"recipe": recipe, "cwd": root, "argv": argv,
-                                  "head": head, "evidence_blobs": blobs,
-                                  "declarations": declarations, "runtime_discovery_verified": False,
-                                  "execution_authority": "NONE", "coverage_proven": False}
-        except RouteError as exc:
-            record["status"] = str(exc)
+        if path not in cache:
+            if len(cache) >= TARGET_COUNT_LIMIT:
+                record["status"] = "TARGET_PREVIEW_BUDGET_EXCEEDED"
+                continue
+            try:
+                cache[path] = ("STATIC_RECIPE_PROPOSED", build_proposal(path))
+            except RouteError as exc:
+                cache[path] = (str(exc), None)
+        record["status"], record["proposal"] = cache[path]
     plan.update(contract=LIGHTWEIGHT_TARGET_PREVIEW, target_proposals=targets,
                 execution_authority="NONE", execution_allowed=False, test_status="NOT_RUN",
                 review_required=True)
@@ -1630,6 +1655,9 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
         raise RouteError("PREVIEW_READ_ONLY")
+    if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
+                                or args.preview_lane or args.preview_domain):
+        raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
     if not args.base:
         raise RouteError("PREVIEW_REQUIRES_EXPLICIT_BASE")
     if args.config_ref and args.config_source != "base":
@@ -1651,16 +1679,14 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
     result["worktree_included"] = args.worktree
     if lightweight_plan or lightweight_targets:
-        if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
-                                    or args.preview_lane or args.preview_domain):
-            raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
         if args.preview_domain or args.preview_scope == "domain":
             raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
         tracked, special = tracked_entries(args.repo_root, head)
         inventory = sorted(set(tracked) - set(special))
         if lightweight_targets:
             return lightweight_target_preview(config, result, inventory, args.repo_root, head,
-                                              stage=args.stage, source_trust=args.source_trust)
+                                              nonregular_paths=special, stage=args.stage,
+                                              source_trust=args.source_trust)
         return lightweight_plan_preview(config, result, inventory,
                                         stage=args.stage, scope=args.preview_scope or "affected",
                                         focused=args.preview_lane, source_trust=args.source_trust)
