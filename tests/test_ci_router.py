@@ -5036,6 +5036,13 @@ class MigrationCrosswalkTests(unittest.TestCase):
                                      "--candidate-catalog", ".github/v2.json"],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
+            tree = git("rev-parse", base + "^{tree}")
+            result = subprocess.run([sys.executable, "-B", str(script), "--repo-root", str(root),
+                                     "--base", base, "--head", head, "--candidate-ref", tree,
+                                     "--candidate-catalog", ".github/v2.json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("MIGRATION_REQUIRES_EXACT_COMMIT_SHA", result.stderr)
 
 
 if __name__ == "__main__":
