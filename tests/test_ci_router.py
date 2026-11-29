@@ -1824,6 +1824,11 @@ class DualModePreviewTests(unittest.TestCase):
             self.assertEqual(by[path]["kind"], kind, path)
         self.assertEqual(by["api/rfq.json"]["domain_candidates"], ["rfq"])
         self.assertEqual(by["src/rfq/service.py"]["domain_candidates"], ["rfq"])
+        self.assertEqual(by["src/rfq/service.py"]["ownership_status"], "SINGLE_CANDIDATE")
+        cfg["domains"][1]["paths"].append("src/rfq/**")
+        overlap = ci.classify_preview_path(cfg, "src/rfq/service.py")
+        self.assertEqual(overlap["domain_candidates"], ["publication", "rfq"])
+        self.assertEqual(overlap["ownership_status"], "AMBIGUOUS")
         self.assertTrue(by["src/publication/writer.py"]["removed"])
         self.assertFalse(out["execution_allowed"])
         self.assertTrue(out["review_required"])
@@ -1854,6 +1859,7 @@ class DualModePreviewTests(unittest.TestCase):
             lambda c: c["tests"][0].update(scope="unknown"),
             lambda c: c["tests"][0].update(command="true"),
             lambda c: c["tests"][0].update(tier="V0", requires=["full"]),
+            lambda c: c["tests"][0].update(tier="V3", requires=["full"]),
             lambda c: c["tests"][0].update(fork_safe=True, runner=["self-hosted"]),
             lambda c: c.update(documentation_paths=["**"]),
         ):
@@ -1904,12 +1910,19 @@ class DualModePreviewTests(unittest.TestCase):
             self.assertEqual(payload["coverage"], "PREVIEW_ONLY")
             self.assertEqual(payload["changes"][0]["kind"], "UNKNOWN")
             self.assertFalse((repo / "EXECUTED").exists())
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
             for mode, extra in (("plan", []), ("check-catalog", []),
+                                ("run", ["--trusted-ref", "auto"]),
                                 ("preview", ["--github-output", str(repo / "output")]),
                                 ("preview", ["--output", str(repo / "output")])):
                 proc = invoke(mode, *extra)
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertFalse((repo / "output").exists())
+            for mode in ("base", "head", "file"):
+                proc = invoke("preview", "--config-source", mode)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout)["execution_allowed"], False)
             self.assertFalse((repo / "EXECUTED").exists())
 
 

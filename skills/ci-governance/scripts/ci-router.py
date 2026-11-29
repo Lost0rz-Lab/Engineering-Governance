@@ -644,7 +644,10 @@ def validate_preview_catalog(config):
         tiers[name] = int(tier[1])
     if compatible:
         validate({"contract": CONTRACT, "tests": compatible})
+        full_ids = {lane["id"] for lane in tests if lane["scope"] == "full"}
         for lane in tests:
+            if lane["scope"] != "full" and set(lane.get("requires", [])) & full_ids:
+                raise RouteError("V2_IMPLICIT_FULL_DEPENDENCY")
             for key in ("requires", "supersedes"):
                 if any(tiers[dep] > tiers[lane["id"]] for dep in lane.get(key, [])):
                     raise RouteError("V2_TIER_ORDER")
@@ -702,7 +705,10 @@ def classify_preview_path(config, path, *, nonregular=False, removed=False):
     else:
         kind, reason = "UNKNOWN", "no_reliable_classification"
     return {"path": path, "kind": kind, "reason": reason,
-            "domain_candidates": sorted(candidates), "removed": removed,
+            "domain_candidates": sorted(candidates),
+            "ownership_status": ("AMBIGUOUS" if len(candidates) > 1 else
+                                 "SINGLE_CANDIDATE" if candidates else "UNRESOLVED"),
+            "removed": removed,
             "nonregular": nonregular}
 
 
