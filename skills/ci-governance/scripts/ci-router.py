@@ -30,6 +30,7 @@ RUNTIME_AUDIT_PREVIEW = "EG_CI_RUNTIME_AUDIT_PREVIEW_V1"
 LINE_EVIDENCE_INPUT = "EG_CI_LINE_EVIDENCE_INPUT_V1"
 LINE_AUDIT_PREVIEW = "EG_CI_LINE_AUDIT_PREVIEW_V1"
 REDUNDANCY_AUDIT_PREVIEW = "EG_CI_REDUNDANCY_AUDIT_PREVIEW_V1"
+ACCEPTED_V2_PLAN = "EG_CI_ACCEPTED_PLAN_V2"
 REDUNDANCY_WORK_LIMIT = 2000000
 LINE_PATH_LIMIT = 64
 LINE_FILE_LIMIT = 10000
@@ -3829,9 +3830,127 @@ def _resolve_default_remote_ref(repo, default_branch=""):
     raise RouteError("DEFAULT_BRANCH_UNKNOWN_USE_DEFAULT_BRANCH")
 
 
+def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready"):
+    """Materialize only accepted, explicitly declared lane recipes.
+
+    This is a host-review plan, not an execution token. Recompute selection
+    rather than accepting caller-supplied lane IDs or a preview report.
+    """
+    validate_preview_catalog(config)
+    if (config.get("contract") != PREVIEW_CONTRACT
+            or classification.get("contract") != PREVIEW_REPORT
+            or classification.get("catalog_contract") != PREVIEW_CONTRACT
+            or classification.get("mode") != config["mode"]
+            or classification.get("worktree_included")
+            or not SHA.fullmatch(classification.get("base", ""))
+            or not SHA.fullmatch(classification.get("head", ""))
+            or stage not in ("ready", "milestone")):
+        raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
+    plan = _affected_plan_preview(config, classification, stage=stage, scope="affected",
+                                  source_trust="internal")
+    selected = [row["id"] for row in plan["selected"]]
+    by_id = {lane["id"]: lane for lane in config.get("tests", [])}
+    seen = set()
+    lanes = []
+    for lid in selected:
+        if lid not in by_id or lid in seen:
+            raise RouteError("ACCEPTED_PLAN_INVALID_SELECTED_LANE")
+        lane = by_id[lid]
+        if (lane["scope"] == "full" or plan["stage"] not in _domain_preview_stages(lane)
+                or not set(lane.get("requires", [])) <= seen):
+            raise RouteError("ACCEPTED_PLAN_INVALID_LANE_ORDER_OR_SCOPE")
+        seen.add(lid)
+        lanes.append({"id": lid, "tier": lane["tier"], "scope": lane["scope"],
+                      "runner": lane["runner"], "cwd": lane.get("cwd", "."),
+                      "setup": lane.get("setup", []), "command": lane["command"],
+                      "requires": lane.get("requires", []),
+                      "timeout_minutes": lane.get("timeout_minutes", 20),
+                      "fork_safe": lane.get("fork_safe", False),
+                      "command_source": "ACCEPTED_CATALOG_DECLARATION"})
+    issues = list(plan["mapping_issues"])
+    # A non-regular or unresolved path cannot be hidden by a broad match.
+    for row in plan["path_impacts"]:
+        if row["unresolved"] or "unknown" in row["statuses"]:
+            issues.append({"code": "ACCEPTED_PLAN_UNRESOLVED_CHANGE", "path": row["path"]})
+        if not row["documentation_candidate"] and not row.get("matched_lanes", []):
+            issues.append({"code": "ACCEPTED_PLAN_NO_MATCHED_LANE", "path": row["path"]})
+    if not selected and any(not row["documentation_candidate"] for row in plan["path_impacts"]):
+        issues.append({"code": "ACCEPTED_PLAN_NO_SELECTED_LANES"})
+    result = {"contract": ACCEPTED_V2_PLAN, "catalog_contract": PREVIEW_CONTRACT,
+              "mode": config["mode"], "base": classification["base"], "head": classification["head"],
+              "config_ref": classification["base"], "config_sha256": classification["config_sha256"],
+              "config_path": config_path, "config_source": "HOST_SELECTED_LOCAL_DEFAULT_REF",
+              "accepted_ref": accepted_ref, "scope": "affected", "stage": plan["stage"],
+              "source_trust": "internal", "changed_paths": [r["path"] for r in classification["changes"]],
+              "selected_lane_ids": selected, "retained_lane_ids": list(selected), "pruned_lane_ids": [],
+              "mapping_issues": issues, "path_impacts": plan["path_impacts"],
+              "plan_status": ("BLOCKED_REVIEW" if issues else
+                              "READY_FOR_HOST_REVIEW" if lanes else "NO_SELECTED_LANES"),
+              "lane_specs": [] if issues else lanes,
+              "coverage": "PLANNED_ONLY", "test_status": "NOT_RUN",
+              "runtime_coverage": "UNVERIFIED", "test_validity": "UNVERIFIED",
+              "execution_authority": "NONE", "execution_allowed": False,
+              "review_required": True, "full_suite_claim": False,
+              "host_ref_provenance_verified": False, "tested_checkout_verified": False,
+              "static_candidates_executable": False}
+    result["plan_sha256"] = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"),
+                                                      ensure_ascii=True).encode("ascii")).hexdigest()
+    return result
+
+
+def run_accepted_v2_plan(args):
+    """Local host-selected default-branch plan; no worktree or proposed commands."""
+    if (args.worktree or args.output or args.github_output or args.focused or args.keep_going
+            or args.jobs != 1 or args.preview_scope or args.preview_domain or args.preview_lane
+            or args.require_complete_mapping or args.config_source != "base"
+            or args.source_trust != "internal" or args.stage not in ("ready", "milestone")):
+        raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_AFFECTED_SCOPE")
+    if not args.trusted_ref:
+        raise RouteError("ACCEPTED_PLAN_REQUIRES_TRUSTED_REMOTE_REF")
+    repo = args.repo_root
+    accepted_ref = _resolve_default_remote_ref(repo, args.default_branch)
+    prefix = "refs/remotes/origin/"
+    if not accepted_ref.startswith(prefix) or not safe_path(accepted_ref[len(prefix):]):
+        raise RouteError("ACCEPTED_PLAN_INVALID_DEFAULT_REF")
+    if args.trusted_ref not in ("auto", accepted_ref):
+        raise RouteError("TRUSTED_REF_NOT_DEFAULT_BRANCH")
+    base = git(repo, "rev-parse", "--verify", "--end-of-options", accepted_ref + "^{commit}").decode().strip()
+    if not SHA.fullmatch(base):
+        raise RouteError("INVALID_REF")
+    if args.base and _resolve_commit_arg(repo, args.base) != base:
+        raise RouteError("ACCEPTED_PLAN_BASE_NOT_ACCEPTED_REF")
+    if args.config_ref and args.config_ref != base:
+        raise RouteError("TRUSTED_CONFIG_REF_MISMATCH")
+    head = _resolve_commit_arg(repo, args.head or "HEAD")
+    if git(repo, "merge-base", "--all", base, head).decode().strip() != base:
+        raise RouteError("ACCEPTED_PLAN_HEAD_REQUIRES_ACCEPTED_ANCESTOR")
+    if not safe_path(args.config_path):
+        raise RouteError("INVALID_CONFIG_PATH")
+    for ref in (base, head):
+        tracked, special = tracked_entries(repo, ref)
+        if args.config_path not in tracked or args.config_path in special:
+            raise RouteError("ACCEPTED_PLAN_REQUIRES_REGULAR_CATALOG")
+    config, digest = read_catalog(repo, base, args.config_path, "base")
+    validate_preview_catalog(config)
+    if config.get("contract") != PREVIEW_CONTRACT:
+        raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
+    _, head_digest = read_catalog(repo, head, args.config_path, "head")
+    changed = changes(repo, base, head)
+    if head_digest != digest or args.config_path in changed:
+        raise RouteError("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW")
+    cls = classification_preview(config, changed, base, head, digest,
+        nonregular_paths=nonregular_changes(repo, base, head),
+        removed_paths=removed_paths(repo, base, head),
+        executable_paths=preview_executable_paths(repo, base, head, changed),
+        change_events=preview_change_events(repo, base, head, changed))
+    # Both modes use the same existing planner. No static adapter recipe is
+    # promoted into an executable declaration.
+    return accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -3871,6 +3990,8 @@ def main():
                                                 runtime_audit=args.mode == "runtime-audit",
                                                 line_audit=args.mode == "line-audit",
                                                 redundancy_audit=args.mode == "redundancy-audit")
+        elif args.mode == "accepted-plan":
+            result = run_accepted_v2_plan(args)
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
