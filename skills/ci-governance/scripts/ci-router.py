@@ -23,6 +23,9 @@ PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
 PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
 DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
 LIGHTWEIGHT_PLAN_PREVIEW = "EG_CI_LIGHTWEIGHT_PLAN_PREVIEW_V1"
+LIGHTWEIGHT_TARGET_PREVIEW = "EG_CI_LIGHTWEIGHT_TARGET_PREVIEW_V1"
+TARGET_BLOB_LIMIT = 256000
+TARGET_COUNT_LIMIT = 64
 CHANGE_STATUSES = ("added", "modified", "deleted", "type_changed", "copied_from", "unknown")
 DOMAIN_PREVIEW_SCOPES = ("affected", "domain", "focused", "full")
 INTEGRATION_TRIGGERS = ("all_affected", "any_affected", "contract_impact")
@@ -1444,7 +1447,185 @@ def lightweight_plan_preview(config, classification, inventory, *, stage="ready"
     return result
 
 
-def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False):
+
+def _target_relative(root, path):
+    if not safe_path(path) or (root != "." and not path.startswith(root + "/")):
+        raise RouteError("TARGET_OUTSIDE_ADAPTER_ROOT")
+    relative = path if root == "." else path[len(root) + 1:]
+    # Deliberately conservative portable target grammar; no glob, flag, or shell
+    # interpretation. The generated argv is data and never passed to a shell.
+    if not re.fullmatch(r"[A-Za-z0-9_./ -]+", relative) or any(
+            part.startswith(".") for part in relative.split("/")):
+        raise RouteError("TARGET_PATH_REQUIRES_EXPLICIT_MAPPING")
+    return relative
+
+
+def _read_target_blob(repo, head, path, inventory):
+    if not SHA.fullmatch(head) or not safe_path(path) or path not in inventory:
+        raise RouteError("TARGET_NOT_REGULAR_HEAD_BLOB")
+    spec = head + ":" + path
+    if git(repo, "cat-file", "-t", spec).strip() != b"blob":
+        raise RouteError("TARGET_NOT_REGULAR_HEAD_BLOB")
+    size = git(repo, "cat-file", "-s", spec).strip()
+    if not size.isdigit() or int(size) > TARGET_BLOB_LIMIT:
+        raise RouteError("TARGET_BLOB_TOO_LARGE")
+    raw = git(repo, "cat-file", "blob", spec)
+    if len(raw) != int(size):
+        raise RouteError("TARGET_BLOB_SIZE_MISMATCH")
+    return raw
+
+
+def _python_target_recipe(adapter, relative, raw, inventory, root):
+    """Narrow static declaration evidence, not Python collection or imports."""
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, ValueError, UnicodeError, RecursionError) as exc:
+        raise RouteError("PYTHON_TARGET_PARSE_FAILED") from exc
+    def test_function(node):
+        return (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.name.startswith("test") and not node.name.startswith("test__"))
+    if adapter == "python-pytest":
+        def pytest_function(node):
+            return test_function(node) and node.name.startswith("test_")
+        declarations = [node.name for node in tree.body if pytest_function(node)]
+        for node in tree.body:
+            if (isinstance(node, ast.ClassDef) and node.name.startswith("Test")
+                    and not any(isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                and member.name in ("__init__", "__new__") for member in node.body)):
+                declarations += [node.name + "." + member.name for member in node.body if pytest_function(member)]
+        if not declarations:
+            raise RouteError("PYTHON_TEST_DECLARATION_UNVERIFIED")
+        return "python-pytest-file", ["python3", "-m", "pytest", "--", "./" + relative], sorted(set(declarations))
+    # Support direct unittest.TestCase / imported TestCase declarations only.
+    # Custom loaders, inheritance, and nonstandard discovery need explicit review.
+    module_aliases = {alias.asname or alias.name for node in tree.body if isinstance(node, ast.Import)
+                      for alias in node.names if alias.name == "unittest"}
+    class_aliases = {alias.asname or alias.name for node in tree.body
+                     if isinstance(node, ast.ImportFrom) and node.module == "unittest" and node.level == 0
+                     for alias in node.names if alias.name == "TestCase"}
+    if any(isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests"
+           for node in tree.body):
+        raise RouteError("UNITTEST_CUSTOM_LOADER_REQUIRES_REVIEW")
+    def direct_case(base):
+        return ((isinstance(base, ast.Name) and base.id in class_aliases)
+                or (isinstance(base, ast.Attribute) and base.attr == "TestCase"
+                    and isinstance(base.value, ast.Name) and base.value.id in module_aliases))
+    declarations = [node.name + "." + method.name for node in tree.body
+                    if isinstance(node, ast.ClassDef) and any(direct_case(base) for base in node.bases)
+                    for method in node.body if test_function(method)]
+    if not declarations:
+        raise RouteError("UNITTEST_TESTCASE_UNVERIFIED")
+    name = relative.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"test[A-Za-z0-9_]*\.py", name):
+        raise RouteError("UNITTEST_FILENAME_REQUIRES_REVIEW")
+    parent = relative.rsplit("/", 1)[0] if "/" in relative else "."
+    prefix = ("" if root == "." else root + "/") + ("" if parent == "." else parent + "/")
+    matching = [path for path in inventory if path.startswith(prefix) and path.rsplit("/", 1)[-1] == name]
+    if len(matching) != 1:
+        raise RouteError("UNITTEST_DISCOVERY_BASENAME_AMBIGUOUS")
+    start = "." if parent == "." else "./" + parent
+    return "python-unittest-discover-file", ["python3", "-m", "unittest", "discover", "-s", start,
+                                             "-p", name, "-v"], sorted(set(declarations))
+
+
+def _node_native_target_recipe(relative, manifest_raw):
+    """Recognize a deliberately small subset of native Node test scripts.
+
+    Never execute or forward npm script text. No Jest/Vitest/custom loader,
+    lifecycle hooks, shell syntax, quoted expansion, or arbitrary flags.
+    """
+    if not relative.endswith((".js", ".mjs", ".cjs")):
+        raise RouteError("NODE_NATIVE_EXTENSION_UNVERIFIED")
+    try:
+        manifest = json.loads(manifest_raw)
+    except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise RouteError("NODE_MANIFEST_INVALID") from exc
+    scripts = manifest.get("scripts") if isinstance(manifest, dict) else None
+    if not isinstance(scripts, dict) or not isinstance(scripts.get("test"), str):
+        raise RouteError("NODE_NATIVE_TEST_SCRIPT_UNVERIFIED")
+    if "pretest" in scripts or "posttest" in scripts:
+        raise RouteError("NODE_TEST_LIFECYCLE_REQUIRES_REVIEW")
+    script = scripts["test"]
+    if not re.fullmatch(r"[A-Za-z0-9_./*?= -]+", script):
+        raise RouteError("NODE_TEST_SCRIPT_REQUIRES_REVIEW")
+    tokens = script.split()
+    if tokens[:2] != ["node", "--test"]:
+        raise RouteError("NODE_NATIVE_TEST_SCRIPT_UNVERIFIED")
+    argv = ["node", "--test"]
+    patterns = []
+    for token in tokens[2:]:
+        if re.fullmatch(r"--test-timeout=[1-9][0-9]{0,6}", token) and not patterns and len(argv) == 2:
+            argv.append(token)
+        else:
+            pattern = token[2:] if token.startswith("./") else token
+            if (pattern.startswith("-") or not safe_path(pattern) or "**" in pattern
+                    or not re.fullmatch(r"[A-Za-z0-9_./*?-]+", pattern)
+                    or any(part.startswith(".") for part in pattern.split("/"))):
+                raise RouteError("NODE_TEST_SCRIPT_REQUIRES_REVIEW")
+            patterns.append(pattern)
+    if not patterns or not any(match(pattern, relative) for pattern in patterns):
+        raise RouteError("NODE_TARGET_NOT_IN_DECLARED_TEST_PATHS")
+    return "node-native-test-file", argv + ["./" + relative], ["package.json:scripts.test"]
+
+
+def lightweight_target_preview(config, classification, inventory, repo, head, *,
+                               stage="ready", source_trust="internal"):
+    """Static target/argv proposals only; no test collection, no execution authority."""
+    validate_preview_catalog(config)
+    if config.get("contract") != PREVIEW_CONTRACT or config.get("mode") != "lightweight":
+        raise RouteError("LIGHTWEIGHT_PLAN_REQUIRES_V2_LIGHTWEIGHT")
+    if classification.get("worktree_included"):
+        raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_TREE")
+    plan = lightweight_plan_preview(config, classification, inventory, stage=stage,
+                                    source_trust=source_trust)
+    inventory = set(inventory)
+    root = config.get("adapter_options", {}).get("root", ".")
+    adapter = config["adapter"]
+    targets = []
+    used = set()
+    deferred = stage in ("draft", "none")
+    for candidate in plan["test_candidates"]:
+        record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
+                  "status": candidate["status"], "proposal": None}
+        targets.append(record)
+        if deferred or source_trust != "internal":
+            record["status"] = "DEFERRED" if deferred else "FORK_TARGET_REVIEW_REQUIRED"
+            continue
+        if candidate["status"] not in ("CONVENTION_CANDIDATE", "CHANGED_TEST_CANDIDATE"):
+            continue
+        path = candidate["candidate_files"][0]
+        if path not in used and len(used) >= TARGET_COUNT_LIMIT:
+            record["status"] = "TARGET_PREVIEW_BUDGET_EXCEEDED"
+            continue
+        used.add(path)
+        if adapter not in ("python-pytest", "python-unittest", "node"):
+            record["status"] = "FRAMEWORK_TARGET_VALIDATION_REQUIRED"
+            continue
+        try:
+            relative = _target_relative(root, path)
+            raw = _read_target_blob(repo, head, path, inventory)
+            blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
+            if adapter == "node":
+                manifest = "package.json" if root == "." else root + "/package.json"
+                manifest_raw = _read_target_blob(repo, head, manifest, inventory)
+                recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
+                blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
+            else:
+                recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, inventory, root)
+            record["status"] = "STATIC_RECIPE_PROPOSED"
+            record["proposal"] = {"recipe": recipe, "cwd": root, "argv": argv,
+                                  "head": head, "evidence_blobs": blobs,
+                                  "declarations": declarations, "runtime_discovery_verified": False,
+                                  "execution_authority": "NONE", "coverage_proven": False}
+        except RouteError as exc:
+            record["status"] = str(exc)
+    plan.update(contract=LIGHTWEIGHT_TARGET_PREVIEW, target_proposals=targets,
+                execution_authority="NONE", execution_allowed=False, test_status="NOT_RUN",
+                review_required=True)
+    return plan
+
+
+def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False, lightweight_targets=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -1469,11 +1650,18 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
     result["worktree_included"] = args.worktree
-    if lightweight_plan:
+    if lightweight_plan or lightweight_targets:
+        if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
+                                    or args.preview_lane or args.preview_domain):
+            raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
         if args.preview_domain or args.preview_scope == "domain":
             raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
         tracked, special = tracked_entries(args.repo_root, head)
-        return lightweight_plan_preview(config, result, sorted(set(tracked) - set(special)),
+        inventory = sorted(set(tracked) - set(special))
+        if lightweight_targets:
+            return lightweight_target_preview(config, result, inventory, args.repo_root, head,
+                                              stage=args.stage, source_trust=args.source_trust)
+        return lightweight_plan_preview(config, result, inventory,
                                         stage=args.stage, scope=args.preview_scope or "affected",
                                         focused=args.preview_lane, source_trust=args.source_trust)
     if domain_plan:
@@ -2126,7 +2314,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -2152,15 +2340,16 @@ def main():
     try:
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
-        if args.mode not in ("domain-plan", "lightweight-plan") and (args.preview_scope or args.preview_domain or args.preview_lane):
+        if args.mode not in ("domain-plan", "lightweight-plan", "lightweight-targets") and (args.preview_scope or args.preview_domain or args.preview_lane):
             raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")
         if args.mode == "discover":
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode in ("preview", "domain-plan", "lightweight-plan"):
+        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets"):
             result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
-                                                lightweight_plan=args.mode == "lightweight-plan")
+                                                lightweight_plan=args.mode == "lightweight-plan",
+                                                lightweight_targets=args.mode == "lightweight-targets")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
