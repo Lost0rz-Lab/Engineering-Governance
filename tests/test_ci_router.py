@@ -4703,8 +4703,10 @@ class SelfShadowBaselineTests(unittest.TestCase):
                     change_events={changed: [{"status": "modified", "git_status": "M"}]})
                 plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
                 self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW", plan["mapping_issues"])
-                self.assertEqual(set(plan["selected_lane_ids"]),
-                    {"workflow-contracts", "packaging-contracts", "router-contracts"})
+                expected = ["workflow-contracts", "packaging-contracts", "router-contracts"]
+                self.assertEqual(plan["selected_lane_ids"], expected)
+                for lane in plan["lane_specs"]:
+                    self.assertTrue(set(lane["requires"]) <= set(expected[:expected.index(lane["id"])]))
                 self.assertEqual(plan["pruned_lane_ids"], [])
                 self.assertEqual({lane["command"][-1] for lane in plan["lane_specs"]},
                     {"test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py"})
@@ -4717,12 +4719,13 @@ class SelfShadowBaselineTests(unittest.TestCase):
         old = {lane["id"]: lane for lane in legacy["tests"]}
         for lane in cfg["tests"]:
             self.assertEqual(lane.get("requires", []), old[lane["id"]].get("requires", []))
+        # Critical test-path selection and ordering are covered by the preceding
+        # critical-change test; do not repeat the identical committed-path plan here.
         cases = {
             "README.md": ["workflow-contracts"],
             "plugin.json": ["workflow-contracts", "packaging-contracts"],
             "rules/AGENTS.md": ["workflow-contracts", "packaging-contracts"],
             ".github/ci-capabilities.json": ["workflow-contracts", "router-contracts"],
-            "tests/test_ci_router.py": ["workflow-contracts", "packaging-contracts", "router-contracts"],
         }
         for changed, expected in cases.items():
             with self.subTest(changed=changed):
