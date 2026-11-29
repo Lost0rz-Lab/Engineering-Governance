@@ -4677,6 +4677,79 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertTrue(host.successful_receipt_consistent(
                     {"selected_lane_ids": selected, "lane_specs": plan["lane_specs"][:len(selected)]}, no_tests))
 
+    def test_self_preflight_scope_and_compile_obligations(self):
+        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        identity = {"base": "a"*40, "tested_merge": "b"*40}
+        v1 = {"contract": "EG_CI_PLAN_V1", "config_source": "ACCEPTED_BASE",
+              "base": identity["base"], "head": identity["tested_merge"],
+              "config_ref": identity["base"], "worktree_included": False,
+              "stage": "ready", "source_trust": "internal", "review_required": False,
+              "capabilities_changed": False, "unmapped_paths": [], "fork_blocked_tests": [],
+              "nonregular_paths": [], "coverage": "SELECTED_PENDING",
+              "changed_paths": ["tests/test_ci_router.py"],
+              "selected_test_ids": ["full-governance-suite"], "run_tests": True}
+        v2 = {"changed_paths": v1["changed_paths"],
+              "selected_lane_ids": ["workflow-contracts", "packaging-contracts", "router-contracts"],
+              "pruned_lane_ids": []}
+        self.assertTrue(host.self_scope_obligations(v1, v2, identity))
+        for key, value in (("review_required", True), ("capabilities_changed", True),
+                           ("head", "c"*40), ("unmapped_paths", ["bad.xyz"]),
+                           ("run_tests", False), ("selected_test_ids", ["other"]),
+                           ("config_ref", "c"*40), ("worktree_included", True),
+                           ("coverage", "NO_TESTS_REQUIRED")):
+            bad = dict(v1, **{key: value})
+            with self.subTest(key=key), self.assertRaises(host.ShadowError):
+                host.self_scope_obligations(bad, v2, identity)
+        for key, value in (("selected_lane_ids", []), ("selected_lane_ids", ["workflow-contracts"]),
+                           ("pruned_lane_ids", ["router-contracts"]), ("changed_paths", ["README.md"])):
+            bad = dict(v2, **{key: value})
+            with self.subTest(key=key), self.assertRaises(host.ShadowError):
+                host.self_scope_obligations(v1, bad, identity)
+        for selected, coverage in ((["workflow-contracts"], "SELECTED_PENDING"), ([], "NO_TESTS_REQUIRED")):
+            old = dict(v1, selected_test_ids=selected, run_tests=bool(selected), coverage=coverage)
+            new = dict(v2, selected_lane_ids=selected)
+            self.assertFalse(host.self_scope_obligations(old, new, identity))
+        with tempfile.TemporaryDirectory() as d:
+            project = Path(d)
+            for directory in ("skills/ci-governance/scripts", "scripts", "tests"):
+                (project / directory).mkdir(parents=True)
+                (project / directory / "valid.py").write_text("x = 1\n")
+            host.self_compile_sources(project, dict(os.environ))
+            self.assertEqual(list(project.rglob("__pycache__")), [])
+            (project / "tests/invalid.py").write_text("def invalid(\n")
+            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_COMPILE_FAILED"):
+                host.self_compile_sources(project, dict(os.environ))
+            self.assertEqual(list(project.rglob("__pycache__")), [])
+
+    def test_self_preflight_static_contract(self):
+        import shutil
+        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        paths = [".github/workflows/ci-router-reusable.yml", ".github/workflows/ci-v2-shadow.yml",
+                 ".github/workflows/governance-contract-checks.yml", "plugin.json",
+                 ".agents/plugins/marketplace.json", "skills/engineering-workflow/assets/control-policy.json",
+                 "rules/AGENTS.md", ".github/ISSUE_TEMPLATE/task-plan.md"]
+        with tempfile.TemporaryDirectory() as d:
+            project = Path(d)
+            for path in paths:
+                dest = project / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / path, dest)
+            host.self_static_checks(project)
+            (project / ".github/workflows/extra.yml").write_text("")
+            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_WORKFLOW_INVENTORY"):
+                host.self_static_checks(project)
+            (project / ".github/workflows/extra.yml").unlink()
+            policy = project / "skills/engineering-workflow/assets/control-policy.json"
+            data = json.loads(policy.read_text())
+            data["require_host_authority_for_writes"] = False
+            policy.write_text(json.dumps(data))
+            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_HOST_POLICY"):
+                host.self_static_checks(project)
+
     def test_host_shadow_binds_merge_tree_pin_run_and_receipts(self):
         import shutil
         with tempfile.TemporaryDirectory() as d:
