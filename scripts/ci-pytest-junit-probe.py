@@ -88,6 +88,20 @@ def main():
                 capture_output=True, text=True, timeout=60)
             require(proc.returncode != 0, f"{name}: bypass option admitted")
             print(f"{name}: refused")
+        # Filtering out ordinary tests must not admit a policy-matched partial skip.
+        source.write_text(common + skip + "\ndef test_excluded(): pass\n", encoding="utf-8")
+        report_dir = parent / "deselection"
+        report_dir.mkdir()
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ADAPTER), "pytest", "--reject-xpass", "tests/test_probe.py"],
+            cwd=project, env=dict(env, PYTEST_ADDOPTS="-k 'test_optional or test_pass'",
+                                   EG_CI_JUNIT_PATH=str(report_dir / "junit.xml")),
+            capture_output=True, text=True, timeout=60)
+        require(proc.returncode != 0, "deselected test admitted")
+        require("EG_STRICT_PYTEST_DESELECTED_REJECTED" in proc.stderr, "deselection guard not observed")
+        counts, _ = router._junit_counts((report_dir / "junit.xml").read_text(encoding="utf-8"))
+        require(counts["passed"] == 1 and counts["skipped"] == 1, f"unexpected filtered scope {counts}")
+        print("deselection: refused despite a passing case and a policy-matched skip")
         # Exercise the separate dynamic entrypoint with real Git and pytest.
         source.write_text(common + "@pytest.mark.xfail(strict=False)\ndef test_optional(): pass\n",
                           encoding="utf-8")

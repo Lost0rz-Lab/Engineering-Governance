@@ -4177,6 +4177,87 @@ def _load_skip_policy_review(root, plan, expected_digest, condition_flags):
     return {"policy": policy, "conditions": conditions, "blob_sha256": expected_digest}
 
 
+def _policy_adapter_bundle(root, expected_digest):
+    """Host-owned adapter bundle, separate from the tested checkout."""
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    if (not re.fullmatch(r"[0-9a-f]{64}", expected_digest)
+            or not scripts.is_dir() or scripts.is_symlink()
+            or scripts.resolve().is_relative_to(root) or root.is_relative_to(scripts.resolve())):
+        raise RouteError("SKIP_GATE_REQUIRES_EXTERNAL_REVIEWED_ADAPTER")
+    digests = {}
+    for name in ("ci-python-junit.py", "ci-pytest-strict.py", "ci-unittest-junit.py"):
+        path = scripts / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > TARGET_BLOB_LIMIT:
+            raise RouteError("SKIP_GATE_ADAPTER_FILE_INVALID")
+        with path.open("rb") as stream:
+            raw = stream.read(TARGET_BLOB_LIMIT + 1)
+        if len(raw) > TARGET_BLOB_LIMIT:
+            raise RouteError("SKIP_GATE_ADAPTER_FILE_INVALID")
+        digests[name] = hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256(json.dumps(digests, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=True).encode("ascii")).hexdigest()
+    if digest != expected_digest:
+        raise RouteError("SKIP_GATE_ADAPTER_DIGEST_MISMATCH")
+    return scripts / "ci-python-junit.py"
+
+
+def _policy_lane_recipe(root, plan, review, expected_digest):
+    """Accept only the explicit policy-enabled pytest recipe, no shell/setup."""
+    lane = next(lane for lane in plan["lane_specs"] if lane["id"] == review["policy"]["lane_id"])
+    command = lane["command"]
+    if (lane["cwd"] != "." or lane["setup"]
+            or command[:2] != ["python3", "scripts/ci-python-junit.py"]
+            or len(command) < 5 or command[3] != "--reject-xpass"):
+        raise RouteError("SKIP_GATE_REQUIRES_STRICT_PYTEST_RECIPE")
+    tail = command[4:]
+    if command[2] == "pytest":
+        if any(not re.fullmatch(r"tests/(?:[A-Za-z0-9_-]+/)*test_[A-Za-z0-9_]+\.py", p)
+               for p in tail) or len(tail) != len(set(tail)) or len(tail) > 512:
+            raise RouteError("SKIP_GATE_INVALID_PYTEST_RECIPE")
+    elif command[2] == "pytest-groups":
+        if tail[:2] != ["--accepted-base", "@accepted-base"]:
+            raise RouteError("SKIP_GATE_REQUIRES_ACCEPTED_BASE_TOKEN")
+        flags = tail[2:]
+        if flags and flags[-1] == "--validate-json-examples":
+            flags = flags[:-1]
+        if (not flags or len(flags) % 2 or len(flags) > 16
+                or any(flags[i] != "--group" or
+                       not re.fullmatch(r"test_[A-Za-z0-9_*]{1,100}\.py", flags[i + 1])
+                       for i in range(0, len(flags), 2))
+                or len(set(flags[1::2])) != len(flags[1::2])):
+            raise RouteError("SKIP_GATE_INVALID_DYNAMIC_RECIPE")
+        tail = ["--accepted-base", plan["base"], *tail[2:]]
+    else:
+        raise RouteError("SKIP_GATE_REQUIRES_STRICT_PYTEST_RECIPE")
+    adapter = _policy_adapter_bundle(root, expected_digest)
+    return dict(lane, command=[sys.executable, "-I", "-B", str(adapter), *command[2:4], *tail])
+
+
+def _policy_report_gate(report, exit_code):
+    """Reconcile the selected lane only; retain raw strict report status."""
+    if exit_code != 0:
+        return "POLICY_REVIEW_REQUIRED"
+    preview = report.get("skip_policy_preview", {})
+    if (preview.get("report_sha256") != report.get("report_sha256")
+            or preview.get("counts") != report.get("counts")
+            or preview.get("command_exit_code") != 0
+            or any(preview.get(k) != 0 for k in ("denied_skip_count", "missing_policy_case_count",
+                                                "unknown_condition_count"))):
+        return "POLICY_REVIEW_REQUIRED"
+    counts = report.get("counts") or {}
+    if (report.get("status") == "PARTIAL_SKIP_REPORTED"
+            and preview.get("status") == "PARTIAL_SKIP_POLICY_MATCH_REPORTED"
+            and counts.get("passed", 0) > 0 and counts.get("skipped", 0) > 0
+            and not counts.get("failures") and not counts.get("errors")
+            and preview.get("allowed_skip_count") == counts["skipped"]):
+        return "POLICY_PARTIAL_SKIP_ACCEPTED"
+    if (report.get("status") == "NONEMPTY_PASS_REPORTED"
+            and preview.get("status") == "NONEMPTY_PASS_REPORTED"
+            and preview.get("allowed_skip_count") == 0):
+        return "POLICY_NONEMPTY_PASS_ACCEPTED"
+    return "POLICY_REVIEW_REQUIRED"
+
+
 def _read_collected_junit(directory_fd, *, skip_review=None, command_exit_code=None):
     """Read only a bounded regular file in the original host-created directory."""
     try:
@@ -4285,6 +4366,11 @@ def run_accepted_v2(args):
             raise RouteError("SKIP_POLICY_PREVIEW_REQUIRES_JUNIT")
         skip_review = _load_skip_policy_review(root, plan, args.skip_policy_preview_digest,
                                                args.skip_policy_condition)
+    policy_lane = None
+    if args.allow_policy_skips or args.skip_policy_adapter_digest:
+        if not args.allow_policy_skips or skip_review is None or not args.skip_policy_adapter_digest:
+            raise RouteError("SKIP_GATE_REQUIRES_EXPLICIT_POLICY_AND_ADAPTER_DIGEST")
+        policy_lane = _policy_lane_recipe(root, plan, skip_review, args.skip_policy_adapter_digest)
     rows = []
     stopped = None
     workspace_verified = True
@@ -4308,7 +4394,16 @@ def run_accepted_v2(args):
             try:
                 lane_review = skip_review if (skip_review is not None and
                     skip_review["policy"]["lane_id"] == lane["id"]) else None
-                outcome, report = _run_lane_with_junit(idx, len(lanes), lane, root, io_lock, report_root,
+                execution_lane = lane
+                if policy_lane is not None and lane["id"] == policy_lane["id"]:
+                    try:
+                        execution_lane = _policy_lane_recipe(root, plan, skip_review,
+                                                             args.skip_policy_adapter_digest)
+                    except RouteError as exc:
+                        stopped = str(exc)
+                        row["diagnostic"] = stopped
+                        continue
+                outcome, report = _run_lane_with_junit(idx, len(lanes), execution_lane, root, io_lock, report_root,
                                                        skip_review=lane_review)
             except OSError:
                 stopped = "JUNIT_COLLECTION_IO_FAILURE"
@@ -4322,7 +4417,16 @@ def run_accepted_v2(args):
             if digest:
                 report_digests.add(digest)
             row["test_report"] = report
-            if report["status"] not in ("V0_NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
+            if policy_lane is not None and lane["id"] == policy_lane["id"]:
+                row["policy_gate_status"] = _policy_report_gate(report, outcome["exit_code"])
+                try:
+                    _policy_adapter_bundle(root, args.skip_policy_adapter_digest)
+                except (RouteError, OSError):
+                    row["policy_gate_status"] = "POLICY_REVIEW_REQUIRED"
+                    row["policy_adapter_diagnostic"] = "SKIP_GATE_ADAPTER_POST_EXECUTION_CHECK_FAILED"
+                if row["policy_gate_status"] == "POLICY_REVIEW_REQUIRED":
+                    stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
+            elif report["status"] not in ("V0_NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
                 stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
         else:
             outcome = _run_single_lane(idx, len(lanes), lane, root, capture_output=False, io_lock=io_lock)
@@ -4361,6 +4465,16 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if policy_lane is not None:
+        result["skip_policy_execution"] = {
+            "lane_id": policy_lane["id"], "adapter_bundle_sha256": args.skip_policy_adapter_digest,
+            "authority": "EXPLICIT_LOCAL_OPT_IN", "host_context_verified": False,
+            "merge_readiness": "UNVERIFIED",
+        }
+        if not stopped:
+            # The policy-enabled execution contract is distinct even when all
+            # tests pass. Never let an old strict consumer mistake it for its run.
+            result["reported_test_status"] = "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED"
     if skip_review is not None:
         policy = skip_review["policy"]
         row = next(row for row in rows if row["id"] == policy["lane_id"])
@@ -4413,6 +4527,10 @@ def main():
     p.add_argument("--collect-junit", action="store_true")
     p.add_argument("--skip-policy-preview-digest", default="",
                    help="Review only: expected SHA256 of accepted committed skip policy")
+    p.add_argument("--allow-policy-skips", action="store_true",
+                   help="Explicit local execution gate; no GitHub Ready authority")
+    p.add_argument("--skip-policy-adapter-digest", default="",
+                   help="Reviewed external adapter bundle SHA256")
     p.add_argument("--skip-policy-condition", action="append", default=[],
                    help="Review only: host-declared condition ID=true or ID=false")
     p.add_argument("--allow-inert-gitlink", action="append", default=[],
@@ -4420,7 +4538,7 @@ def main():
     args = p.parse_args()
     exit_code = 0
     try:
-        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition):
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")

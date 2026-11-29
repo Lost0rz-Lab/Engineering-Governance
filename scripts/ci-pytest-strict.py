@@ -11,6 +11,7 @@ import pytest
 class StrictOutcomeGuard:
     def __init__(self):
         self.xpass = False
+        self.deselected = False
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_configure(self, config):
@@ -19,6 +20,11 @@ class StrictOutcomeGuard:
             raise pytest.UsageError("EG_STRICT_PYTEST_RUNXFAIL_REFUSED")
         if not config.pluginmanager.hasplugin("skipping"):
             raise pytest.UsageError("EG_STRICT_PYTEST_SKIPPING_PLUGIN_REQUIRED")
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_deselected(self, items):
+        if items:
+            self.deselected = True
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_runtest_logreport(self, report):
@@ -34,8 +40,9 @@ def main(argv):
     rc = int(pytest.main(["-o", "xfail_strict=true", *argv], plugins=[guard]))
     if guard.xpass:
         print("EG_STRICT_PYTEST_XPASS_REJECTED", file=sys.stderr)
-        return rc or 1
-    return rc
+    if guard.deselected:
+        print("EG_STRICT_PYTEST_DESELECTED_REJECTED", file=sys.stderr)
+    return (rc or 1) if guard.xpass or guard.deselected else rc
 
 
 if __name__ == "__main__":
