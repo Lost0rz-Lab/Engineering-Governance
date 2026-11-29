@@ -30,12 +30,28 @@ jobs:
           persist-credentials: false
       - name: Verify original dispatch and exact reviewed SHA
         id: trust
-        run: python3 -I -B scripts/ci-runner-trust.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          python3 -I -B scripts/ci-runner-trust.py
 
   macos-pilot:
     name: macOS real pytest pilot (non-Ready)
     needs: authorize
-    if: needs.authorize.result == 'success' && needs.authorize.outputs.authorized_sha == github.sha && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && github.actor_id == '123608299' && github.triggering_actor == 'Lost0rz'
+    if: >-
+      needs.authorize.result == 'success' &&
+      needs.authorize.outputs.authorized_sha == github.sha &&
+      inputs.expected_sha == github.sha &&
+      github.workflow_sha == github.sha &&
+      github.repository_id == '1407289329' &&
+      github.workflow_ref == 'Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-macos-pilot.yml@refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      github.actor_id == '123608299' &&
+      github.actor == 'Lost0rz' &&
+      github.triggering_actor == 'Lost0rz'
     runs-on:
       group: CI-Trusted
       labels: [self-hosted, macOS, ARM64, macmini-shared]
