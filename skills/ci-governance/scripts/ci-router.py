@@ -23,6 +23,8 @@ PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
 PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
 DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
 DOMAIN_PREVIEW_SCOPES = ("affected", "domain", "focused", "full")
+INTEGRATION_TRIGGERS = ("all_affected", "any_affected", "contract_impact")
+IMPACT_ONLY_KINDS = ("PUBLIC_CONTRACT", "SHARED_RUNTIME", "SECURITY")
 PREVIEW_ADAPTERS = ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode", "shell")
 PREVIEW_SCOPES = ("focused", "module", "domain", "affected", "integration", "full")
 PREVIEW_EXPLICIT_KINDS = ("DOCUMENTATION", "GOVERNANCE_CONTRACT", "PUBLIC_CONTRACT", "SHARED_RUNTIME",
@@ -570,7 +572,7 @@ def validate_preview_catalog(config):
     mode = config.get("mode")
     if mode not in ("domain", "lightweight"):
         raise RouteError("INVALID_V2_MODE")
-    common = {"contract", "mode", "documentation_paths", "classification", "tests"}
+    common = {"contract", "mode", "documentation_paths", "classification", "tests", "minimum_levels"}
     allowed = common | ({"domains"} if mode == "domain" else {"adapter", "adapter_options"})
     if set(config) - allowed:
         raise RouteError("UNKNOWN_V2_CATALOG_FIELD")
@@ -582,6 +584,18 @@ def validate_preview_catalog(config):
         _preview_patterns(patterns, required=True)
         if kind == "DOCUMENTATION" and any("*" in p or "?" in p or not descriptive_doc(p) for p in patterns):
             raise RouteError("V2_DOCUMENTATION_OVERRIDE_REQUIRES_EXACT_TEXT_PATH")
+    minimum_levels = config.get("minimum_levels", [])
+    if not isinstance(minimum_levels, list) or len(minimum_levels) > 128:
+        raise RouteError("INVALID_V2_MINIMUM_LEVELS")
+    for rule in minimum_levels:
+        if not isinstance(rule, dict) or set(rule) != {"paths", "minimum_level"}:
+            raise RouteError("INVALID_V2_MINIMUM_LEVEL_RULE")
+        _preview_patterns(rule["paths"], required=True)
+        levels = rule["minimum_level"]
+        if (not isinstance(levels, dict) or not levels
+                or set(levels) - set(VALID_LANE_STAGES)
+                or any(level not in ("V0", "V1", "V2", "V3") for level in levels.values())):
+            raise RouteError("INVALID_V2_MINIMUM_LEVEL")
     domain_ids = set()
     if mode == "domain":
         domains = config.get("domains")
@@ -626,7 +640,7 @@ def validate_preview_catalog(config):
     tiers = {}
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
-                    "stages", "exclude_paths", "include_docs"}
+                    "stages", "exclude_paths", "include_docs", "integration_trigger"}
     for lane in tests:
         if not isinstance(lane, dict) or set(lane) - allowed_lane:
             raise RouteError("INVALID_V2_TEST_ENTRY")
@@ -641,6 +655,9 @@ def validate_preview_catalog(config):
             raise RouteError("V2_TEST_DOMAIN_REQUIRED")
         if mode == "lightweight" and scope == "domain":
             raise RouteError("V2_DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
+        if "integration_trigger" in lane and (mode != "domain" or scope != "integration"
+                or len(members) < 2 or lane["integration_trigger"] not in INTEGRATION_TRIGGERS):
+            raise RouteError("INVALID_V2_INTEGRATION_TRIGGER")
         # Full suite declarations are never treated as path-triggered preview coverage.
         if scope != "full":
             _preview_patterns(lane.get("paths"), required=True)
@@ -649,7 +666,7 @@ def validate_preview_catalog(config):
             if lane.get("paths") or lane.get("exclude_paths") or lane.get("include_docs", False):
                 raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
         # Reuse V1's command/runner/dependency validation; V0 is checked separately.
-        compat = {k: v for k, v in lane.items() if k not in ("scope", "domains")}
+        compat = {k: v for k, v in lane.items() if k not in ("scope", "domains", "integration_trigger")}
         compat["tier"] = "V1" if tier == "V0" else tier
         if scope == "full" and not compat.get("paths"):
             compat["paths"] = ["**"]  # validation only; never selected or executed
@@ -777,9 +794,13 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
         flags.add("PUBLIC_CONTRACT")
     doc = descriptive_doc(path)
     doc_override = "DOCUMENTATION" in explicit
-    conflict = (len(explicit) > 1
-                or (bool(boundaries) and bool(explicit) and explicit != ["PUBLIC_CONTRACT"])
-                or (doc_override and (builtin is not None or not doc or executable or nonregular)))
+    # Impact attributes are additive; contradictory structural kinds are not.
+    structural = set(explicit) - set(IMPACT_ONLY_KINDS) - {"DOCUMENTATION"}
+    if builtin:
+        structural.add(builtin)
+    conflict = (len(structural) > 1
+                or (doc_override and (bool(flags) or not doc or executable or nonregular)))
+    primary = next(iter(structural)) if len(structural) == 1 else None
     if nonregular:
         kind, reason = "UNKNOWN", "nonregular_git_mode"
     elif doc and executable:
@@ -788,10 +809,16 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
         kind, reason = builtin, builtin_reason
     elif conflict:
         kind, reason = "UNKNOWN", "conflicting_explicit_classification"
-    elif explicit and not doc_override:
-        kind, reason = explicit[0], "explicit_catalog_classification"
-    elif boundaries:
-        kind, reason = "PUBLIC_CONTRACT", "declared_domain_contract"
+    elif primary and primary != "TEST_ONLY":
+        kind, reason = primary, "explicit_catalog_classification"
+    elif "PUBLIC_CONTRACT" in flags:
+        kind, reason = "PUBLIC_CONTRACT", "declared_domain_contract" if boundaries else "explicit_catalog_classification"
+    elif "SHARED_RUNTIME" in flags:
+        kind, reason = "SHARED_RUNTIME", "explicit_catalog_classification"
+    elif "SECURITY" in flags:
+        kind, reason = "SECURITY", "explicit_catalog_classification"
+    elif primary:
+        kind, reason = primary, "explicit_catalog_classification"
     elif builtin:
         kind, reason = builtin, builtin_reason
     elif doc_override:
@@ -896,12 +923,18 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
             minimum = 0
         else:
             minimum = 1
-        unresolved = (record["kind"] == "UNKNOWN" or record["classification_conflict"]
-                      or record["nonregular"] or len(owners) > 1
-                      or (len(contracts) > 1 and not owners)
-                      or (owners and contracts and not contracts <= owners))
+        baseline_minimum = minimum
+        policy_levels = [rule["minimum_level"][stage] for rule in config.get("minimum_levels", [])
+                         if stage in rule["minimum_level"]
+                         and any(match(pattern, path) for pattern in rule["paths"])]
+        minimum = max([minimum] + [int(level[1]) for level in policy_levels])
+        unresolved = bool(record["kind"] == "UNKNOWN" or record["classification_conflict"]
+                          or record["nonregular"] or len(owners) > 1
+                          or (len(contracts) > 1 and not owners)
+                          or (bool(owners) and bool(contracts) and not contracts <= owners))
         doc_candidate = (record["kind"] == "DOCUMENTATION" and not unresolved
-                         and not record["executable"] and not flags - {"DOCUMENTATION"})
+                         and minimum == 0 and not record["executable"]
+                         and not flags - {"DOCUMENTATION"})
         if not direct and not doc_candidate and flags & {"IMPLEMENTATION", "PUBLIC_CONTRACT",
                                                           "SHARED_RUNTIME", "SECURITY",
                                                           "TEST_ONLY", "TEST_INFRASTRUCTURE"}:
@@ -909,6 +942,8 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         item = {"path": path, "direct_domains": sorted(direct),
                 "consumer_domains": sorted(consumers - direct),
                 "minimum_level": "V" + str(minimum),
+                "baseline_minimum_level": "V" + str(baseline_minimum),
+                "matched_policy_levels": sorted(set(policy_levels)),
                 "documentation_candidate": doc_candidate,
                 "unresolved": unresolved}
         evidence.append(item)
@@ -932,7 +967,12 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
                 continue
             if lane["scope"] == "integration" and len(members) > 1:
                 if not doc_candidate and members & impacted:
-                    integration_matches.setdefault(lid, []).append((path, members & impacted))
+                    contract_edge = any(owner in members and consumer in members
+                                        and any(match(pattern, path) for pattern in patterns)
+                                        for owner in contracts
+                                        for consumer, patterns in domains[owner].get("contract_consumers", {}).items())
+                    integration_matches.setdefault(lid, []).append(
+                        (path, members & impacted, contract_edge))
                 continue
             if members and not members <= impacted:
                 continue
@@ -940,13 +980,18 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
             add(lid, "affected_path", path=path, domains=sorted(members))
         matched[path] = hits
 
-    # A multi-Domain integration lane needs evidence for every participant
-    # from paths that match THIS lane, not unrelated changes elsewhere in a PR.
+    # All strategies use paths matched by THIS lane; default is all_affected.
     for lid, matches in integration_matches.items():
-        members = set(lanes[lid]["domains"])
-        if not members <= set().union(*(impacts for _, impacts in matches)):
+        lane = lanes[lid]
+        members = set(lane["domains"])
+        trigger = lane.get("integration_trigger", "all_affected")
+        if trigger == "contract_impact":
+            matches = [entry for entry in matches if entry[2]]
+        if not matches:
             continue
-        for path, impacts in matches:
+        if trigger == "all_affected" and not members <= set().union(*(impacts for _, impacts, _ in matches)):
+            continue
+        for path, impacts, _ in matches:
             matched[path].append(lid)
             add(lid, "integration_path", path=path, domains=sorted(impacts))
 
@@ -1009,7 +1054,7 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         selected_ids.add(lid)
         for dep in lanes[lid].get("requires", []):
             retain(dep)
-    for lid in roots:
+    for lid in sorted(roots):
         retain(lid)
 
     # No supersedes-based pruning until equivalence and path/domain coverage
@@ -1053,6 +1098,8 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
                   selected=[{"id": lid, "tier": lanes[lid]["tier"], "scope": lanes[lid]["scope"],
                              "domains": lanes[lid].get("domains", []),
                              "requires": lanes[lid].get("requires", []),
+                             "integration_trigger": (lanes[lid].get("integration_trigger", "all_affected")
+                                                     if lanes[lid]["scope"] == "integration" and len(lanes[lid].get("domains", [])) > 1 else None),
                              "reasons": reasons[lid]} for lid in ordered],
                   excluded=[{"id": lid, "reason": blocked.get(lid,
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons

@@ -1880,8 +1880,10 @@ class DualModePreviewTests(unittest.TestCase):
                 ci.validate_preview_catalog(cfg)
         cfg = self.domain_catalog()
         cfg["classification"]["SHARED_RUNTIME"] = ["src/auth.py"]
-        self.assertEqual(ci.classify_preview_path(cfg, "src/auth.py")["reason"],
-                         "conflicting_explicit_classification")
+        result = ci.classify_preview_path(cfg, "src/auth.py")
+        self.assertFalse(result["classification_conflict"])
+        self.assertEqual(result["kind"], "SHARED_RUNTIME")
+        self.assertEqual(result["impact_flags"], ["SECURITY", "SHARED_RUNTIME"])
 
     def test_preview_real_project_configuration_and_document_types(self):
         cfg = self.domain_catalog()
@@ -1934,7 +1936,7 @@ class DualModePreviewTests(unittest.TestCase):
         self.assertEqual(result["impact_flags"], ["CI_CONFIG", "PUBLIC_CONTRACT", "SECURITY"])
         self.assertEqual(result["contract_domains"], ["rfq"])
         self.assertEqual(result["owner_candidates"], [])
-        self.assertTrue(result["classification_conflict"])
+        self.assertFalse(result["classification_conflict"])
         result = ci.classify_preview_path(cfg, path, nonregular=True)
         self.assertEqual(result["kind"], "UNKNOWN")
         self.assertIn("SECURITY", result["impact_flags"])
@@ -2209,6 +2211,96 @@ class DomainPlanPreviewTests(unittest.TestCase):
             self.plan([], scope="domain", domain="unknown")
         with self.assertRaises(ci.RouteError):
             self.plan([], stage="focused")
+
+
+    def test_json_report_all_scopes_and_stages(self):
+        for stage in ("draft", "none", "milestone", "ready", "release"):
+            for scope, extra in (("affected", {}), ("domain", {"domain": "rfq"}),
+                                 ("focused", {"focused": "rfq-unit"}), ("full", {})):
+                for paths in ([], ["README.md"], ["src/rfq/service.py"], ["api/rfq.json"],
+                              ["rogue.py"], ["src/rfq/service.py", "src/publication/writer.py"]):
+                    with self.subTest(stage=stage, scope=scope, paths=paths):
+                        p = self.plan(paths, stage=stage, scope=scope, **extra)
+                        self.assertEqual(json.loads(json.dumps(p)), p)
+                        for item in p["path_impacts"]:
+                            self.assertIs(type(item["unresolved"]), bool)
+                            self.assertIs(type(item["documentation_candidate"]), bool)
+
+    def test_explicit_integration_trigger_strategies(self):
+        cfg = self.cfg()
+        lane = next(x for x in cfg["tests"] if x["id"] == "rfq-publication")
+        lane["paths"] += ["src/rfq/workflow.py", "src/publication/writer.py",
+                          "api/rfq-private-consumers.json"]
+        for trigger, local, boundary, joint, private in (
+            ("all_affected", False, True, True, False),
+            ("any_affected", True, True, True, True),
+            ("contract_impact", False, True, False, False),
+        ):
+            lane["integration_trigger"] = trigger
+            for paths, expect in ((["src/rfq/workflow.py"], local),
+                                  (["api/rfq.json"], boundary),
+                                  (["src/rfq/workflow.py", "src/publication/writer.py"], joint),
+                                  (["api/rfq-private-consumers.json"], private)):
+                p = self.plan(paths, cfg)
+                self.assertEqual("rfq-publication" in self.ids(p), expect, (trigger, paths))
+                self.assertNotIn("delivery-contract", self.ids(p))
+                self.assertNotIn("full", self.ids(p))
+            self.assertNotIn("rfq-publication", self.ids(self.plan(["src/rfq/service.py"], cfg)))
+        lane["integration_trigger"] = "invalid"
+        with self.assertRaises(ci.RouteError):
+            ci.validate_preview_catalog(cfg)
+        lane["integration_trigger"] = "any_affected"
+        cfg["tests"][0]["integration_trigger"] = "any_affected"
+        with self.assertRaises(ci.RouteError):
+            ci.validate_preview_catalog(cfg)
+
+    def test_path_minimum_policy_never_lowers_baseline(self):
+        cfg = self.cfg()
+        cfg["minimum_levels"] = [
+            {"paths": ["src/rfq/**"], "minimum_level": {"ready": "V2", "milestone": "V0"}},
+            {"paths": ["src/rfq/service.py"], "minimum_level": {"ready": "V3"}},
+            {"paths": ["api/rfq.json"], "minimum_level": {"ready": "V0"}},
+        ]
+        p = self.plan(["src/rfq/service.py"], cfg)
+        self.assertEqual(p["path_impacts"][0]["minimum_level"], "V3")
+        self.assertEqual(p["path_impacts"][0]["matched_policy_levels"], ["V2", "V3"])
+        self.assertIn({"code": "PATH_LEVEL_COVERAGE_MISSING", "path": "src/rfq/service.py",
+                       "domain": "rfq", "minimum_level": "V3"}, p["mapping_issues"])
+        self.assertEqual(self.plan(["src/rfq/service.py"], cfg, stage="milestone")["path_impacts"][0]["minimum_level"], "V1")
+        self.assertEqual(self.plan(["api/rfq.json"], cfg)["path_impacts"][0]["minimum_level"], "V2")
+        cfg["minimum_levels"].append({"paths": ["README.md"], "minimum_level": {"ready": "V2"}})
+        p = self.plan(["README.md"], cfg)
+        self.assertFalse(p["path_impacts"][0]["documentation_candidate"])
+        self.assertIn({"code": "PATH_LEVEL_COVERAGE_MISSING", "path": "README.md",
+                       "domain": None, "minimum_level": "V2"}, p["mapping_issues"])
+        for bad in ({"paths": ["src/**"], "minimum_level": {"draft": "V2"}},
+                    {"paths": ["src/**"], "minimum_level": {"ready": "V4"}},
+                    {"paths": ["src/**"], "minimum_level": {}},
+                    {"paths": ["**"], "minimum_level": {"ready": "V2"}}):
+            cfg["minimum_levels"] = [bad]
+            with self.assertRaises(ci.RouteError):
+                ci.validate_preview_catalog(cfg)
+
+    def test_additive_security_contract_impact_and_real_conflict(self):
+        cfg = self.cfg()
+        cfg["classification"]["SECURITY"].append("api/rfq.json")
+        cfg["classification"]["SHARED_RUNTIME"] = ["api/rfq.json"]
+        p = self.plan(["api/rfq.json"], cfg)
+        self.assertEqual(self.ids(p), ["rfq-domain", "rfq-publication"])
+        self.assertEqual(p["mapping_issues"], [])
+        self.assertFalse(p["changes"][0]["classification_conflict"])
+        self.assertEqual(p["changes"][0]["impact_flags"], ["PUBLIC_CONTRACT", "SECURITY", "SHARED_RUNTIME"])
+        cfg["classification"]["DOCUMENTATION"] = ["docs/plan.md"]
+        cfg["classification"]["SECURITY"].append("docs/plan.md")
+        p = self.plan(["docs/plan.md"], cfg)
+        self.assertTrue(p["changes"][0]["classification_conflict"])
+        self.assertEqual(self.ids(p), [])
+        self.assertEqual(p["mapping_issues"][0]["code"], "UNRESOLVED_CHANGE")
+        cfg["classification"]["TEST_ONLY"] = ["src/rfq/service.py"]
+        cfg["classification"]["BUILD_CONFIG"] = ["src/rfq/service.py"]
+        p = self.plan(["src/rfq/service.py"], cfg)
+        self.assertTrue(p["changes"][0]["classification_conflict"])
+        self.assertEqual(p["mapping_issues"][0]["code"], "UNRESOLVED_CHANGE")
 
     def test_domain_plan_cli_does_not_execute_or_emit_matrix(self):
         with tempfile.TemporaryDirectory() as d:
