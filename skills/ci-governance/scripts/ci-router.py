@@ -19,6 +19,13 @@ from pathlib import Path
 
 CONTRACT = "EG_CI_CAPABILITIES_V1"
 PLAN = "EG_CI_PLAN_V1"
+PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
+PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
+PREVIEW_ADAPTERS = ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode", "shell")
+PREVIEW_SCOPES = ("focused", "module", "domain", "affected", "integration", "full")
+PREVIEW_EXPLICIT_KINDS = ("DOCUMENTATION", "GOVERNANCE_CONTRACT", "PUBLIC_CONTRACT", "SHARED_RUNTIME",
+                          "SECURITY", "TEST_ONLY", "TEST_INFRASTRUCTURE", "TEST_CONFIG",
+                          "BUILD_CONFIG", "DEPENDENCY")
 SHA = re.compile(r"[0-9a-f]{40,64}\Z")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 STAGES = ("draft", "focused", "milestone", "ready", "release", "none")
@@ -501,7 +508,7 @@ def validate(config):
     return config
 
 
-def load(repo, base, path, source):
+def read_catalog(repo, base, path, source):
     if not safe_path(path):
         raise RouteError("INVALID_CONFIG_PATH")
     if source in ("base", "head"):
@@ -520,9 +527,327 @@ def load(repo, base, path, source):
     if len(raw) > 256000:
         raise RouteError("CONFIG_TOO_LARGE")
     try:
-        return validate(json.loads(raw)), hashlib.sha256(raw).hexdigest()
+        return json.loads(raw), hashlib.sha256(raw).hexdigest()
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise RouteError("INVALID_CONFIG_JSON") from exc
+
+
+
+def load(repo, base, path, source):
+    cfg, digest = read_catalog(repo, base, path, source)
+    if isinstance(cfg, dict) and cfg.get("contract") == PREVIEW_CONTRACT:
+        raise RouteError("V2_PREVIEW_ONLY_USE_PREVIEW")
+    return validate(cfg), digest
+
+
+# EG-CI01: inspection only. No new execution authority or replacement plan.
+def _preview_patterns(value, *, docs=False, required=False):
+    if (not isinstance(value, list) or len(value) > 256
+            or (required and not value)
+            or any(not isinstance(p, str) for p in value)
+            or len(set(value)) != len(value)):
+        raise RouteError("INVALID_V2_PATTERNS")
+    for pattern in value:
+        if docs:
+            validate_doc_pattern(pattern)
+        else:
+            match(pattern, "example.py")
+            if pattern in ("**", "*"):
+                raise RouteError("V2_UNBOUNDED_PATTERN")
+    return value
+
+
+def validate_preview_catalog(config):
+    """Validate V1 unchanged, or V2 draft declarations strictly as data."""
+    if not isinstance(config, dict):
+        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
+    if config.get("contract") == CONTRACT:
+        return validate(config)
+    if config.get("contract") != PREVIEW_CONTRACT:
+        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
+    mode = config.get("mode")
+    if mode not in ("domain", "lightweight"):
+        raise RouteError("INVALID_V2_MODE")
+    common = {"contract", "mode", "documentation_paths", "classification", "tests"}
+    allowed = common | ({"domains"} if mode == "domain" else {"adapter", "adapter_options"})
+    if set(config) - allowed:
+        raise RouteError("UNKNOWN_V2_CATALOG_FIELD")
+    _preview_patterns(config.get("documentation_paths", []), docs=True)
+    classification = config.get("classification", {})
+    if not isinstance(classification, dict) or set(classification) - set(PREVIEW_EXPLICIT_KINDS):
+        raise RouteError("INVALID_V2_CLASSIFICATION")
+    for kind, patterns in classification.items():
+        _preview_patterns(patterns, required=True)
+        if kind == "DOCUMENTATION" and any("*" in p or "?" in p or not descriptive_doc(p) for p in patterns):
+            raise RouteError("V2_DOCUMENTATION_OVERRIDE_REQUIRES_EXACT_TEXT_PATH")
+    domain_ids = set()
+    if mode == "domain":
+        domains = config.get("domains")
+        if not isinstance(domains, list) or not 1 <= len(domains) <= 48:
+            raise RouteError("INVALID_V2_DOMAINS")
+        for domain in domains:
+            if not isinstance(domain, dict) or set(domain) - {"id", "paths", "public_contracts"}:
+                raise RouteError("INVALID_V2_DOMAIN")
+            name = domain.get("id")
+            if not isinstance(name, str) or not ID.fullmatch(name) or name in domain_ids:
+                raise RouteError("INVALID_V2_DOMAIN_ID")
+            domain_ids.add(name)
+            _preview_patterns(domain.get("paths"), required=True)
+            _preview_patterns(domain.get("public_contracts", []))
+    else:
+        if config.get("adapter") not in PREVIEW_ADAPTERS:
+            raise RouteError("INVALID_V2_ADAPTER")
+        options = config.get("adapter_options", {})
+        if not isinstance(options, dict) or set(options) - {"root", "project", "scheme", "test_target"}:
+            raise RouteError("INVALID_V2_ADAPTER_OPTIONS")
+        for key, val in options.items():
+            if not isinstance(val, str) or not val or len(val) > 256 or val.startswith("-"):
+                raise RouteError("INVALID_V2_ADAPTER_OPTION")
+            if key in ("root", "project"):
+                if val != "." and not safe_path(val):
+                    raise RouteError("INVALID_V2_ADAPTER_OPTION")
+            elif not re.fullmatch(r"[A-Za-z0-9_. -]+", val):
+                raise RouteError("INVALID_V2_ADAPTER_OPTION")
+    tests = config.get("tests", [])
+    if not isinstance(tests, list) or len(tests) > 48 or (mode == "domain" and not tests):
+        raise RouteError("INVALID_V2_TEST_CATALOG")
+    compatible = []
+    tiers = {}
+    allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
+                    "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
+                    "stages", "exclude_paths", "include_docs"}
+    for lane in tests:
+        if not isinstance(lane, dict) or set(lane) - allowed_lane:
+            raise RouteError("INVALID_V2_TEST_ENTRY")
+        scope, tier = lane.get("scope"), lane.get("tier")
+        if scope not in PREVIEW_SCOPES or tier not in ("V0", "V1", "V2", "V3"):
+            raise RouteError("INVALID_V2_SCOPE_OR_TIER")
+        members = lane.get("domains", [])
+        if (not isinstance(members, list) or any(not isinstance(n, str) for n in members)
+                or len(set(members)) != len(members) or set(members) - domain_ids):
+            raise RouteError("INVALID_V2_TEST_DOMAINS")
+        if mode == "domain" and scope in ("module", "domain", "integration") and not members:
+            raise RouteError("V2_TEST_DOMAIN_REQUIRED")
+        if mode == "lightweight" and scope == "domain":
+            raise RouteError("V2_DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
+        # Full suite declarations are never treated as path-triggered preview coverage.
+        if scope != "full":
+            _preview_patterns(lane.get("paths"), required=True)
+        else:
+            _preview_patterns(lane.get("paths", []))
+            if lane.get("paths") or lane.get("exclude_paths") or lane.get("include_docs", False):
+                raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
+        # Reuse V1's command/runner/dependency validation; V0 is checked separately.
+        compat = {k: v for k, v in lane.items() if k not in ("scope", "domains")}
+        compat["tier"] = "V1" if tier == "V0" else tier
+        if scope == "full" and not compat.get("paths"):
+            compat["paths"] = ["**"]  # validation only; never selected or executed
+        compatible.append(compat)
+        name = lane.get("id")
+        if not isinstance(name, str) or not ID.fullmatch(name) or name in tiers:
+            raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
+        tiers[name] = int(tier[1])
+    if compatible:
+        validate({"contract": CONTRACT, "tests": compatible})
+        full_ids = {lane["id"] for lane in tests if lane["scope"] == "full"}
+        for lane in tests:
+            if lane["scope"] != "full":
+                if set(lane.get("requires", [])) & full_ids:
+                    raise RouteError("V2_IMPLICIT_FULL_DEPENDENCY")
+                if set(lane.get("supersedes", [])) & full_ids:
+                    raise RouteError("V2_NON_FULL_SUPERSEDES_FULL")
+            for key in ("requires", "supersedes"):
+                if any(tiers[dep] > tiers[lane["id"]] for dep in lane.get(key, [])):
+                    raise RouteError("V2_TIER_ORDER")
+    return config
+
+
+def preview_executable_paths(repo, base, head, changed, include_worktree=False):
+    """Preserve executable mode evidence from both ends and the local index/worktree."""
+    changed = set(changed)
+    if not changed:
+        return []
+    compare_ref = git(repo, "merge-base", base, head).decode().strip() if base != head else base
+    executable = set()
+    # Use NUL-delimited metadata, not filesystem contents or shell path expansion.
+    sources = [git(repo, "ls-tree", "-r", "-z", ref) for ref in {compare_ref, head}]
+    if include_worktree:
+        sources.append(git(repo, "ls-files", "--stage", "-z"))
+    for raw in sources:
+        if raw and not raw.endswith(b"\0"):
+            raise RouteError("TRUNCATED_MODE_EVIDENCE")
+        for record in (x for x in raw.split(b"\0") if x):
+            try:
+                meta, path_bytes = record.split(b"\t", 1)
+                mode = meta.split(b" ", 1)[0]
+                path = path_bytes.decode("utf-8", "strict")
+            except (UnicodeError, ValueError) as exc:
+                raise RouteError("INVALID_MODE_EVIDENCE") from exc
+            if path in changed and mode == b"100755":
+                executable.add(path)
+    if include_worktree:
+        for path in changed:
+            try:
+                mode = (repo / path).lstat().st_mode
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise RouteError("INVALID_WORKTREE_MODE") from exc
+            if stat.S_ISREG(mode) and mode & 0o111:
+                executable.add(path)
+    return sorted(executable)
+
+
+def _preview_builtin_kind(path, name, parts):
+    """Known control/configuration paths take precedence over descriptive text."""
+    if parts[0] == ".github" and (name.endswith((".yml", ".yaml", ".json")) or name == "codeowners"):
+        return "CI_CONFIG", "ci_control_path"
+    if name in ("agents.md", "skill.md") or (parts[0] in ("skills", "rules") and descriptive_doc(path)):
+        return "GOVERNANCE_CONTRACT", "behavior_instruction"
+    if (name in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+                 "pyproject.toml", "poetry.lock", "uv.lock", "package.swift", "package.resolved",
+                 "cargo.toml", "cargo.lock", "go.mod", "go.sum", "gemfile", "gemfile.lock",
+                 "pom.xml", "build.gradle", "build.gradle.kts")
+            or re.fullmatch(r"(?:requirements|constraints)(?:[-_.][a-z0-9_.-]+)?\.(?:txt|in)", name)
+            or (parts[-2:-1] in (["requirements"], ["constraints"]) and name.endswith((".txt", ".in")))):
+        return "DEPENDENCY", "known_manifest_or_lockfile"
+    if (name in ("pytest.ini", "tox.ini", "tsconfig.test.json", "tsconfig.spec.json")
+            or re.fullmatch(r"(?:playwright|vitest|jest|cypress|karma)\.config\.[a-z0-9]+", name)
+            or re.fullmatch(r"tsconfig\.(?:test|tests|spec|e2e)(?:\.[a-z0-9_-]+)?\.json", name)):
+        return "TEST_CONFIG", "known_test_configuration"
+    if (name in ("conftest.py", "test_helper.py", "test_helpers.py", "test_setup.py")
+            or any(part in ("fixtures", "__fixtures__", "testutils", "test_utils", "testsupport")
+                   for part in parts[:-1])):
+        return "TEST_INFRASTRUCTURE", "known_test_infrastructure"
+    if (name in ("makefile", "dockerfile", "cmakelists.txt", "project.pbxproj", "setup.cfg",
+                 "setup.py", "tsconfig.json")
+            or name.startswith("dockerfile.")
+            or re.fullmatch(r"tsconfig\.[a-z0-9_.-]+\.json", name)
+            or re.fullmatch(r"(?:vite|webpack|rollup|esbuild|babel|eslint|next|svelte)\.config\.[a-z0-9]+", name)):
+        return "BUILD_CONFIG", "known_build_configuration"
+    # A prose spec directory is not a test suite; Swift target naming is case-sensitive
+    # evidence rather than an arbitrary lowercase suffix (e.g. src/contests/).
+    original_parts = path.split("/")
+    explicit_test_dir = any(part in ("test", "tests", "__tests__", "selftests", "e2e")
+                            for part in parts[:-1])
+    swift_test_target = any(part.endswith("Tests") for part in original_parts[:-1])
+    source_like = name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".swift", ".go", ".rs"))
+    if (explicit_test_dir or swift_test_target
+            or (source_like and (any(part in ("spec", "specs") for part in parts[:-1])
+                                or name.startswith("test_")
+                                or re.search(r"(?:_test|[.]test|[.]spec)[.](?:py|js|jsx|mjs|cjs|ts|tsx|swift|go|rs)$", name)
+                                or original_parts[-1].endswith("Tests.swift")))):
+        return "TEST_ONLY", "test_path_convention"
+    return None, None
+
+
+def classify_preview_path(config, path, *, nonregular=False, executable=False, removed=False):
+    """Classify evidence without authorizing a test selection or exemption."""
+    if not safe_path(path):
+        raise RouteError("UNSAFE_PATH")
+    name = path.rsplit("/", 1)[-1].lower()
+    parts = path.lower().split("/")
+    v2 = config.get("contract") == PREVIEW_CONTRACT
+    owners, boundaries = [], []
+    if v2 and config["mode"] == "domain":
+        for domain in config["domains"]:
+            if any(match(p, path) for p in domain["paths"]):
+                owners.append(domain["id"])
+            if any(match(p, path) for p in domain.get("public_contracts", [])):
+                boundaries.append(domain["id"])
+    candidates = sorted(set(owners) | set(boundaries))
+    explicit = sorted(kind for kind, patterns in config.get("classification", {}).items()
+                      if any(match(p, path) for p in patterns)) if v2 else []
+    builtin, builtin_reason = _preview_builtin_kind(path, name, parts)
+    flags = set(explicit) - {"DOCUMENTATION"}
+    if builtin:
+        flags.add(builtin)
+    if boundaries:
+        flags.add("PUBLIC_CONTRACT")
+    doc = descriptive_doc(path)
+    doc_override = "DOCUMENTATION" in explicit
+    conflict = (len(explicit) > 1
+                or (bool(boundaries) and bool(explicit) and explicit != ["PUBLIC_CONTRACT"])
+                or (doc_override and (builtin is not None or not doc or executable or nonregular)))
+    if nonregular:
+        kind, reason = "UNKNOWN", "nonregular_git_mode"
+    elif doc and executable:
+        kind, reason = "UNKNOWN", "executable_descriptive_file"
+    elif builtin and builtin != "TEST_ONLY":
+        kind, reason = builtin, builtin_reason
+    elif conflict:
+        kind, reason = "UNKNOWN", "conflicting_explicit_classification"
+    elif explicit and not doc_override:
+        kind, reason = explicit[0], "explicit_catalog_classification"
+    elif boundaries:
+        kind, reason = "PUBLIC_CONTRACT", "declared_domain_contract"
+    elif builtin:
+        kind, reason = builtin, builtin_reason
+    elif doc_override:
+        kind, reason = "DOCUMENTATION", "explicit_descriptive_document_candidate"
+    elif doc and re.search(r"(?:^|[-_.])(?:contract|schema|runbook|policy|spec|workflow|authority|"
+                           r"security|migration|architecture|decisions?|boundary|readiness|baseline|adr)"
+                           r"(?:[-_.]|$)", name):
+        kind, reason = "UNKNOWN", "semantic_document_requires_classification"
+    elif doc and (any(match(p, path) for p in config.get("documentation_paths", []))
+                  or (v2 and "/" not in path and name in ROOT_DOCS)):
+        kind, reason = "DOCUMENTATION", "descriptive_document_candidate"
+    elif name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".swift",
+                        ".go", ".rs", ".java", ".kt", ".sh", ".c", ".h", ".cpp")):
+        kind, reason = "IMPLEMENTATION", "source_extension"
+    else:
+        kind, reason = "UNKNOWN", "no_reliable_classification"
+    return {"path": path, "kind": kind, "reason": reason,
+            "impact_flags": sorted(flags), "declared_kinds": explicit,
+            "classification_conflict": conflict,
+            "domain_candidates": candidates, "owner_candidates": sorted(owners),
+            "contract_domains": sorted(boundaries),
+            "ownership_status": ("AMBIGUOUS" if len(candidates) > 1 else
+                                 "SINGLE_CANDIDATE" if candidates else "UNRESOLVED"),
+            "removed": removed, "nonregular": nonregular, "executable": executable}
+
+
+def classification_preview(config, changed, base, head, digest, *, nonregular_paths=(),
+                           removed_paths=(), executable_paths=()):
+    validate_preview_catalog(config)
+    nonregular, removed, executable = set(nonregular_paths), set(removed_paths), set(executable_paths)
+    records = [classify_preview_path(config, path, nonregular=path in nonregular,
+                                     removed=path in removed, executable=path in executable)
+               for path in sorted(set(changed))]
+    return {"contract": PREVIEW_REPORT, "catalog_contract": config["contract"],
+            "mode": config.get("mode") if config["contract"] == PREVIEW_CONTRACT else "legacy-v1",
+            "base": base, "head": head, "config_sha256": digest,
+            "changes": records, "coverage": "PREVIEW_ONLY", "test_status": "NOT_RUN",
+            "execution_allowed": False, "review_required": True,
+            "full_suite_claim": False}
+
+
+def run_classification_preview(args):
+    # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
+    if (args.github_output or args.output or args.trusted_ref or args.focused
+            or args.keep_going or args.jobs != 1):
+        raise RouteError("PREVIEW_READ_ONLY")
+    if not args.base:
+        raise RouteError("PREVIEW_REQUIRES_EXPLICIT_BASE")
+    if args.config_ref and args.config_source != "base":
+        raise RouteError("PREVIEW_CONFIG_REF_REQUIRES_BASE_SOURCE")
+    base = _resolve_commit_arg(args.repo_root, args.base)
+    head = _resolve_commit_arg(args.repo_root, args.head or "HEAD")
+    config_ref = (head if args.config_source == "head" else
+                  _resolve_commit_arg(args.repo_root, args.config_ref) if args.config_ref else base)
+    config, digest = read_catalog(args.repo_root, config_ref, args.config_path, args.config_source)
+    changed = changes(args.repo_root, base, head, args.worktree)
+    result = classification_preview(
+        config, changed, base, head, digest,
+        nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
+        removed_paths=removed_paths(args.repo_root, base, head, args.worktree),
+        executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree))
+    result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
+                               "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
+    result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
+    result["worktree_included"] = args.worktree
+    return result
+
 
 
 def shell(t):
@@ -1166,7 +1491,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -1193,6 +1518,8 @@ def main():
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
+        elif args.mode == "preview":
+            result = run_classification_preview(args)
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
