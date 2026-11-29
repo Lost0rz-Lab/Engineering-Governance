@@ -2685,6 +2685,10 @@ def skip_policy_preview(report, policy, *, accepted_ref, lane_id, host_condition
             "report_sha256": digest, "policy_sha256": hashlib.sha256(
                 json.dumps(policy, sort_keys=True, separators=(",", ":"),
                            ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "host_conditions_sha256": hashlib.sha256(
+                json.dumps(host_conditions, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "command_exit_code": command_exit_code,
             "allowed_skip_count": allowed, "denied_skip_count": denied,
             "missing_policy_case_count": len(missing), "unknown_condition_count": len(unknown),
             "host_context_verified": False, "policy_provenance_verified": False,
