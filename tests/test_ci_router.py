@@ -4957,6 +4957,9 @@ class AcceptedRunTests(unittest.TestCase):
                 corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"][field] = value
                 self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
 
+            corrupted = copy.deepcopy(receipt)
+            corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"]["counts"]["passed"] = True
+            self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
             for bad_xml, code, condition in ((xml, 0, "false"), (xml, 1, "true"),
                     (xml.replace("pytest.skip", "pytest.xfail"), 0, "true"),
                     ("<testsuite>" + good + "</testsuite>", 0, "true"),
@@ -4999,7 +5002,8 @@ class AcceptedRunTests(unittest.TestCase):
             args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
                                    base=plan["base"], head=plan["head"], stage="ready",
                                    allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
-                                   policy_condition=[], execute=False, expect_plan_sha256="")
+                                   policy_condition=[], execute=False, expect_plan_sha256="",
+                                   expect_pilot_sha256="")
             # Exercise real Git plan and router subprocesses on the contract
             # runner; actual Darwin and venv checks are tested separately.
             runtime = {"runner_labels": ["ubuntu-latest"]}
@@ -5017,6 +5021,13 @@ class AcceptedRunTests(unittest.TestCase):
                 with self.assertRaisesRegex(host.HostError, "REVIEWED_PLAN_DIGEST"):
                     host.run_pilot(args, root, ROOT, runtime, env)
                 args.expect_plan_sha256 = plan["plan_sha256"]
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, env)
+                args.expect_pilot_sha256 = result["pilot_sha256"]
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, dict(runtime, pytest="8.4.0"), env)
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, dict(env, LANG="C"))
                 result, rc = host.run_pilot(args, root, ROOT, runtime, env)
                 self.assertEqual(rc, 0)
                 self.assertTrue(result["receipt_consistent"])
