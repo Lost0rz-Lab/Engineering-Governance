@@ -32,3 +32,5 @@ Build a deterministic, symlink-safe runtime archive or standalone directory with
 - **Codex / Claude Code:** install via `.agents/plugins/marketplace.json`, `.codex-plugin/plugin.json`, or `.claude-plugin/plugin.json`.
 
 Source commit, CI state, packaged artifact, and installed runtime remain distinct observable claims.
+
+A successful selected-scope run is not a claim that every repository test was executed.
