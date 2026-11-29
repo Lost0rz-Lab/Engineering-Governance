@@ -23,6 +23,8 @@ Modular AI engineering **Skills, methods, and proportional verification**—stru
 - **Action risk (`G0`–`G3`):** `G0` read-only; `G1` localized recoverable fix; `G2` cross-module/contract edit (verify caller compatibility + `V2` integration); `G3` privilege, secrets, security trust, destructive data, or irreversible prod effects (pause for explicit owner confirmation).
 - **Test cadence (`V0`–`V3`):** `ci-router.py` separates `draft` (deferred), `focused` (single lane), `milestone` (`V1`/`V2` fast feedback), `ready` (`V1`–`V3` with `supersedes` deduplication), and `release` (complete catalog).
 
+The existing V1 workflow remains the required Ready check. V2 Domain/Lightweight execution is currently an opt-in shadow validation path; it does not grant merge authority or automatically prune tests.
+
 ## Standard Toggleable Plugin Installation
 
 Build a deterministic, symlink-safe runtime archive or standalone directory with `python3 scripts/package-plugin.py` (packages `plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, `rules/AGENTS.md`, and `skills/**` without repo tests or `archive/**`):
