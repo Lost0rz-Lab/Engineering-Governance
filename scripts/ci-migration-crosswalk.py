@@ -78,7 +78,7 @@ def committed_catalog(repo, ref, path):
 
 
 def exact_commit(repo, value):
-    if not ci.SHA.fullmatch(value) or ci._resolve_commit_arg(repo, value) != value:
+    if not ci.SHA.fullmatch(value) or ci.git(repo, "cat-file", "-t", value).strip() != b"commit":
         raise ci.RouteError("MIGRATION_REQUIRES_EXACT_COMMIT_SHA")
     return value
 
