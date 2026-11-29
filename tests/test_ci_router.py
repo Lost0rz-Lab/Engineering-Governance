@@ -4096,5 +4096,183 @@ class LineAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "out").exists())
 
 
+class RedundancyAuditPreviewTests(unittest.TestCase):
+    @staticmethod
+    def fixture():
+        a = RuntimeAuditPreviewTests.audit(("small", "large", "other"))
+        path = "src/worker.py"
+        a["path_audit"] = [{"path": path, "obligations": [
+            {"domain": "left", "status": "modified", "declared_lanes": ["small", "large", "other"]}]}]
+        a["lane_evidence"] = [{"id": lid, "requires": [], "matched_files": [path]}
+                              for lid in a["selected_lane_ids"]]
+        a["supersedes_reviews"] = [{"lane": "large", "supersedes": "small",
+            "status": "SEMANTIC_EQUIVALENCE_UNVERIFIED", "same_declared_invocation": False}]
+        a["duplicate_invocation_reviews"] = []
+        source = {"path": path, "status": "CHANGED_HEAD_LINES", "source_sha256": "d"*64,
+                  "source_line_count": 4, "changed_head_lines": [2, 3, 4]}
+        runtime = RuntimeAuditPreviewTests.evidence(a, [
+            RuntimeAuditPreviewTests.lane(lid, '<testsuite><testcase name="'+lid+'"/></testsuite>')
+            for lid in a["selected_lane_ids"]])
+        def report(lid, lines):
+            return {"id": lid, "files": [{"path": path, "source_sha256": "d"*64, "lines": lines}]}
+        e = {"contract": ci.LINE_EVIDENCE_INPUT, "runtime_evidence": runtime,
+             "lane_coverage": [report("small", [[2, 1], [3, 0], [4, 2]]),
+                               report("large", [[2, 1], [3, 1], [4, 1]]),
+                               report("other", [[2, 1], [3, 1], [4, 1]])]}
+        return a, e, source
+
+    @staticmethod
+    def invoke(a, e, source):
+        from unittest.mock import patch
+        with patch.object(ci, "_line_inventory", return_value=("a"*40, [source])):
+            return ci.redundancy_audit_preview(a, e, Path("."), [source["path"]])
+
+    @staticmethod
+    def rebind(a, e):
+        e["runtime_evidence"]["audit_sha256"] = ci._runtime_binding(a)
+
+    def test_reported_dominance_is_review_only_and_keeps_all_lanes(self):
+        a, e, source = self.fixture()
+        p = self.invoke(a, e, source)
+        edge = p["supersedes_pair_reviews"][0]
+        self.assertEqual(edge["status"], "REPORTED_CHANGED_LINE_DOMINANCE_REVIEW")
+        self.assertTrue(edge["reported_dominance"])
+        self.assertEqual(edge["path_reviews"][0]["subordinate_hit_count"], 2)
+        self.assertEqual(edge["path_reviews"][0]["replacement_hit_count"], 3)
+        self.assertEqual(p["review_candidate_count"], 1)
+        self.assertEqual(p["retained_lane_ids"], ["small", "large", "other"])
+        self.assertEqual(p["pruned_lane_ids"], [])
+        self.assertFalse(edge["pruning_allowed"])
+        self.assertFalse(p["pruning_allowed"])
+        self.assertFalse(p["execution_allowed"])
+        self.assertTrue(p["review_required"])
+        self.assertEqual(p["semantic_equivalence"], "UNVERIFIED")
+        self.assertEqual(p["evidence_origin"], "CALLER_SUPPLIED_UNVERIFIED")
+        self.assertFalse(p["freshness_verified"])
+
+    def test_pairwise_loss_and_missing_cannot_be_filled_by_other_lane(self):
+        for replacement, blocker in (
+            ([[2, 1], [3, 1], [4, 0]], "SUBORDINATE_REPORTED_HITS_NOT_PRESERVED"),
+            ([[2, 1], [3, 1]], "PAIR_LINE_ENTRIES_MISSING"),
+            ([[2, 1], [3, 0], [4, 1]], "BOTH_LANES_REPORT_ZERO_HITS"),
+        ):
+            a, e, source = self.fixture()
+            e["lane_coverage"][1]["files"][0]["lines"] = replacement
+            edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+            self.assertIn(blocker, edge["blockers"])
+            self.assertFalse(edge["review_candidate"])
+        # Empty/partial reports are not evidence of zero executable lines.
+        a, e, source = self.fixture()
+        e["lane_coverage"][0]["files"][0]["lines"] = []
+        edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("NO_POSITIVE_SUBORDINATE_HITS", edge["blockers"])
+        self.assertIn("PAIR_LINE_ENTRIES_MISSING", edge["blockers"])
+
+    def test_static_runtime_dependency_and_budget_gates(self):
+        from unittest.mock import patch
+        for status in ("NOT_BOTH_SELECTED", "REQUIRED_PREREQUISITE", "AFFECTED_OBLIGATION_GAP",
+                       "MATCHED_UNIT_GAP", "NO_AFFECTED_OBLIGATIONS"):
+            a, e, source = self.fixture()
+            a["supersedes_reviews"][0]["status"] = status
+            self.rebind(a, e)
+            edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+            self.assertIn(status, edge["blockers"])
+            self.assertFalse(edge["review_candidate"])
+        a, e, source = self.fixture()
+        a["lane_evidence"][2]["requires"] = ["small"]
+        self.rebind(a, e)
+        self.assertIn("REQUIRED_PREREQUISITE", self.invoke(a, e, source)["supersedes_pair_reviews"][0]["blockers"])
+        a, e, source = self.fixture()
+        e["runtime_evidence"]["lanes"][1]["junit_xml"] = '<testsuite><testcase name="skip"><skipped/></testcase></testsuite>'
+        edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("PAIR_RUNTIME_REPORT_NOT_ELIGIBLE", edge["blockers"])
+        a, e, source = self.fixture()
+        a["audit_status"] = "REVIEW_REQUIRED"
+        self.rebind(a, e)
+        self.assertIn("ROUTING_AUDIT_NOT_CLEAR", self.invoke(a, e, source)["supersedes_pair_reviews"][0]["blockers"])
+        a, e, source = self.fixture()
+        with patch.object(ci, "REDUNDANCY_WORK_LIMIT", 2):
+            edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("REDUNDANCY_BUDGET_EXCEEDED", edge["blockers"])
+        self.assertIsNone(edge["path_reviews"][0]["lost_reported_hit_count"])
+        with patch.object(ci, "LINE_OBLIGATION_WORK_LIMIT", 1):
+            edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("PAIR_LINE_EVIDENCE_UNAVAILABLE", edge["blockers"])
+
+    def test_source_scope_and_declared_obligations_are_not_inferred(self):
+        a, e, source = self.fixture()
+        a["lane_evidence"][0]["matched_files"].append("docs/contract.md")
+        self.rebind(a, e)
+        edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("SOURCE_SCOPE_REVIEW_REQUIRED", edge["blockers"])
+        a, e, source = self.fixture()
+        a["path_audit"][0]["obligations"].append(
+            {"domain": "right", "status": "modified", "declared_lanes": ["small", "other"]})
+        self.rebind(a, e)
+        edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("PAIR_OBLIGATION_GAP", edge["blockers"])
+        a, e, source = self.fixture()
+        a["lane_evidence"][0]["matched_files"] = []
+        self.rebind(a, e)
+        edge = self.invoke(a, e, source)["supersedes_pair_reviews"][0]
+        self.assertIn("SUBORDINATE_REPORT_OUTSIDE_MATCHED_PATHS", edge["blockers"])
+        self.assertIn("NO_MATCHED_SUBORDINATE_PATHS", edge["blockers"])
+
+    def test_cli_recomputes_all_evidence_and_preserves_v1_authority(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg()
+            def lane(lid, **extra):
+                return {"id": lid, "tier": "V1", "scope": "module", "paths": ["src/**"],
+                        "runner": ["ubuntu-latest"], "command": ["python3", "-c", "open('EXECUTED','w').close()"], **extra}
+            cfg["tests"] = [lane("small"), lane("large", supersedes=["small"])]
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "src/worker.py").write_bytes(b"a=1\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            new = b"a=2\n"
+            (repo / "src/worker.py").write_bytes(new)
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            def invoke(mode, *flags, payload=""):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--base", base, "--head", head, *flags],
+                                      input=payload, capture_output=True, text=True)
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            audit = json.loads(proc.stdout)
+            lanes = ["small", "large"]
+            e = {"contract": ci.LINE_EVIDENCE_INPUT,
+                 "runtime_evidence": RuntimeAuditPreviewTests.evidence(audit, [
+                     RuntimeAuditPreviewTests.lane(lid, '<testsuite><testcase name="'+lid+'"/></testsuite>')
+                     for lid in lanes]),
+                 "lane_coverage": [{"id": lid, "files": [{"path": "src/worker.py",
+                     "source_sha256": hashlib.sha256(new).hexdigest(), "lines": [[1, 1]]}]}
+                     for lid in lanes]}
+            proc = invoke("redundancy-audit", payload=json.dumps(e))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["contract"], ci.REDUNDANCY_AUDIT_PREVIEW)
+            self.assertEqual(p["review_candidate_count"], 1)
+            self.assertEqual(set(p["retained_lane_ids"]), set(lanes))
+            self.assertEqual(p["pruned_lane_ids"], [])
+            self.assertFalse((repo / "EXECUTED").exists())
+            for flags in (["--worktree"], ["--config-source", "head"], ["--source-trust", "fork"],
+                          ["--output", d+"/out"]):
+                self.assertEqual(invoke("redundancy-audit", *flags, payload=json.dumps(e)).returncode, 2)
+            self.assertFalse((repo / "out").exists())
+            self.assertEqual(invoke("plan").returncode, 2)
+            self.assertFalse((repo / "EXECUTED").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
