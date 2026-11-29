@@ -2474,7 +2474,8 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
 
 def _runtime_binding(audit):
     """Canonical plan identity; not a signature or a proof of provenance."""
-    return hashlib.sha256(json.dumps(audit, sort_keys=True, separators=(",", ":"),
+    payload = {key: value for key, value in audit.items() if key != "audit_sha256"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode("ascii")).hexdigest()
 
 
@@ -2491,8 +2492,11 @@ def _read_runtime_evidence(stream):
     raw = stream.read(RUNTIME_INPUT_LIMIT + 1)
     if len(raw) > RUNTIME_INPUT_LIMIT:
         raise RouteError("RUNTIME_EVIDENCE_TOO_LARGE")
+    def reject_constant(_):
+        raise RouteError("RUNTIME_EVIDENCE_INVALID_JSON")
     try:
-        return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_unique_json_object)
+        return json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_unique_json_object,
+                          parse_constant=reject_constant)
     except (ValueError, UnicodeError, RecursionError) as exc:
         if isinstance(exc, RouteError):
             raise
@@ -2517,6 +2521,8 @@ def _junit_counts(report):
         raise RouteError("JUNIT_REPORT_TOO_LARGE")
     # No DTD, entity definitions, processing instructions or exotic encodings.
     body = raw
+    if body.startswith(b"\xef\xbb\xbf"):
+        raise RouteError("JUNIT_XML_DECLARATION_UNSUPPORTED")
     if body.startswith(b"<?xml "):
         end = body.find(b"?>")
         if end < 0 or not re.fullmatch(
@@ -2532,6 +2538,13 @@ def _junit_counts(report):
         raise RouteError("JUNIT_XML_INVALID") from exc
     totals = {"tests": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0}
     seen = set()
+    summary_attrs = set(totals) | {"name", "time", "timestamp", "hostname", "id", "package",
+                                  "file", "assertions"}
+    def check_structure(node, allowed):
+        if set(node.attrib) - allowed:
+            raise RouteError("JUNIT_ATTRIBUTES_UNSUPPORTED")
+        if (node.text or "").strip() or any((child.tail or "").strip() for child in node):
+            raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
     def check_summary(node, counts):
         for name in ("tests", "failures", "errors", "skipped", "passed"):
             if name in node.attrib:
@@ -2552,13 +2565,17 @@ def _junit_counts(report):
             raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
     else:
         raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+    if root.tag == "testsuites":
+        check_structure(root, summary_attrs)
     for suite in suites:
+        check_structure(suite, summary_attrs)
         counts = dict.fromkeys(totals, 0)
         for case in suite:
             if metadata(case):
                 continue
             if case.tag != "testcase":
                 raise RouteError("JUNIT_STRUCTURE_UNSUPPORTED")
+            check_structure(case, {"name", "classname", "time", "file", "line", "assertions"})
             name, classname = case.get("name"), case.get("classname", "")
             if not name or not name.strip() or len(name) > 2048 or len(classname) > 2048:
                 raise RouteError("JUNIT_CASE_ID_INVALID")
@@ -2603,6 +2620,8 @@ def runtime_audit_preview(audit, evidence):
             or audit.get("catalog_changed_in_diff")):
         raise RouteError("RUNTIME_AUDIT_REQUIRES_STABLE_INTERNAL_BASE_PREVIEW")
     binding = _runtime_binding(audit)
+    if audit.get("audit_sha256", binding) != binding:
+        raise RouteError("RUNTIME_AUDIT_BINDING_INCONSISTENT")
     if not isinstance(evidence, dict) or set(evidence) != {
             "contract", "audit_sha256", "tested_head", "run_id", "attempt", "lanes"}:
         raise RouteError("RUNTIME_EVIDENCE_INVALID")
@@ -2661,9 +2680,13 @@ def runtime_audit_preview(audit, evidence):
                         row["status"] = "NONEMPTY_PASS_REPORTED"
         rows.append(row)
     counts_by_status = {}
+    report_groups = {}
     for row in rows:
         status = row["status"]
         counts_by_status[status] = counts_by_status.get(status, 0) + 1
+        if row["report_sha256"]:
+            report_groups.setdefault(row["report_sha256"], []).append(row["id"])
+    repeated_reports = [sorted(ids) for ids in report_groups.values() if len(ids) > 1]
     return {"contract": RUNTIME_AUDIT_PREVIEW, "base": audit["base"], "head": audit["head"],
             "config_sha256": audit["config_sha256"], "config_ref": audit["config_ref"],
             "audit_sha256": binding, "stage": audit["stage"], "source_trust": audit["source_trust"],
@@ -2671,8 +2694,9 @@ def runtime_audit_preview(audit, evidence):
             "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED", "freshness_verified": False,
             "routing_audit_status": audit["audit_status"], "routing_counts": audit["routing_counts"],
             "lane_reports": rows, "lane_status_counts": counts_by_status,
+            "repeated_report_lane_groups": sorted(repeated_reports),
             "reported_execution_status": ("NO_SELECTED_LANES" if not rows else
-                "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS" if all(
+                "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS" if not repeated_reports and all(
                     row["status"] == "NONEMPTY_PASS_REPORTED" for row in rows) else "REVIEW_REQUIRED"),
             "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
             "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
@@ -2738,6 +2762,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         if (audit["catalog_changed_in_diff"] or audit["catalog_comparison"] != "SAME_BYTES"
                 or args.config_source == "head") and audit["audit_status"] != "DEFERRED":
             audit["audit_status"] = "REVIEW_REQUIRED"
+        audit["audit_sha256"] = _runtime_binding(audit)
         if runtime_audit:
             return runtime_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer))
         return audit
