@@ -3730,5 +3730,186 @@ class CoverageAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class RuntimeAuditPreviewTests(unittest.TestCase):
+    @staticmethod
+    def audit(ids=("unit",)):
+        # Production runtime-audit recomputes this report from committed Git.
+        return {"contract": ci.COVERAGE_AUDIT_PREVIEW, "stage": "ready",
+                "source_trust": "internal", "config_source": "BASE_COMMIT_PREVIEW",
+                "config_ref": "a"*40, "base": "a"*40, "head": "b"*40,
+                "config_sha256": "c"*64, "catalog_comparison": "SAME_BYTES",
+                "catalog_changed_in_diff": False, "selected_lane_ids": list(ids),
+                "audit_status": "DECLARATIONS_ONLY", "routing_counts": {}}
+
+    @staticmethod
+    def evidence(audit, lanes):
+        return {"contract": ci.RUNTIME_EVIDENCE_INPUT, "audit_sha256": ci._runtime_binding(audit),
+                "tested_head": audit["head"], "run_id": "local-123", "attempt": 1, "lanes": lanes}
+
+    @staticmethod
+    def lane(lid, report, code=0):
+        return {"id": lid, "exit_code": code, "junit_xml": report}
+
+    def test_junit_recounts_flat_reports_and_never_claims_assertions(self):
+        xml = ('<?xml version="1.0" encoding="UTF-8"?>'
+               '<testsuites tests="4" failures="1" errors="1" skipped="1">'
+               '<testsuite name="one" tests="2" failures="0" errors="0" skipped="1">'
+               '<properties><property name="runner" value="sample"/></properties>'
+               '<testcase name="pass" classname="a" assertions="0"/>'
+               '<testcase name="skip" classname="a"><skipped message="xfail"/></testcase>'
+               '</testsuite><testsuite tests="2"><testcase name="fail"><failure>hidden</failure></testcase>'
+               '<testcase name="error"><error>hidden</error></testcase></testsuite></testsuites>')
+        counts, digest = ci._junit_counts(xml)
+        self.assertEqual(counts, {"tests": 4, "passed": 1, "failures": 1, "errors": 1, "skipped": 1})
+        self.assertEqual(len(digest), 64)
+        audit = self.audit()
+        p = ci.runtime_audit_preview(audit, self.evidence(audit, [self.lane("unit", xml, 1)]))
+        self.assertEqual(p["lane_reports"][0]["status"], "TEST_FAILURE_REPORTED")
+        self.assertNotIn("hidden", json.dumps(p))
+        self.assertEqual(p["runtime_coverage"], "UNVERIFIED")
+        self.assertEqual(p["test_validity"], "UNVERIFIED")
+
+    def test_zero_skip_failure_missing_and_pass_reports(self):
+        cases = [
+            (None, 0, "TEST_REPORT_MISSING"),
+            (None, 1, "COMMAND_FAILED_REPORTED"),
+            ("<testsuite/>", 0, "ZERO_TESTS_REPORTED"),
+            ('<testsuite><testcase name="a"><skipped/></testcase></testsuite>', 0, "ALL_TESTS_SKIPPED_REPORTED"),
+            ('<testsuite><testcase name="a"/><testcase name="b"><skipped/></testcase></testsuite>', 0, "PARTIAL_SKIP_REPORTED"),
+            ('<testsuite><testcase name="a"><failure/></testcase></testsuite>', 0, "EXIT_REPORT_CONFLICT"),
+            ('<testsuite><testcase name="a"><error/></testcase></testsuite>', 1, "TEST_FAILURE_REPORTED"),
+            ('<testsuite><testcase name="a"/></testsuite>', 2, "COMMAND_FAILED_REPORTED"),
+            ('<testsuite><testcase name="a"/></testsuite>', 0, "NONEMPTY_PASS_REPORTED"),
+            ("not xml", 0, "INVALID_TEST_REPORT"),
+        ]
+        audit = self.audit()
+        for xml, code, expected in cases:
+            with self.subTest(expected=expected):
+                p = ci.runtime_audit_preview(audit, self.evidence(audit, [self.lane("unit", xml, code)]))
+                self.assertEqual(p["lane_reports"][0]["status"], expected)
+                self.assertEqual(p["reported_execution_status"], "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS"
+                                 if expected == "NONEMPTY_PASS_REPORTED" else "REVIEW_REQUIRED")
+                self.assertEqual(p["evidence_origin"], "CALLER_SUPPLIED_UNVERIFIED")
+                self.assertFalse(p["freshness_verified"])
+                self.assertEqual(p["test_status"], "NOT_RUN")
+                self.assertEqual(p["execution_authority"], "NONE")
+                self.assertFalse(p["execution_allowed"])
+                self.assertTrue(p["review_required"])
+                self.assertFalse(p["full_suite_claim"])
+                self.assertEqual(p["pruned_lane_ids"], [])
+        p = ci.runtime_audit_preview(audit, self.evidence(audit, []))
+        self.assertEqual(p["lane_reports"][0]["status"], "NO_LANE_REPORT")
+        audit = self.audit(())
+        self.assertEqual(ci.runtime_audit_preview(audit, self.evidence(audit, []))[
+            "reported_execution_status"], "NO_SELECTED_LANES")
+
+    def test_invalid_junit_structures_and_duplicate_identities(self):
+        for xml in (
+            '<testsuite tests="2"><testcase name="a"/></testsuite>',
+            '<testsuites failures="1"><testsuite><testcase name="a"/></testsuite></testsuites>',
+            '<testsuite tests="01"><testcase name="a"/></testsuite>',
+            '<testsuite><testcase name="a"/><testcase name="a"/></testsuite>',
+            '<testsuite><testcase name="a"><failure/><skipped/></testcase></testsuite>',
+            '<testsuite><testcase name="a" status="notrun"/></testsuite>',
+            '<testsuite disabled="1"><testcase name="a"/></testsuite>',
+            '<testsuite><testcase name="a"><rerunFailure/></testcase></testsuite>',
+            '<testsuite><testsuite><testcase name="a"/></testsuite></testsuite>',
+            '<testsuite><testcase name="a">not executed</testcase></testsuite>',
+            '<testsuite><testcase name=" "/></testsuite>',
+            '<testsuite><testcase name="a"><failure><other/></failure></testcase></testsuite>',
+            '<!DOCTYPE testsuite [<!ENTITY x "bad">]><testsuite><testcase name="&x;"/></testsuite>',
+            '<?xml version="1.0" encoding="UTF-16"?><testsuite/>',
+            '\ufeff<testsuite/>', '<testsuite xmlns="urn:test"/>',
+            '<testsuite><!-- comment --></testsuite>',
+            'x' * (ci.JUNIT_REPORT_LIMIT + 1),
+        ):
+            with self.subTest(xml=xml[:100]):
+                with self.assertRaises(ci.RouteError):
+                    ci._junit_counts(xml)
+
+    def test_runtime_identity_reuse_and_lane_validation(self):
+        audit = self.audit(("a", "b"))
+        xml = '<testsuite><testcase name="a"/></testsuite>'
+        good = self.evidence(audit, [self.lane("a", xml), self.lane("b", xml)])
+        p = ci.runtime_audit_preview(audit, good)
+        self.assertEqual(p["repeated_report_lane_groups"], [["a", "b"]])
+        self.assertEqual(p["reported_execution_status"], "REVIEW_REQUIRED")
+        for changes in (
+            {"tested_head": "c"*40}, {"audit_sha256": "0"*64}, {"contract": "legacy"},
+            {"attempt": True}, {"run_id": ""}, {"lanes": [self.lane("other", xml)]},
+            {"lanes": [self.lane("a", xml), self.lane("a", xml)]},
+            {"lanes": [self.lane("a", xml, True)]},
+            {"lanes": [self.lane("a", 2)]},
+            {"lanes": [{"id": "a", "exit_code": 0}]}, {"extra": "no"},
+        ):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ci.RouteError):
+                    ci.runtime_audit_preview(audit, dict(good, **changes))
+        for changes in (
+            {"source_trust": "fork"}, {"stage": "draft"}, {"config_source": "HEAD_COMMIT_PREVIEW"},
+            {"config_ref": "c"*40}, {"catalog_comparison": "DIFFERENT_BYTES"},
+            {"catalog_changed_in_diff": True}, {"audit_sha256": "0"*64},
+        ):
+            with self.assertRaises(ci.RouteError):
+                ci.runtime_audit_preview(dict(audit, **changes), good)
+        from io import BytesIO
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b'not json', b'\xff',
+                    b'x' * (ci.RUNTIME_INPUT_LIMIT + 1)):
+            with self.assertRaises(ci.RouteError):
+                ci._read_runtime_evidence(BytesIO(raw))
+
+    def test_cli_recomputes_committed_audit_and_never_runs_commands(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg()
+            cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "src/worker.py").write_text("x = 1\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "src/worker.py").write_text("x = 2\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            def invoke(mode, *flags, payload=""):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--base", base, "--head", head, *flags],
+                                      input=payload, capture_output=True, text=True)
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            audit = json.loads(proc.stdout)
+            self.assertEqual(audit["audit_sha256"], ci._runtime_binding(audit))
+            report = self.evidence(audit, [self.lane("unit", '<testsuite tests="1"><testcase name="a"/></testsuite>')])
+            (repo / ".github/ci-capabilities.json").write_text("dirty invalid JSON")
+            proc = invoke("runtime-audit", payload=json.dumps(report))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["contract"], ci.RUNTIME_AUDIT_PREVIEW)
+            self.assertEqual(p["head"], head)
+            self.assertEqual(p["audit_sha256"], audit["audit_sha256"])
+            self.assertEqual(p["lane_reports"][0]["counts"]["passed"], 1)
+            self.assertFalse((repo / "EXECUTED").exists())
+            for flags in (["--worktree"], ["--config-source", "file"],
+                          ["--config-source", "head"], ["--source-trust", "fork"],
+                          ["--output", d+"/out"], ["--github-output", d+"/out"]):
+                self.assertEqual(invoke("runtime-audit", *flags, payload=json.dumps(report)).returncode, 2, flags)
+            self.assertFalse((repo / "out").exists())
+            (repo / "src/worker.py").write_text("x = 3\n")
+            git("add", "src/worker.py")
+            git("commit", "-qm", "new head")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(invoke("runtime-audit", payload=json.dumps(report)).returncode, 2)
+            self.assertFalse((repo / "EXECUTED").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
