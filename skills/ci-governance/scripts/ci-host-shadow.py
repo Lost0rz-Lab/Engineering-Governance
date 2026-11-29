@@ -87,6 +87,8 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
     selected = plan.get("selected_lane_ids")
     if (not isinstance(specs, list) or not isinstance(rows, list)
             or not isinstance(selected, list)
+            or any(not isinstance(x, str) or not x for x in selected)
+            or len(selected) != len(set(selected))
             or any(not isinstance(x, dict) for x in specs + rows)
             or [x.get("id") for x in specs] != selected
             or [x.get("id") for x in rows] != selected
@@ -167,7 +169,10 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
                     or preview.get("status") != preview_status or request.get("status") != preview_status
                     or request.get("strict_report_status") != strict_status
                     or request.get("lane_command_status") != row["status"]
-                    or preview.get("report_sha256") != digest or preview.get("counts") != counts
+                    or preview.get("report_sha256") != digest
+                    or not isinstance(preview.get("counts"), dict)
+                    or any(type(v) is not int for v in preview["counts"].values())
+                    or preview["counts"] != counts
                     or type(preview.get("command_exit_code")) is not int or preview["command_exit_code"] != 0
                     or type(preview.get("allowed_skip_count")) is not int
                     or preview["allowed_skip_count"] != counts["skipped"]
