@@ -3911,5 +3911,190 @@ class RuntimeAuditPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class LineAuditPreviewTests(unittest.TestCase):
+    def test_git_changed_lines_literal_path_and_source_reconciliation(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            path = "worker[1].py"
+            old, new = b"a=1\nb=1\nc=1\n", b"a=1\nb=2\nc=2\nd=3"
+            (repo / path).write_bytes(old)
+            (repo / "worker1.py").write_bytes(b"unrelated\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / path).write_bytes(new)
+            (repo / "worker1.py").write_bytes(b"changed\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(ci._changed_head_lines(repo, base, head, path, old, new), ([2, 3, 4], 2))
+            (repo / path).write_bytes(b"dirty working tree")
+            self.assertEqual(ci._changed_head_lines(repo, base, head, path, old, new), ([2, 3, 4], 2))
+            with patch.object(ci, "git", return_value=b"@@ -2 +2 @@\n-b=1\n+forged\n"):
+                with self.assertRaisesRegex(ci.RouteError, "LINE_DIFF_SOURCE_MISMATCH"):
+                    ci._changed_head_lines(repo, base, head, path, old, new)
+            for data in (b"a\x00b", b"a\rb", b"\xff", b"x\n" * (ci.LINE_FILE_LIMIT + 1)):
+                with self.assertRaises(ci.RouteError):
+                    ci._line_source(data)
+            self.assertEqual(ci._line_source(b"a\r\nb"), 2)
+            self.assertEqual(ci._line_source(b""), 0)
+
+    def test_line_reports_are_joined_only_to_matching_eligible_obligations(self):
+        from unittest.mock import patch
+        a = RuntimeAuditPreviewTests.audit(("setup", "a", "b", "outside"))
+        path = "src/worker.py"
+        a["path_audit"] = [{"path": path, "obligations": [
+            {"domain": "left", "status": "modified", "declared_lanes": ["a", "b"]},
+            {"domain": "right", "status": "modified", "declared_lanes": ["outside"]},
+            {"domain": "missing", "status": "modified", "declared_lanes": []}]}]
+        a["lane_evidence"] = [{"id": lid, "requires": ["setup"] if lid == "a" else []}
+                              for lid in a["selected_lane_ids"]]
+        source = {"path": path, "status": "CHANGED_HEAD_LINES", "source_sha256": "d"*64,
+                  "source_line_count": 4, "changed_head_lines": [2, 3, 4]}
+        lanes = [RuntimeAuditPreviewTests.lane(lid, '<testsuite><testcase name="'+lid+'"/></testsuite>')
+                 for lid in a["selected_lane_ids"]]
+        def report(lid, lines):
+            return {"id": lid, "files": [{"path": path, "source_sha256": "d"*64, "lines": lines}]}
+        evidence = {"contract": ci.LINE_EVIDENCE_INPUT,
+                    "runtime_evidence": RuntimeAuditPreviewTests.evidence(a, lanes),
+                    "lane_coverage": [report("a", [[2, 1], [3, 0]]), report("b", [[2, 3]]),
+                                      report("outside", [[3, 1], [4, 1]])]}
+        def audit(data):
+            with patch.object(ci, "_line_inventory", return_value=("a"*40, [source])):
+                return ci.line_audit_preview(a, data, Path("."), [path])
+        p = audit(evidence)
+        left, right, missing = p["line_obligations"]
+        self.assertEqual((left["reported_hit_count"], left["reported_zero_count"], left["missing_line_count"]), (1, 1, 1))
+        self.assertEqual(left["overlapping_usable_hit_count"], 1)
+        self.assertEqual(left["usable_report_lane_ids"], ["a", "b"])
+        self.assertEqual(left["reported_zero_sample"], [3])
+        self.assertEqual(left["missing_line_sample"], [4])
+        self.assertEqual(right["reported_hit_count"], 2)
+        self.assertEqual(right["lane_reports"][0]["unique_usable_hit_count"], 2)
+        self.assertEqual(missing["line_status"], "NO_DECLARED_LANES")
+        self.assertEqual(p["runtime_coverage"], "UNVERIFIED")
+        self.assertEqual(p["test_validity"], "UNVERIFIED")
+        self.assertFalse(p["execution_allowed"])
+        self.assertFalse(p["freshness_verified"])
+        self.assertEqual(p["pruned_lane_ids"], [])
+        self.assertEqual(len(p["supplied_line_envelope_sha256"]), 64)
+        with patch.object(ci, "LINE_OBLIGATION_WORK_LIMIT", 5):
+            limited = audit(evidence)
+        self.assertEqual(limited["line_obligations"][0]["line_status"], "LINE_OBLIGATION_BUDGET_EXCEEDED")
+        self.assertIsNone(limited["line_obligations"][0]["reported_hit_count"])
+        self.assertTrue(limited["review_required"])
+        # Remove the setup report; a claimed passing dependent is ineligible.
+        evidence["runtime_evidence"]["lanes"] = lanes[1:]
+        p = audit(evidence)
+        left = p["line_obligations"][0]
+        self.assertEqual(p["prerequisite_blocked_lane_ids"], ["a"])
+        self.assertEqual(left["usable_report_lane_ids"], ["b"])
+        self.assertEqual(left["lane_reports"][0]["status"], "PREREQUISITE_REPORT_NOT_ELIGIBLE")
+        self.assertEqual((left["reported_hit_count"], left["reported_zero_count"], left["missing_line_count"]), (1, 0, 2))
+        # Duplicate JUnit bytes cannot be used as independent lane evidence.
+        evidence["runtime_evidence"]["lanes"] = [dict(lane, junit_xml=lanes[0]["junit_xml"])
+                                                  for lane in lanes]
+        p = audit(evidence)
+        self.assertEqual(p["line_obligations"][0]["line_status"], "NO_ELIGIBLE_LINE_REPORT")
+
+    def test_line_report_schema_rejects_stale_or_ambiguous_entries(self):
+        from unittest.mock import patch
+        a = RuntimeAuditPreviewTests.audit()
+        path = "src/worker.py"
+        a["lane_evidence"] = [{"id": "unit", "requires": []}]
+        a["path_audit"] = [{"path": path, "obligations": []}]
+        source = {"path": path, "status": "CHANGED_HEAD_LINES", "source_sha256": "d"*64,
+                  "source_line_count": 4, "changed_head_lines": [2, 3]}
+        runtime = RuntimeAuditPreviewTests.evidence(a, [
+            RuntimeAuditPreviewTests.lane("unit", '<testsuite><testcase name="a"/></testsuite>')])
+        file = {"path": path, "source_sha256": "d"*64, "lines": [[2, 1]]}
+        lane = {"id": "unit", "files": [file]}
+        def audit(reports):
+            with patch.object(ci, "_line_inventory", return_value=("a"*40, [source])):
+                return ci.line_audit_preview(a, {"contract": ci.LINE_EVIDENCE_INPUT,
+                    "runtime_evidence": runtime, "lane_coverage": reports}, Path("."), [path])
+        for changed in ({"source_sha256": "e"*64}, {"path": "../outside.py"},
+                        {"path": "src/other.py"}, {"lines": [[0, 1]]}, {"lines": [[5, 1]]},
+                        {"lines": [[2, -1]]}, {"lines": [[2, True]]}, {"lines": [[2, 1], [2, 2]]},
+                        {"lines": [[2, 2147483648]]}, {"lines": [[2, 1, 0]]}):
+            with self.subTest(changed=changed):
+                with self.assertRaises(ci.RouteError):
+                    audit([{"id": "unit", "files": [dict(file, **changed)]}])
+        for reports in ([lane, lane], [{"id": "unselected", "files": [file]}],
+                        [{"id": "unit", "files": [file, file]}]):
+            with self.assertRaises(ci.RouteError):
+                audit(reports)
+
+    def test_cli_reports_git_rename_deletion_binary_and_changed_head_lines(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg()
+            cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "src/worker.py").write_bytes(b"a=1\nb=1\nc=1\n")
+            (repo / "src/old.py").write_bytes(b"rename_me = 123456789\n")
+            (repo / "src/only.py").write_bytes(b"keep = 1\nremove = 5678\n")
+            (repo / "src/binary.py").write_bytes(b"a\x00b")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            new = b"a=1\nb=2\nc=2\nd=3\n"
+            (repo / "src/worker.py").write_bytes(new)
+            (repo / "src/only.py").write_bytes(b"keep = 1\n")
+            (repo / "src/binary.py").write_bytes(b"c\x00d")
+            git("mv", "src/old.py", "src/new.py")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            def invoke(mode, *flags, payload=""):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--base", base, "--head", head, *flags],
+                                      input=payload, capture_output=True, text=True)
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            audit = json.loads(proc.stdout)
+            report = {"contract": ci.LINE_EVIDENCE_INPUT,
+                      "runtime_evidence": RuntimeAuditPreviewTests.evidence(audit, [
+                          RuntimeAuditPreviewTests.lane("unit", '<testsuite><testcase name="a"/></testsuite>')]),
+                      "lane_coverage": [{"id": "unit", "files": [
+                          {"path": "src/worker.py", "source_sha256": hashlib.sha256(new).hexdigest(),
+                           "lines": [[2, 1], [3, 0]]}]}]}
+            (repo / "src/worker.py").write_text("dirty source")
+            proc = invoke("line-audit", payload=json.dumps(report))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["contract"], ci.LINE_AUDIT_PREVIEW)
+            self.assertEqual(p["comparison_base"], base)
+            by = {row["path"]: row for row in p["source_inventory"]}
+            self.assertEqual(by["src/worker.py"]["changed_head_lines"], [2, 3, 4])
+            self.assertEqual(by["src/worker.py"]["removed_line_count"], 2)
+            self.assertEqual(by["src/old.py"]["status"], "REMOVED_PATH_REVIEW")
+            self.assertEqual(by["src/new.py"]["changed_head_lines"], [1])
+            self.assertEqual(by["src/only.py"]["status"], "NO_CHANGED_HEAD_LINES_REVIEW")
+            self.assertEqual(by["src/only.py"]["removed_line_count"], 1)
+            self.assertEqual(by["src/binary.py"]["status"], "LINE_SOURCE_REVIEW")
+            worker = next(row for row in p["line_obligations"] if row["path"] == "src/worker.py")
+            self.assertEqual((worker["reported_hit_count"], worker["reported_zero_count"], worker["missing_line_count"]), (1, 1, 1))
+            self.assertFalse((repo / "EXECUTED").exists())
+            for flags in (["--worktree"], ["--config-source", "file"],
+                          ["--output", d+"/out"], ["--source-trust", "fork"]):
+                self.assertEqual(invoke("line-audit", *flags, payload=json.dumps(report)).returncode, 2)
+            self.assertFalse((repo / "out").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
