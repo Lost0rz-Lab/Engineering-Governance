@@ -132,6 +132,108 @@ def successful_receipt_consistent(plan, receipt):
             and receipt.get("test_report_collected") is bool(digests))
 
 
+def self_static_checks(project):
+    """Mirror the existing self V1 static obligations; no consumer policy change."""
+    def read_json(path):
+        return json.loads((project / path).read_text(encoding="utf-8"))
+    workflows = sorted(p.name for p in (project / ".github/workflows").glob("*.yml"))
+    if workflows != ["ci-router-reusable.yml", "ci-v2-shadow.yml", "governance-contract-checks.yml"]:
+        raise ShadowError("SELF_PREFLIGHT_WORKFLOW_INVENTORY")
+    if read_json("plugin.json").get("name") != "engineering-governance":
+        raise ShadowError("SELF_PREFLIGHT_MANIFEST")
+    read_json(".agents/plugins/marketplace.json")
+    policy = read_json("skills/engineering-workflow/assets/control-policy.json")
+    if (policy.get("contract") != "CONTROL_POLICY_V2"
+            or policy.get("require_host_authority_for_writes") is not True
+            or policy.get("unattended_grants") != "NOT_PROVIDED_BY_PLUGIN"
+            or policy.get("issue_role") != "OPTIONAL_PLANNING_AND_CROSS_CONTEXT_EVIDENCE"):
+        raise ShadowError("SELF_PREFLIGHT_HOST_POLICY")
+    if (not (project / "rules/AGENTS.md").is_file()
+            or not (project / ".github/ISSUE_TEMPLATE/task-plan.md").is_file()
+            or (project / ".github/ISSUE_TEMPLATE/execution-spec.yml").exists()):
+        raise ShadowError("SELF_PREFLIGHT_SOURCE_CONTRACT")
+
+
+def self_scope_obligations(v1, v2, identity):
+    """Self-only crosswalk; full V1 includes a separate compile obligation."""
+    suites = {"workflow-contracts", "packaging-contracts", "router-contracts"}
+    if (v1.get("contract") != "EG_CI_PLAN_V1"
+            or v1.get("config_source") != "ACCEPTED_BASE"
+            or v1.get("base") != identity["base"]
+            or v1.get("head") != identity["tested_merge"]
+            or v1.get("stage") != "ready" or v1.get("source_trust") != "internal"
+            or v1.get("review_required") is not False
+            or v1.get("capabilities_changed") is not False
+            or v1.get("unmapped_paths") != [] or v1.get("fork_blocked_tests") != []
+            or v1.get("nonregular_paths") != []
+            or v1.get("coverage") not in ("NO_TESTS_REQUIRED", "SELECTED_PENDING")
+            or v1.get("changed_paths") != v2.get("changed_paths")):
+        raise ShadowError("SELF_PREFLIGHT_LEGACY_PLAN_BLOCKED")
+    selected = v1.get("selected_test_ids")
+    actual = v2.get("selected_lane_ids")
+    if (not isinstance(selected, list) or not isinstance(actual, list)
+            or any(not isinstance(x, str) for x in selected + actual)
+            or len(set(selected)) != len(selected) or len(set(actual)) != len(actual)
+            or not set(selected) <= suites | {"full-governance-suite"}
+            or v1.get("run_tests") is not bool(selected)):
+        raise ShadowError("SELF_PREFLIGHT_SCOPE_INVALID")
+    full = "full-governance-suite" in selected
+    expected = suites if full else set(selected)
+    if set(actual) != expected or v2.get("pruned_lane_ids") != []:
+        raise ShadowError("SELF_PREFLIGHT_SCOPE_MISMATCH")
+    return full
+
+
+def self_compile_sources(project, env):
+    # compileall must not leave ignored __pycache__ files in the tested checkout.
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="eg-self-compile-") as directory:
+        cache = Path(directory).resolve()
+        if cache.is_relative_to(project.resolve()):
+            raise ShadowError("SELF_PREFLIGHT_COMPILE_TEMP_INSIDE_PROJECT")
+        proc = subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=" + str(cache),
+                               "-m", "compileall", "-q", "skills/ci-governance/scripts", "scripts", "tests"],
+                              cwd=project, env=env, stdout=sys.stderr, check=False)
+        if proc.returncode:
+            raise ShadowError("SELF_PREFLIGHT_COMPILE_FAILED")
+
+
+def self_preflight(identity, plan, project, router, env):
+    """Exercise self V1 obligations alongside V2, never grant Ready authority."""
+    relative = "skills/ci-governance/scripts/ci-router.py"
+    candidate = project / relative
+    trusted_bytes = subprocess.check_output(["git", "-C", str(project), "show",
+                                            identity["base"] + ":" + relative])
+    # A changed router needs the existing V1 candidate check and explicit review.
+    # Do not substitute a stale pin or execute a proposed control router here.
+    if (not candidate.is_file() or candidate.is_symlink()
+            or router.read_bytes() != trusted_bytes or candidate.read_bytes() != trusted_bytes):
+        raise ShadowError("SELF_PREFLIGHT_ROUTER_CHANGE_REQUIRES_V1_REVIEW")
+    try:
+        self_static_checks(project)
+    except (ValueError, AttributeError, OSError) as exc:
+        raise ShadowError("SELF_PREFLIGHT_STATIC_FAILED") from exc
+    entry = [sys.executable, "-I", "-B", str(router)]
+    rc, catalog = command_json(entry + ["check-catalog", "--repo-root", str(project),
+                                       "--require-complete-mapping"], env)
+    if rc or catalog.get("contract") != "EG_CI_CAPABILITIES_V1" or catalog.get("status") != "VALID":
+        raise ShadowError("SELF_PREFLIGHT_CATALOG_BLOCKED")
+    rc, v1 = command_json(entry + ["plan", "--repo-root", str(project),
+                                  "--base", identity["base"], "--head", identity["tested_merge"],
+                                  "--config-ref", identity["base"], "--config-source", "base",
+                                  "--config-path", ".github/ci-capabilities.json",
+                                  "--source-trust", "internal", "--stage", "ready"], env)
+    if rc:
+        raise ShadowError("SELF_PREFLIGHT_LEGACY_PLAN_BLOCKED")
+    full = self_scope_obligations(v1, plan, identity)
+    if full:
+        self_compile_sources(project, env)
+    return {"scope": "GOVERNANCE_SELF_ONLY", "static": "PASSED",
+            "catalog": "VALID", "legacy_selected_test_ids": v1["selected_test_ids"],
+            "compileall": "PASSED" if full else "NOT_REQUIRED",
+            "scope_parity": "MATCHED_DECLARED_SUITES", "ready_authority": False}
+
+
 def run_shadow(env, project, governance):
     identity = host_context(env, project, governance)
     router = governance / "skills/ci-governance/scripts/ci-router.py"
@@ -156,6 +258,9 @@ def run_shadow(env, project, governance):
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")):
         raise ShadowError("SHADOW_PLAN_BLOCKED")
+    preflight = None
+    if identity["repository"] == REPO and identity["catalog_path"] == "scripts/self-shadow-capabilities.json":
+        preflight = self_preflight(identity, plan, project, router, child_env)
     rc, receipt = command_json(entry + ["accepted-run"] + common +
                                ["--expect-plan-sha256", digest, "--runner-label", "ubuntu-latest",
                                 "--collect-junit"], child_env)
@@ -169,6 +274,7 @@ def run_shadow(env, project, governance):
         rc = 1
     return {"contract": "EG_CI_GITHUB_SHADOW_RECEIPT_V1", "host_context": identity,
             "plan_sha256": digest, "command_receipt": receipt,
+            "self_preflight": preflight,
             "shadow_status": "SHADOW_FAILED_OR_INCONSISTENT" if rc else
             "SHADOW_COMMANDS_REPORTED" if selected else "SHADOW_NO_SELECTED_LANES",
             "host_context_origin": "WORKFLOW_DECLARED_AND_GIT_RECONCILED",
