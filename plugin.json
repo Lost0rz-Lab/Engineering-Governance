@@ -9,7 +9,7 @@
     "com.openai": {
       "interface": {
         "displayName": "Engineering Governance",
-        "shortDescription": "7-domain lightweight engineering Skills, G0-G3/V0-V3 gates, and portable CI routing."
+        "shortDescription": "7-domain lightweight engineering Skills, G0-G3 risk gates, V0-V3 verification, and portable CI routing."
       }
     }
   }
