@@ -275,6 +275,7 @@ class WorkflowContractTests(unittest.TestCase):
         if not ruby:
             self.skipTest("Ruby YAML parser is unavailable on this host")
         paths = (
+            ROOT / ".github/workflows/ci-macos-pilot.yml",
             ROOT / ".github/workflows/ci-router-reusable.yml",
             ROOT / ".github/workflows/ci-v2-shadow.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
@@ -288,6 +289,20 @@ class WorkflowContractTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_macos_pilot_is_manual_main_only_and_not_ready(self):
+        workflow = (ROOT / ".github/workflows/ci-macos-pilot.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_dispatch:\n", workflow)
+        self.assertNotIn("pull_request:", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertNotIn("workflow_call:", workflow)
+        self.assertNotIn("EG Ready verification", workflow)
+        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", workflow)
+        self.assertIn("runs-on: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("pytest==9.0.2", workflow)
+        self.assertIn("ci-macos-host-probe.py", workflow)
+        self.assertIn("MERGE_READINESS_UNVERIFIED", workflow)
 
     def test_v2_shadow_does_not_impersonate_required_ready_check(self):
         workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")
