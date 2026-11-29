@@ -2515,7 +2515,7 @@ def _read_runtime_evidence(stream):
         raise RouteError("RUNTIME_EVIDENCE_INVALID_JSON") from exc
 
 
-def _junit_counts(report):
+def _junit_counts(report, *, case_outcomes=None):
     """Narrow flat JUnit XML dialect. Recount testcase outcomes, not summaries.
 
     The report is supplied data, never an attestation or a source of commands.
@@ -2550,6 +2550,7 @@ def _junit_counts(report):
         raise RouteError("JUNIT_XML_INVALID") from exc
     totals = {"tests": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0}
     seen = set()
+    observed = {} if case_outcomes is not None else None
     summary_attrs = set(totals) | {"name", "time", "timestamp", "hostname", "id", "package",
                                   "file", "assertions"}
     def check_structure(node, allowed):
@@ -2606,6 +2607,9 @@ def _junit_counts(report):
                 outcomes.append(child.tag)
             if len(outcomes) > 1:
                 raise RouteError("JUNIT_CASE_OUTCOME_AMBIGUOUS")
+            if observed is not None:
+                kind = next((child.get("type") for child in case if child.tag == "skipped"), None)
+                observed[identity] = (outcomes[0] if outcomes else "pass", kind)
             counts["tests"] += 1
             counts[{"failure": "failures", "error": "errors", "skipped": "skipped"}[outcomes[0]]
                    if outcomes else "passed"] += 1
@@ -2614,7 +2618,82 @@ def _junit_counts(report):
             totals[key] += counts[key]
     if root.tag == "testsuites":
         check_summary(root, totals)
+    if case_outcomes is not None:
+        case_outcomes.update(observed)
     return totals, hashlib.sha256(raw).hexdigest()
+
+
+def skip_policy_preview(report, policy, *, accepted_ref, lane_id, host_conditions, command_exit_code):
+    """Review exact case outcomes against caller-supplied policy/context.
+
+    No execution or Ready authority. The caller must independently establish
+    policy provenance, host facts, report origin and command exit status.
+    """
+    if (not isinstance(accepted_ref, str) or not SHA.fullmatch(accepted_ref)
+            or not isinstance(lane_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,90}", lane_id)
+            or type(command_exit_code) is not int):
+        raise RouteError("SKIP_POLICY_CONTEXT_INVALID")
+    if (not isinstance(policy, dict)
+            or set(policy) != {"contract", "accepted_ref", "lane_id", "rules"}
+            or policy["contract"] != "EG_SKIP_POLICY_V1"
+            or policy["accepted_ref"] != accepted_ref or policy["lane_id"] != lane_id
+            or not isinstance(policy["rules"], list) or len(policy["rules"]) > 128
+            or not isinstance(host_conditions, dict) or len(host_conditions) > 128):
+        raise RouteError("SKIP_POLICY_INVALID_OR_UNBOUND")
+    def identifier(value):
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,90}", value)
+    if any(not identifier(k) or type(v) is not bool for k, v in host_conditions.items()):
+        raise RouteError("SKIP_POLICY_HOST_CONDITIONS_INVALID")
+    rules = {}
+    for rule in policy["rules"]:
+        if (not isinstance(rule, dict) or set(rule) != {"classname", "name", "condition"}
+                or any(not isinstance(rule[k], str) or not rule[k].strip()
+                       or len(rule[k]) > 2048 for k in ("classname", "name"))
+                or not identifier(rule["condition"])):
+            raise RouteError("SKIP_POLICY_RULE_INVALID")
+        identity = (rule["classname"], rule["name"])
+        if identity in rules:
+            raise RouteError("SKIP_POLICY_DUPLICATE_CASE")
+        rules[identity] = rule["condition"]
+    observed = {}
+    counts, digest = _junit_counts(report, case_outcomes=observed)
+    missing = set(rules) - set(observed)
+    unknown = {condition for condition in rules.values() if condition not in host_conditions}
+    allowed = denied = 0
+    for identity, (outcome, kind) in observed.items():
+        if outcome != "skipped":
+            continue
+        # xfail and untyped reports are deliberately not accepted: the generic
+        # unittest adapter currently cannot distinguish expected failures.
+        if (identity in rules and host_conditions.get(rules[identity]) is True
+                and kind == "pytest.skip"):
+            allowed += 1
+        else:
+            denied += 1
+    if command_exit_code or counts["failures"] or counts["errors"]:
+        status = "COMMAND_OR_TEST_FAILURE"
+    elif not counts["passed"]:
+        status = "NO_PASSING_TESTS"
+    elif missing or unknown or denied:
+        status = "SKIP_POLICY_REVIEW_REQUIRED"
+    elif allowed:
+        status = "PARTIAL_SKIP_POLICY_MATCH_REPORTED"
+    else:
+        status = "NONEMPTY_PASS_REPORTED"
+    return {"contract": "EG_SKIP_POLICY_PREVIEW_V1", "accepted_ref": accepted_ref,
+            "lane_id": lane_id, "status": status, "counts": counts,
+            "report_sha256": digest, "policy_sha256": hashlib.sha256(
+                json.dumps(policy, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "host_conditions_sha256": hashlib.sha256(
+                json.dumps(host_conditions, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=True).encode("utf-8")).hexdigest(),
+            "command_exit_code": command_exit_code,
+            "allowed_skip_count": allowed, "denied_skip_count": denied,
+            "missing_policy_case_count": len(missing), "unknown_condition_count": len(unknown),
+            "host_context_verified": False, "policy_provenance_verified": False,
+            "report_provenance": "SUPPLIED_UNVERIFIED", "merge_readiness": "UNVERIFIED",
+            "review_required": True}
 
 
 def runtime_audit_preview(audit, evidence):
