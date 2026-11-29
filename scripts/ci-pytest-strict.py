@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,7 +28,10 @@ class StrictOutcomeGuard:
 
 def main(argv):
     guard = StrictOutcomeGuard()
-    rc = int(pytest.main([*argv, "-o", "xfail_strict=true"], plugins=[guard]))
+    # Import the installed pytest in isolated mode before restoring the project
+    # import path expected by python -m pytest. Options precede the -- delimiter.
+    sys.path.insert(0, str(Path.cwd()))
+    rc = int(pytest.main(["-o", "xfail_strict=true", *argv], plugins=[guard]))
     if guard.xpass:
         print("EG_STRICT_PYTEST_XPASS_REJECTED", file=sys.stderr)
         return rc or 1
