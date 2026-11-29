@@ -121,3 +121,24 @@ Run `python3 <SKILL_DIR>/scripts/ci-router.py coverage-audit --repo-root PROJECT
 - Lightweight static recipe candidates are reported separately with file and blob evidence, and never satisfy a missing routing obligation. No candidate argv is exposed by this audit. Domain and lightweight share the same audit contract. Runtime coverage and test validity remain UNVERIFIED even with all declarations covered.
 - Compare identical declared invocation fields as review hints, and inspect explicit supersedes edges for missing sufficient obligations, missing matched units (including below-minimum or opted-in docs), selected prerequisite dependencies and absent obligations. Samples are bounded; no semantic equivalence, transitive substitution or pruning is inferred. Duplicate declarations can still differ in actual setup, behavior, execution context or assertions. `pruned_lane_ids` is always empty.
 - `audit_status` is DEFERRED, REVIEW_REQUIRED, NO_CHANGED_PATHS or DECLARATIONS_ONLY. A successful command exit only means report generation succeeded; never a readiness gate. `test_status: NOT_RUN`, `execution_authority: NONE`, `execution_allowed: false`, `review_required: true`, `full_suite_claim: false` remain invariant. Existing V1 execution and V2 preview commands are unchanged; CI04B will define runtime/validity evidence, CI04C will evaluate safe redundancy policies only after such evidence exists.
+
+## EG-CI04B1 reported runtime execution audit (read-only)
+
+First run `coverage-audit --repo-root PROJECT --base BASE --head HEAD --stage ready` and retain its `audit_sha256`. This hash binds the canonical JSON of the complete recomputed report, excluding the hash field itself (sorted keys, compact separators, ASCII escapes). Run `runtime-audit` with the same arguments and a bounded UTF-8 JSON evidence envelope on stdin. No report files are opened by the router; stdout is the only output. The envelope shape is:
+
+```json
+{
+  "contract": "EG_CI_RUNTIME_EVIDENCE_INPUT_V1",
+  "audit_sha256": "<coverage-audit hash>",
+  "tested_head": "<exact committed HEAD>",
+  "run_id": "host-run-123",
+  "attempt": 1,
+  "lanes": [
+    {"id": "unit", "exit_code": 0, "junit_xml": "<testsuite tests=\"1\"><testcase name=\"example\"/></testsuite>"}
+  ]
+}
+```
+
+- Requires an internal, nondeferred affected preview, base-sourced catalog at the comparison base, identical catalog bytes at HEAD, and no changed catalog in the diff. A new HEAD, changed selection, wrong stage or changed audit digest invalidates the envelope. Synthetic PR merge-tree identity and independently accepted config refs are deferred until the trusted host integration. Caller-supplied run ID and attempt are labels, not verified run provenance or freshness; an old report can be relabeled by an untrusted caller. No CI readiness or runtime coverage claim may rely on this audit alone.
+- Each selected Lane may supply one report with a claimed command exit code; absent Lane/report, unselected/duplicate Lane IDs, zero tests, entirely skipped, partly skipped, failures/errors, nonzero command exit and exit/report contradictions are distinguished. Identical report bytes supplied for multiple Lanes require review. Flat JUnit `testsuite` or `testsuites` containing flat suites are supported; counts are recalculated from testcase outcomes and supplied summaries must agree. Duplicate case identities, unsupported outcome attributes, nested suites, custom rerun elements, ambiguous outcomes, XML declarations/structures outside the narrow dialect, DTD/entities and excessive report sizes are rejected or diagnosed. JSON envelope is limited to 2 MB, each XML report to 512 KB and each Lane to 10,000 cases. No testcase names, assertion text or stdout/stderr content is included in output. This intentionally does not prove that a passing case made meaningful assertions.
+- Output `EG_CI_RUNTIME_AUDIT_PREVIEW_V1` records per-Lane reported counts/status/digest and the routing audit status. Even `ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS` means only consistent supplied reports. Evidence origin remains CALLER_SUPPLIED_UNVERIFIED, freshness_verified false, runtime_coverage/test_validity UNVERIFIED, test_status NOT_RUN, execution_authority NONE, execution_allowed false, review_required true, full_suite_claim false and pruned_lane_ids empty. Static or build-only lanes without a JUnit report require separate evidence rather than being treated as successful tests. CI04B2 will address source/line coverage evidence; trusted report collection and execution authority remain separate integration work. V1 execution stays unchanged.
