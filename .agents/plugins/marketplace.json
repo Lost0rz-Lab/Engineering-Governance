@@ -8,7 +8,7 @@
       "name": "engineering-governance",
       "source": {
         "source": "url",
-        "url": "https://github.com/Lost0rz/Engineering-Governance.git",
+        "url": "https://github.com/Lost0rz-Lab/Engineering-Governance.git",
         "ref": "c9b6482fd5a0975cd33fcee77fb8ac3839a9a59a"
       },
       "policy": {

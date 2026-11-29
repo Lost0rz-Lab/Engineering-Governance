@@ -63,10 +63,15 @@ jobs:
           WORKFLOW_PATH: ${{ job.workflow_file_path }}
         run: |
           set -euo pipefail
-          expected_repo="lost0rz/engineering-governance"
           expected_path=".github/workflows/ci-router-reusable.yml"
           workflow_repo_lower="$(printf '%s' "$WORKFLOW_REPO" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$workflow_repo_lower" != "$expected_repo" ]] || [[ "$WORKFLOW_PATH" != "$expected_path" ]]; then
+          # Only the original and explicitly authorized migration destination are trusted.
+          case "$workflow_repo_lower" in
+            lost0rz/engineering-governance) checkout_repo="Lost0rz/Engineering-Governance" ;;
+            lost0rz-lab/engineering-governance) checkout_repo="Lost0rz-Lab/Engineering-Governance" ;;
+            *) echo "::error::Reusable workflow repository not allowed"; exit 2 ;;
+          esac
+          if [[ "$WORKFLOW_PATH" != "$expected_path" ]]; then
             echo "::error::Reusable workflow repository/path mismatch (got: $WORKFLOW_REPO $WORKFLOW_PATH)"
             exit 2
           fi
@@ -87,7 +92,7 @@ jobs:
           fi
           ref_repo="${ref_prefix%$suffix}"
           ref_repo_lower="$(printf '%s' "$ref_repo" | tr '[:upper:]' '[:lower:]')"
-          if [[ "$ref_repo_lower" != "$expected_repo" ]]; then
+          if [[ "$ref_repo_lower" != "$workflow_repo_lower" ]]; then
             echo "::error::Reusable workflow ref repository mismatch (got: $ref_repo)"
             exit 2
           fi
@@ -108,6 +113,7 @@ jobs:
           echo "Resolved Governance router: repo=$WORKFLOW_REPO path=$WORKFLOW_PATH ref=$ref sha=$WORKFLOW_SHA"
           {
             echo "ref=$ref"
+            echo "repository=$checkout_repo"
             echo "sha=$WORKFLOW_SHA"
           } >> "$GITHUB_OUTPUT"
 
@@ -115,7 +121,7 @@ jobs:
       - name: Checkout pinned Governance router
         uses: actions/checkout@v4
         with:
-          repository: Lost0rz/Engineering-Governance
+          repository: ${{ steps.router_ref.outputs.repository }}
           ref: ${{ steps.router_ref.outputs.sha }}
           persist-credentials: false
           path: governance
