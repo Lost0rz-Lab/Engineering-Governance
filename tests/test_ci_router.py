@@ -4797,6 +4797,69 @@ class SelfShadowBaselineTests(unittest.TestCase):
         self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
         self.assertEqual(plan["lane_specs"], [])
 
+    def test_self_ready_migration_preserves_legacy_suite_scope_and_recipes(self):
+        """Self-only migration guard, not a claim of runtime equivalence."""
+        legacy = json.loads((ROOT / ".github/ci-capabilities.json").read_text())
+        path = "scripts/self-shadow-capabilities.json"
+        cfg = json.loads((ROOT / path).read_text())
+        suites = {"workflow-contracts": "test_workflow_contracts.py",
+                  "packaging-contracts": "test_plugin_packaging.py",
+                  "router-contracts": "test_ci_router.py"}
+        old = {lane["id"]: lane for lane in legacy["tests"]}
+        new = {lane["id"]: lane for lane in cfg["tests"]}
+        self.assertEqual(set(old), set(suites) | {"full-governance-suite"})
+        self.assertEqual(set(new), set(suites))
+        full = old["full-governance-suite"]
+        self.assertEqual(set(full["supersedes"]), set(suites))
+        self.assertEqual(full["command"],
+                         ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"])
+        # Full V1 also compiles sources. V2 test-scope parity does not discharge it.
+        self.assertEqual(full["setup"], [["python3", "-m", "compileall", "-q",
+                                         "skills/ci-governance/scripts", "scripts", "tests"]])
+        for lid, filename in suites.items():
+            with self.subTest(lane=lid):
+                self.assertEqual(old[lid]["command"],
+                                 ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", filename, "-v"])
+                self.assertEqual(new[lid]["command"],
+                                 ["python3", "-B", "scripts/ci-unittest-junit.py", "--pattern", filename])
+                for key in ("tier", "runner", "timeout_minutes", "fork_safe"):
+                    self.assertEqual(old[lid][key], new[lid][key])
+                for key, default in (("setup", []), ("requires", []), ("cwd", ".")):
+                    self.assertEqual(old[lid].get(key, default), new[lid].get(key, default))
+        cases = [
+            ["README.md"], ["plugin.json"], ["rules/AGENTS.md"],
+            [".github/ci-capabilities.json"], ["skills/ci-governance/scripts/ci-router.py"],
+            ["tests/test_ci_router.py"], ["scripts/ci-unittest-junit.py"],
+            [".github/workflows/governance-contract-checks.yml"],
+            ["README.md", "plugin.json"], ["README.md", "tests/test_ci_router.py"],
+            ["archive/README.md"],
+        ]
+        for paths in cases:
+            with self.subTest(paths=paths):
+                v1 = ci.select(legacy, paths, "ready", "a"*40, "b"*40, "c"*64)
+                cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "d"*64,
+                    change_events={p: [{"status": "modified", "git_status": "M"}] for p in paths})
+                v2 = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
+                self.assertFalse(v1["review_required"], v1)
+                self.assertIn(v2["plan_status"], ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES"),
+                              v2["mapping_issues"])
+                required = set(v1["selected_test_ids"])
+                if "full-governance-suite" in required:
+                    required.remove("full-governance-suite")
+                    required.update(suites)
+                self.assertEqual(set(v2["selected_lane_ids"]), required)
+                self.assertEqual(v2["pruned_lane_ids"], [])
+                self.assertFalse(v2["execution_allowed"])
+                self.assertTrue(v2["review_required"])
+        unknown = ["unclassified-probe.xyz"]
+        v1 = ci.select(legacy, unknown, "ready", "a"*40, "b"*40, "c"*64)
+        cls = ci.classification_preview(cfg, unknown, "a"*40, "b"*40, "d"*64,
+            change_events={p: [{"status": "modified", "git_status": "M"}] for p in unknown})
+        v2 = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
+        self.assertTrue(v1["review_required"])
+        self.assertEqual(v2["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(v2["lane_specs"], [])
+
     def test_unittest_adapter_reports_observed_cases_without_false_pass(self):
         wrapper = ROOT / "scripts/ci-unittest-junit.py"
         cases = [
