@@ -22,6 +22,8 @@ PLAN = "EG_CI_PLAN_V1"
 PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
 PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
 DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
+LIGHTWEIGHT_PLAN_PREVIEW = "EG_CI_LIGHTWEIGHT_PLAN_PREVIEW_V1"
+CHANGE_STATUSES = ("added", "modified", "deleted", "type_changed", "copied_from", "unknown")
 DOMAIN_PREVIEW_SCOPES = ("affected", "domain", "focused", "full")
 INTEGRATION_TRIGGERS = ("all_affected", "any_affected", "contract_impact")
 IMPACT_ONLY_KINDS = ("PUBLIC_CONTRACT", "SHARED_RUNTIME", "SECURITY")
@@ -561,6 +563,54 @@ def _preview_patterns(value, *, docs=False, required=False):
     return value
 
 
+
+def preview_lane_patterns(config, lane):
+    """Expand only flat, named inclusion groups. Never mutate the catalog."""
+    patterns = _preview_patterns(lane.get("paths", []))
+    groups = config.get("path_groups", {})
+    refs = lane.get("path_groups", [])
+    if (not isinstance(refs, list) or len(refs) > 48
+            or any(not isinstance(name, str) or name not in groups for name in refs)
+            or len(set(refs)) != len(refs)):
+        raise RouteError("INVALID_V2_PATH_GROUP_REFERENCE")
+    result = sorted(set(patterns) | {p for name in refs for p in groups[name]})
+    _preview_patterns(result, required=lane["scope"] != "full")
+    if lane["scope"] == "full" and (result or refs):
+        raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
+    return result
+
+
+def preview_filter_match(record, patterns, excludes=(), statuses=()):
+    """Common V2 predicate: positive inclusion AND no exclusion AND status."""
+    path = record["path"]
+    return (any(match(pattern, path) for pattern in patterns)
+            and not any(match(pattern, path) for pattern in excludes)
+            and (not statuses or bool(set(statuses) & set(record.get("statuses", ["unknown"])))))
+
+
+def preview_change_events(repo, base, head, changed, include_worktree=False):
+    """Keep Git status and rename/copy endpoints, including local-only additions."""
+    events = {}
+    def add(path, status, raw, peer=None):
+        item = {"status": status, "git_status": raw}
+        if peer is not None:
+            item["peer"] = peer
+        if item not in events.setdefault(path, []):
+            events[path].append(item)
+    for raw, names in _diff_name_status_entries(repo, base, head, include_worktree):
+        code = raw[0]
+        if code in ("R", "C"):
+            add(names[0], "deleted" if code == "R" else "copied_from", raw, names[1])
+            add(names[1], "added", raw, names[0])
+        else:
+            add(names[0], {"A": "added", "M": "modified", "D": "deleted", "T": "type_changed"}
+                .get(code, "unknown"), raw)
+    for path in changed:
+        if path not in events:
+            add(path, "added" if include_worktree else "unknown", "UNTRACKED" if include_worktree else "UNKNOWN")
+    return events
+
+
 def validate_preview_catalog(config):
     """Validate V1 unchanged, or V2 draft declarations strictly as data."""
     if not isinstance(config, dict):
@@ -572,11 +622,17 @@ def validate_preview_catalog(config):
     mode = config.get("mode")
     if mode not in ("domain", "lightweight"):
         raise RouteError("INVALID_V2_MODE")
-    common = {"contract", "mode", "documentation_paths", "classification", "tests", "minimum_levels"}
+    common = {"contract", "mode", "documentation_paths", "classification", "tests", "minimum_levels", "path_groups"}
     allowed = common | ({"domains"} if mode == "domain" else {"adapter", "adapter_options"})
     if set(config) - allowed:
         raise RouteError("UNKNOWN_V2_CATALOG_FIELD")
     _preview_patterns(config.get("documentation_paths", []), docs=True)
+    groups = config.get("path_groups", {})
+    if (not isinstance(groups, dict) or len(groups) > 48
+            or any(not isinstance(name, str) or not ID.fullmatch(name) for name in groups)):
+        raise RouteError("INVALID_V2_PATH_GROUPS")
+    for patterns in groups.values():
+        _preview_patterns(patterns, required=True)
     classification = config.get("classification", {})
     if not isinstance(classification, dict) or set(classification) - set(PREVIEW_EXPLICIT_KINDS):
         raise RouteError("INVALID_V2_CLASSIFICATION")
@@ -640,7 +696,8 @@ def validate_preview_catalog(config):
     tiers = {}
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
-                    "stages", "exclude_paths", "include_docs", "integration_trigger"}
+                    "stages", "exclude_paths", "include_docs", "integration_trigger",
+                    "path_groups", "change_statuses"}
     for lane in tests:
         if not isinstance(lane, dict) or set(lane) - allowed_lane:
             raise RouteError("INVALID_V2_TEST_ENTRY")
@@ -658,15 +715,17 @@ def validate_preview_catalog(config):
         if "integration_trigger" in lane and (mode != "domain" or scope != "integration"
                 or len(members) < 2 or lane["integration_trigger"] not in INTEGRATION_TRIGGERS):
             raise RouteError("INVALID_V2_INTEGRATION_TRIGGER")
-        # Full suite declarations are never treated as path-triggered preview coverage.
-        if scope != "full":
-            _preview_patterns(lane.get("paths"), required=True)
-        else:
-            _preview_patterns(lane.get("paths", []))
-            if lane.get("paths") or lane.get("exclude_paths") or lane.get("include_docs", False):
-                raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
+        patterns = preview_lane_patterns(config, lane)
+        statuses = lane.get("change_statuses", [])
+        if (not isinstance(statuses, list) or any(x not in CHANGE_STATUSES for x in statuses)
+                or len(set(statuses)) != len(statuses)):
+            raise RouteError("INVALID_V2_CHANGE_STATUSES")
+        if scope == "full" and (lane.get("exclude_paths") or lane.get("include_docs", False) or statuses):
+            raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
         # Reuse V1's command/runner/dependency validation; V0 is checked separately.
-        compat = {k: v for k, v in lane.items() if k not in ("scope", "domains", "integration_trigger")}
+        compat = {k: v for k, v in lane.items() if k not in
+                  ("scope", "domains", "integration_trigger", "path_groups", "change_statuses")}
+        compat["paths"] = patterns
         compat["tier"] = "V1" if tier == "V0" else tier
         if scope == "full" and not compat.get("paths"):
             compat["paths"] = ["**"]  # validation only; never selected or executed
@@ -846,12 +905,17 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
 
 
 def classification_preview(config, changed, base, head, digest, *, nonregular_paths=(),
-                           removed_paths=(), executable_paths=()):
+                           removed_paths=(), executable_paths=(), change_events=None):
     validate_preview_catalog(config)
     nonregular, removed, executable = set(nonregular_paths), set(removed_paths), set(executable_paths)
     records = [classify_preview_path(config, path, nonregular=path in nonregular,
                                      removed=path in removed, executable=path in executable)
                for path in sorted(set(changed))]
+    for record in records:
+        events = (change_events or {}).get(record["path"], [])
+        record["change_events"] = events
+        record["statuses"] = sorted({event["status"] for event in events}) or [
+            "deleted" if record["removed"] else "unknown"]
     return {"contract": PREVIEW_REPORT, "catalog_contract": config["contract"],
             "mode": config.get("mode") if config["contract"] == PREVIEW_CONTRACT else "legacy-v1",
             "base": base, "head": head, "config_sha256": digest,
@@ -869,19 +933,31 @@ def _domain_preview_stages(lane):
 
 def domain_plan_preview(config, classification, *, stage="ready", scope="affected",
                         domain="", focused="", source_trust="internal"):
-    """Read-only V2 Domain routing; never returns a command, matrix or readiness PASS.
+    if config.get("mode") != "domain":
+        raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
+    return _affected_plan_preview(config, classification, stage=stage, scope=scope,
+                                  domain=domain, focused=focused, source_trust=source_trust)
+
+
+def _affected_plan_preview(config, classification, *, stage="ready", scope="affected",
+                           domain="", focused="", source_trust="internal"):
+    """Shared read-only V2 routing; never returns a command, matrix or readiness PASS.
 
     Affected paths are matched individually. Consumers are one-hop contract
     declarations, not a recursive expansion of every test in those Domains.
     """
     validate_preview_catalog(config)
-    if config.get("contract") != PREVIEW_CONTRACT or config["mode"] != "domain":
-        raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
+    if config.get("contract") != PREVIEW_CONTRACT:
+        raise RouteError("PLAN_PREVIEW_REQUIRES_V2")
+    is_domain = config["mode"] == "domain"
+    if not is_domain and scope == "domain":
+        raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
     if (stage not in ("draft", "none", *VALID_LANE_STAGES)
             or scope not in DOMAIN_PREVIEW_SCOPES or source_trust not in ("internal", "fork")):
         raise RouteError("INVALID_DOMAIN_PREVIEW_REQUEST")
-    domains = {item["id"]: item for item in config["domains"]}
-    lanes = {item["id"]: item for item in config["tests"]}
+    domains = {item["id"]: item for item in config.get("domains", [])}
+    lanes = {item["id"]: item for item in config.get("tests", [])}
+    lane_patterns = {lid: preview_lane_patterns(config, lane) for lid, lane in lanes.items()}
     if (scope == "domain" and domain not in domains
             or scope != "domain" and domain
             or scope == "focused" and focused not in lanes
@@ -939,7 +1015,7 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         doc_candidate = (record["kind"] == "DOCUMENTATION" and not unresolved
                          and minimum == 0 and not record["executable"]
                          and not flags - {"DOCUMENTATION"})
-        if not direct and not doc_candidate and flags & {"IMPLEMENTATION", "PUBLIC_CONTRACT",
+        if is_domain and not direct and not doc_candidate and flags & {"IMPLEMENTATION", "PUBLIC_CONTRACT",
                                                           "SHARED_RUNTIME", "SECURITY",
                                                           "TEST_ONLY", "TEST_INFRASTRUCTURE"}:
             unresolved = True
@@ -963,9 +1039,8 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
                 continue
             if doc_candidate and (not lane.get("include_docs", False) or lane["tier"] != "V0"):
                 continue
-            if not any(match(pattern, path) for pattern in lane["paths"]):
-                continue
-            if any(match(pattern, path) for pattern in lane.get("exclude_paths", [])):
+            if not preview_filter_match(record, lane_patterns[lid],
+                                        lane.get("exclude_paths", []), lane.get("change_statuses", [])):
                 continue
             if stage not in _domain_preview_stages(lane):
                 continue
@@ -1097,13 +1172,15 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         remaining.remove(lid)
         ordered.append(lid)
     result = dict(classification)
-    result.update(contract=DOMAIN_PLAN_PREVIEW, scope=scope, stage=stage,
+    result.update(contract=DOMAIN_PLAN_PREVIEW if is_domain else LIGHTWEIGHT_PLAN_PREVIEW, scope=scope, stage=stage,
                   source_trust=source_trust, path_impacts=evidence, mapping_issues=issues,
                   selected=[{"id": lid, "tier": lanes[lid]["tier"], "scope": lanes[lid]["scope"],
                              "domains": lanes[lid].get("domains", []),
                              "requires": lanes[lid].get("requires", []),
                              "integration_trigger": (lanes[lid].get("integration_trigger", "all_affected")
                                                      if lanes[lid]["scope"] == "integration" and len(lanes[lid].get("domains", [])) > 1 else None),
+                             "matched_files": sorted({why["path"] for why in reasons[lid] if "path" in why}),
+                             "matched_count": len({why["path"] for why in reasons[lid] if "path" in why}),
                              "reasons": reasons[lid]} for lid in ordered],
                   excluded=[{"id": lid, "reason": blocked.get(lid,
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
@@ -1117,7 +1194,80 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
     return result
 
 
-def run_classification_preview(args, *, domain_plan=False):
+
+def lightweight_test_candidates(config, classification, inventory):
+    """Read-only filename-convention candidates, not executable test targets.
+
+    Inventory is a set of regular paths from the tested commit. No candidate
+    code is imported, run, or interpreted as a trusted command.
+    """
+    adapter = config["adapter"]
+    root = config.get("adapter_options", {}).get("root", ".")
+    suffixes = {
+        "python-pytest": (".py",), "python-unittest": (".py",),
+        "node": (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"),
+        "swift-package": (".swift",), "swift-xcode": (".swift",),
+        "shell": (".sh",),
+    }[adapter]
+    def inside(path):
+        return root == "." or path.startswith(root + "/")
+    def test_file(path):
+        name = path.rsplit("/", 1)[-1]
+        kind, _ = _preview_builtin_kind(path, name.lower(), path.lower().split("/"))
+        return (inside(path) and name.lower().endswith(suffixes) and kind == "TEST_ONLY")
+    def key(path):
+        stem = Path(path).stem
+        if adapter.startswith("python-"):
+            stem = stem.replace("-", "_")
+            return stem.removeprefix("test_").removesuffix("_test")
+        if adapter == "node":
+            return stem.removesuffix(".test").removesuffix(".spec")
+        if adapter.startswith("swift-"):
+            return stem.removesuffix("Tests").removesuffix("Test")
+        return stem.removeprefix("test_").removesuffix("_test")
+    available = sorted(set(inventory))
+    removed_or_special = {record["path"] for record in classification["changes"]
+                          if record["removed"] or record["nonregular"]}
+    by_key = {}
+    for path in available:
+        if path not in removed_or_special and test_file(path):
+            by_key.setdefault(key(path), []).append(path)
+    result = []
+    for record in classification["changes"]:
+        path = record["path"]
+        kind = record["kind"]
+        if (kind not in ("IMPLEMENTATION", "TEST_ONLY") or record["nonregular"]
+                or record["classification_conflict"] or not inside(path)
+                or not path.lower().endswith(suffixes)):
+            continue
+        if record["removed"] and kind == "TEST_ONLY":
+            candidates, status = [], "DELETED_TEST_REVIEW"
+        elif kind == "TEST_ONLY":
+            candidates = [path] if path in available and test_file(path) else []
+            status = "CHANGED_TEST_CANDIDATE" if candidates else "TEST_NOT_IN_COMMIT_INVENTORY"
+        else:
+            candidates = by_key.get(key(path), [])
+            status = ("CONVENTION_CANDIDATE" if len(candidates) == 1 else
+                      "AMBIGUOUS_TEST_CANDIDATES" if candidates else "TEST_MAPPING_REQUIRED")
+        result.append({"path": path, "candidate_files": candidates, "status": status,
+                       "coverage_proven": False})
+    return result
+
+
+def lightweight_plan_preview(config, classification, inventory, *, stage="ready",
+                             scope="affected", focused="", source_trust="internal"):
+    validate_preview_catalog(config)
+    if config.get("contract") != PREVIEW_CONTRACT or config.get("mode") != "lightweight":
+        raise RouteError("LIGHTWEIGHT_PLAN_REQUIRES_V2_LIGHTWEIGHT")
+    result = _affected_plan_preview(config, classification, stage=stage, scope=scope,
+                                    focused=focused, source_trust=source_trust)
+    result["adapter"] = config["adapter"]
+    result["candidate_inventory"] = "TESTED_HEAD_REGULAR_PATHS"
+    result["test_candidates"] = lightweight_test_candidates(config, classification, inventory)
+    return result
+
+
+def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -1136,11 +1286,19 @@ def run_classification_preview(args, *, domain_plan=False):
         config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
         removed_paths=removed_paths(args.repo_root, base, head, args.worktree),
-        executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree))
+        executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree),
+        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree))
     result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
     result["worktree_included"] = args.worktree
+    if lightweight_plan:
+        if args.preview_domain or args.preview_scope == "domain":
+            raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
+        tracked, special = tracked_entries(args.repo_root, head)
+        return lightweight_plan_preview(config, result, sorted(set(tracked) - set(special)),
+                                        stage=args.stage, scope=args.preview_scope or "affected",
+                                        focused=args.preview_lane, source_trust=args.source_trust)
     if domain_plan:
         return domain_plan_preview(config, result, stage=args.stage,
                                    scope=args.preview_scope or "affected",
@@ -1791,7 +1949,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -1817,14 +1975,15 @@ def main():
     try:
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
-        if args.mode != "domain-plan" and (args.preview_scope or args.preview_domain or args.preview_lane):
+        if args.mode not in ("domain-plan", "lightweight-plan") and (args.preview_scope or args.preview_domain or args.preview_lane):
             raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")
         if args.mode == "discover":
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode in ("preview", "domain-plan"):
-            result = run_classification_preview(args, domain_plan=args.mode == "domain-plan")
+        elif args.mode in ("preview", "domain-plan", "lightweight-plan"):
+            result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
+                                                lightweight_plan=args.mode == "lightweight-plan")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(

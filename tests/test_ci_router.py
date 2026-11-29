@@ -2346,5 +2346,144 @@ class DomainPlanPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+
+class LightweightFoundationTests(unittest.TestCase):
+    @staticmethod
+    def cfg(adapter="python-pytest"):
+        return {"contract": ci.PREVIEW_CONTRACT, "mode": "lightweight",
+                "adapter": adapter, "documentation_paths": ["docs/**"]}
+
+    def plan(self, paths, inventory, cfg=None, **kw):
+        cfg = cfg or self.cfg()
+        events = kw.pop("change_events", None)
+        removed = kw.pop("removed_paths", ())
+        records = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest",
+                                            change_events=events, removed_paths=removed)
+        return ci.lightweight_plan_preview(cfg, records, inventory, **kw)
+
+    def test_shared_groups_and_status_exclusions(self):
+        cfg = self.cfg()
+        cfg["path_groups"] = {"source": ["src/**", ".github/**"]}
+        cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                         "path_groups": ["source"], "exclude_paths": ["src/fixtures/**"],
+                         "change_statuses": ["modified"], "runner": ["ubuntu-latest"],
+                         "command": ["true"], "fork_safe": True}]
+        paths = ["src/app.py", "src/new.py", "src/fixtures/a.py", ".github/workflows/ci.yml"]
+        events = {path: [{"status": "added" if path == "src/new.py" else "modified",
+                         "git_status": "A" if path == "src/new.py" else "M"}] for path in paths}
+        p = self.plan(paths, ["tests/test_app.py"], cfg, change_events=events)
+        self.assertEqual([x["id"] for x in p["selected"]], ["unit"])
+        self.assertEqual(p["selected"][0]["matched_files"], [".github/workflows/ci.yml", "src/app.py"])
+        self.assertEqual(p["selected"][0]["matched_count"], 2)
+        self.assertTrue(any(x["path"] == "src/new.py" for x in p["mapping_issues"]))
+        self.assertNotIn("paths", cfg["tests"][0])
+        for pattern in (["missing"], ["source", "source"]):
+            cfg["tests"][0]["path_groups"] = pattern
+            with self.assertRaises(ci.RouteError):
+                ci.validate_preview_catalog(cfg)
+        cfg["tests"][0]["path_groups"] = ["source"]
+        cfg["tests"][0]["scope"] = "full"
+        with self.assertRaises(ci.RouteError):
+            ci.validate_preview_catalog(cfg)
+
+    def test_domain_reuses_named_filter(self):
+        cfg = DomainPlanPreviewTests.cfg()
+        cfg["path_groups"] = {"rfq-source": ["src/rfq/**"]}
+        cfg["tests"][0].pop("paths")
+        cfg["tests"][0]["path_groups"] = ["rfq-source"]
+        p = ci.domain_plan_preview(cfg, ci.classification_preview(
+            cfg, ["src/rfq/service.py"], "a"*40, "b"*40, "digest"))
+        self.assertEqual([x["id"] for x in p["selected"]], ["rfq-unit"])
+        self.assertEqual(p["selected"][0]["matched_files"], ["src/rfq/service.py"])
+
+    def test_python_candidates_not_coverage_or_execution(self):
+        p = self.plan(["src/app.py", "docs/plan.md", "tests/test_other.py", "tests/test_removed.py"],
+                      ["tests/test_app.py", "tests/test_other.py", "tests/test_removed.py"],
+                      removed_paths=["tests/test_removed.py"])
+        by = {x["path"]: x for x in p["test_candidates"]}
+        self.assertEqual(by["src/app.py"]["candidate_files"], ["tests/test_app.py"])
+        self.assertEqual(by["tests/test_other.py"]["status"], "CHANGED_TEST_CANDIDATE")
+        self.assertEqual(by["tests/test_removed.py"]["status"], "DELETED_TEST_REVIEW")
+        self.assertNotIn("docs/plan.md", by)
+        self.assertEqual(p["selected"], [])
+        self.assertTrue(p["mapping_issues"])
+        self.assertFalse(p["execution_allowed"])
+        self.assertTrue(p["review_required"])
+        self.assertNotIn("matrix", p)
+        self.assertEqual(json.loads(json.dumps(p)), p)
+        self.assertFalse(any(x["coverage_proven"] for x in by.values()))
+
+    def test_adapter_candidates_root_and_ambiguity(self):
+        for adapter, source, matches in (
+            ("python-unittest", "pkg/src/worker.py", ["pkg/tests/test_worker.py", "pkg/tests/worker_test.py"]),
+            ("node", "pkg/src/worker.ts", ["pkg/tests/worker.test.ts", "pkg/tests/worker.spec.ts"]),
+            ("swift-xcode", "pkg/Sources/Window.swift", ["pkg/AppTests/WindowTests.swift", "pkg/Tests/WindowTests.swift"]),
+            ("swift-package", "pkg/Sources/Window.swift", ["pkg/Tests/WindowTests.swift", "pkg/OtherTests/WindowTests.swift"]),
+            ("shell", "pkg/src/task.sh", ["pkg/tests/test_task.sh", "pkg/tests/task_test.sh"]),
+        ):
+            cfg = self.cfg(adapter)
+            cfg["adapter_options"] = {"root": "pkg"}
+            p = self.plan([source], matches + ["other/tests/" + matches[0].rsplit("/", 1)[-1]], cfg)
+            self.assertEqual(p["test_candidates"][0]["status"], "AMBIGUOUS_TEST_CANDIDATES", adapter)
+            self.assertEqual(p["test_candidates"][0]["candidate_files"], sorted(matches), adapter)
+            self.assertEqual(p["selected"], [])
+
+    def test_filter_exclusion_order_and_unknown_status(self):
+        record = {"path": ".github/workflows/ci.yml", "statuses": ["modified"]}
+        self.assertTrue(ci.preview_filter_match(record, [".github/**"], statuses=["modified"]))
+        self.assertFalse(ci.preview_filter_match(record, ["**/*.yml", ".github/**"], [".github/**"]))
+        self.assertFalse(ci.preview_filter_match(record, [], [".github/**"]))
+        self.assertFalse(ci.preview_filter_match(record, [".github/**"], statuses=["added"]))
+        self.assertFalse(ci.preview_filter_match({"path": record["path"]}, [".github/**"],
+                                                 statuses=["modified"]))
+
+    def test_cli_status_rename_and_lightweight_preview(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(self.cfg()))
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src/old.py").write_text("x = 1\n")
+            (repo / "tests/test_new.py").write_text("def test_x(): pass\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("mv", "src/old.py", "src/new.py")
+            git("commit", "-qm", "rename")
+            common = ["--repo-root", d, "--base", base, "--head", "HEAD"]
+            def invoke(mode, *args):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, *common, *args],
+                                      capture_output=True, text=True)
+            p = invoke("lightweight-plan")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["contract"], ci.LIGHTWEIGHT_PLAN_PREVIEW)
+            by = {x["path"]: x for x in out["changes"]}
+            self.assertEqual(by["src/old.py"]["statuses"], ["deleted"])
+            self.assertEqual(by["src/new.py"]["statuses"], ["added"])
+            self.assertEqual(by["src/new.py"]["change_events"][0]["peer"], "src/old.py")
+            candidates = {x["path"]: x for x in out["test_candidates"]}
+            self.assertEqual(candidates["src/new.py"]["candidate_files"], ["tests/test_new.py"])
+            (repo / "src/local.py").write_text("x = 2\n")
+            p = invoke("lightweight-plan", "--worktree")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            local = next(x for x in json.loads(p.stdout)["changes"] if x["path"] == "src/local.py")
+            self.assertEqual(local["statuses"], ["added"])
+            self.assertEqual(local["change_events"][0]["git_status"], "UNTRACKED")
+            for mode, flags in (("lightweight-plan", ["--output", str(repo / "out")]),
+                                ("lightweight-plan", ["--github-output", str(repo / "out")]),
+                                ("lightweight-plan", ["--preview-scope", "domain"]),
+                                ("plan", [])):
+                proc = invoke(mode, *flags)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse((repo / "out").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
