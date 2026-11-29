@@ -4924,6 +4924,16 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(receipt["lane_receipts"][1]["policy_gate_status"], "POLICY_PARTIAL_SKIP_ACCEPTED")
             self.assertEqual(receipt["lane_receipts"][2]["status"], "COMMAND_SEQUENCE_EXIT_ZERO")
             self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
+            passed_xml = "<testsuite>" + good + '<testcase classname="C" name="optional"/>' + "</testsuite>"
+            rc, all_pass = exercise(passed_xml, condition="false")
+            self.assertEqual(rc, 0)
+            self.assertEqual(all_pass["reported_test_status"], "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED")
+            self.assertEqual(all_pass["lane_receipts"][1]["policy_gate_status"], "POLICY_NONEMPTY_PASS_ACCEPTED")
+            host_spec = importlib.util.spec_from_file_location("eg_policy_host", SCRIPT.with_name("ci-host-shadow.py"))
+            host = importlib.util.module_from_spec(host_spec)
+            host_spec.loader.exec_module(host)
+            self.assertFalse(host.successful_receipt_consistent(plan, receipt))
+            self.assertFalse(host.successful_receipt_consistent(plan, all_pass))
             for bad_xml, code, condition in ((xml, 0, "false"), (xml, 1, "true"),
                     (xml.replace("pytest.skip", "pytest.xfail"), 0, "true"),
                     ("<testsuite>" + good + "</testsuite>", 0, "true"),
@@ -4935,6 +4945,20 @@ class AcceptedRunTests(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     self.assertEqual(blocked["lane_receipts"][1]["policy_gate_status"], "POLICY_REVIEW_REQUIRED")
                     self.assertEqual(blocked["lane_receipts"][2]["status"], "NOT_RUN")
+            original_bundle = ci._policy_adapter_bundle
+            calls = []
+            def changed_bundle(project, expected):
+                calls.append(expected)
+                if len(calls) == 3:
+                    raise ci.RouteError("SKIP_GATE_ADAPTER_DIGEST_MISMATCH")
+                return original_bundle(project, expected)
+            with patch.object(ci, "_policy_adapter_bundle", side_effect=changed_bundle):
+                rc, changed = exercise(xml)
+            self.assertEqual(rc, 1)
+            self.assertEqual(changed["lane_receipts"][1]["policy_gate_status"], "POLICY_REVIEW_REQUIRED")
+            self.assertEqual(changed["lane_receipts"][1]["policy_adapter_diagnostic"],
+                             "SKIP_GATE_ADAPTER_POST_EXECUTION_CHECK_FAILED")
+            self.assertEqual(changed["lane_receipts"][2]["status"], "NOT_RUN")
             bad = run(*flags[:-1], "0" * 64)
             self.assertEqual(bad.returncode, 2)
             self.assertIn("ADAPTER_DIGEST_MISMATCH", bad.stderr)
