@@ -4678,13 +4678,13 @@ class AcceptedRunTests(unittest.TestCase):
                     {"selected_lane_ids": selected, "lane_specs": plan["lane_specs"][:len(selected)]}, no_tests))
 
     def test_self_preflight_scope_and_compile_obligations(self):
-        import copy
         host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
         host = importlib.util.module_from_spec(host_spec)
         host_spec.loader.exec_module(host)
         identity = {"base": "a"*40, "tested_merge": "b"*40}
         v1 = {"contract": "EG_CI_PLAN_V1", "config_source": "ACCEPTED_BASE",
               "base": identity["base"], "head": identity["tested_merge"],
+              "config_ref": identity["base"], "worktree_included": False,
               "stage": "ready", "source_trust": "internal", "review_required": False,
               "capabilities_changed": False, "unmapped_paths": [], "fork_blocked_tests": [],
               "nonregular_paths": [], "coverage": "SELECTED_PENDING",
@@ -4696,7 +4696,9 @@ class AcceptedRunTests(unittest.TestCase):
         self.assertTrue(host.self_scope_obligations(v1, v2, identity))
         for key, value in (("review_required", True), ("capabilities_changed", True),
                            ("head", "c"*40), ("unmapped_paths", ["bad.xyz"]),
-                           ("run_tests", False), ("selected_test_ids", ["other"])):
+                           ("run_tests", False), ("selected_test_ids", ["other"]),
+                           ("config_ref", "c"*40), ("worktree_included", True),
+                           ("coverage", "NO_TESTS_REQUIRED")):
             bad = dict(v1, **{key: value})
             with self.subTest(key=key), self.assertRaises(host.ShadowError):
                 host.self_scope_obligations(bad, v2, identity)
