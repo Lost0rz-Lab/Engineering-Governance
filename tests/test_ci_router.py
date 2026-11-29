@@ -4710,6 +4710,37 @@ class SelfShadowBaselineTests(unittest.TestCase):
                     {"test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py"})
         self.assertEqual(json.loads((ROOT / ".github/ci-capabilities.json").read_text())["contract"], ci.CONTRACT)
 
+    def test_pilot_catalog_preserves_v1_prerequisites_and_scoped_selection(self):
+        path = "scripts/self-shadow-capabilities.json"
+        cfg = json.loads((ROOT / path).read_text())
+        legacy = json.loads((ROOT / ".github/ci-capabilities.json").read_text())
+        old = {lane["id"]: lane for lane in legacy["tests"]}
+        for lane in cfg["tests"]:
+            self.assertEqual(lane.get("requires", []), old[lane["id"]].get("requires", []))
+        cases = {
+            "README.md": ["workflow-contracts"],
+            "plugin.json": ["workflow-contracts", "packaging-contracts"],
+            "rules/AGENTS.md": ["workflow-contracts", "packaging-contracts"],
+            ".github/ci-capabilities.json": ["workflow-contracts", "router-contracts"],
+            "tests/test_ci_router.py": ["workflow-contracts", "packaging-contracts", "router-contracts"],
+        }
+        for changed, expected in cases.items():
+            with self.subTest(changed=changed):
+                cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
+                    change_events={changed: [{"status": "modified", "git_status": "M"}]})
+                plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
+                self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW", plan["mapping_issues"])
+                self.assertEqual(plan["selected_lane_ids"], expected)
+                self.assertEqual(plan["pruned_lane_ids"], [])
+                for lane in plan["lane_specs"]:
+                    self.assertTrue(set(lane["requires"]) <= set(expected[:expected.index(lane["id"])]))
+        changed = "unclassified-probe.xyz"
+        cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
+            change_events={changed: [{"status": "modified", "git_status": "M"}]})
+        plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
+        self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(plan["lane_specs"], [])
+
     def test_unittest_adapter_reports_observed_cases_without_false_pass(self):
         wrapper = ROOT / "scripts/ci-unittest-junit.py"
         cases = [
