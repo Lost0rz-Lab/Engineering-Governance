@@ -1568,6 +1568,154 @@ def _node_native_target_recipe(relative, manifest_raw):
     return "node-native-test-file", argv + ["./" + relative], ["package.json:scripts.test"]
 
 
+def _swift_package_target_recipe(relative, manifest_raw, options):
+    """Propose a target-scoped filter for a deliberately literal SwiftPM subset.
+
+    Package.swift is Swift code, not data. Never evaluate it here. Accept only
+    a small complete grammar, not a substring search for .testTarget calls.
+    The candidate file is not proof of a discoverable test case.
+    """
+    parts = relative.split("/")
+    if (len(parts) < 3 or parts[0] != "Tests"
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parts[1])
+            or not relative.endswith(".swift")):
+        raise RouteError("SWIFT_PACKAGE_DEFAULT_TEST_PATH_REQUIRED")
+    target = parts[1]
+    if (options.get("project") or options.get("scheme")
+            or options.get("test_target", target) != target):
+        raise RouteError("SWIFT_PACKAGE_TARGET_OPTIONS_MISMATCH")
+    try:
+        manifest = manifest_raw.decode("ascii").replace("\r\n", "\n")
+        # Do not reinterpret non-Swift line separators as a new declaration
+        # outside a line comment. Restrict this static grammar to ASCII.
+        if any(ord(ch) < 32 and ch not in "\n\t" or ord(ch) == 127 for ch in manifest):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        lines = manifest.split("\n")
+    except UnicodeError as exc:
+        raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED") from exc
+    if not lines or not re.fullmatch(r"//\s*swift-tools-version:\s*[0-9]+\.[0-9]+(?:\.[0-9]+)?\s*", lines[0]):
+        raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+    body = "\n".join(lines[1:])
+    lexed = re.findall(r'\s+|//[^\n]*|"[A-Za-z0-9_. -]+"|[A-Za-z_][A-Za-z0-9_]*|[.,:()\[\]=]', body)
+    if "".join(lexed) != body:
+        raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+    tokens = [t for t in lexed if not t.isspace() and not t.startswith("//")]
+    index = 0
+
+    def peek():
+        return tokens[index] if index < len(tokens) else None
+
+    def take(expected=None):
+        nonlocal index
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        index += 1
+        return token
+
+    def literal():
+        token = take()
+        if not token.startswith('"'):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        return token[1:-1]
+
+    def sequence(item):
+        take("[")
+        values = []
+        while peek() != "]":
+            values.append(item())
+            if peek() != ",":
+                break
+            take(",")
+        take("]")
+        return values
+
+    def product():
+        take(".")
+        if take() not in ("library", "executable"):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        take("(")
+        take("name")
+        take(":")
+        literal()
+        take(",")
+        take("targets")
+        take(":")
+        sequence(literal)
+        if peek() == ",":
+            take(",")
+        take(")")
+
+    def platform():
+        take(".")
+        if take() not in ("macOS", "iOS", "tvOS", "watchOS", "visionOS", "macCatalyst"):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        take("(")
+        if peek() == ".":
+            take(".")
+            if not re.fullmatch(r"v[0-9]+(?:_[0-9]+)*", take()):
+                raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        elif not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", literal()):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        take(")")
+
+    def target_entry():
+        take(".")
+        kind = take()
+        if kind not in ("target", "executableTarget", "testTarget"):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        take("(")
+        take("name")
+        take(":")
+        name = literal()
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        if peek() == ",":
+            take(",")
+            if peek() != ")":
+                take("dependencies")
+                take(":")
+                sequence(literal)
+                if peek() == ",":
+                    take(",")
+        take(")")
+        return kind, name
+
+    for token in ("import", "PackageDescription", "let", "package", "=", "Package", "(", "name", ":"):
+        take(token)
+    literal()
+    take(",")
+    # SwiftPM declaration order is significant. Only literal optional fields
+    # with known default-path semantics are recognized in this first batch.
+    for field, parser in (("platforms", platform), ("products", product)):
+        if peek() == field:
+            take(field)
+            take(":")
+            sequence(parser)
+            take(",")
+    if peek() == "dependencies":
+        take("dependencies")
+        take(":")
+        take("[")
+        take("]")
+        take(",")
+    take("targets")
+    take(":")
+    entries = sequence(target_entry)
+    if peek() == ",":
+        take(",")
+    take(")")
+    if peek() is not None:
+        raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+    names = [name.casefold() for _, name in entries]
+    if len(names) != len(set(names)):
+        raise RouteError("SWIFT_PACKAGE_TARGET_AMBIGUOUS")
+    if ("testTarget", target) not in entries:
+        raise RouteError("SWIFT_PACKAGE_TEST_TARGET_UNDECLARED")
+    return ("swift-package-test-target", ["swift", "test", "--filter", "^" + target + r"\."],
+            ["Package.swift:testTarget:" + target, "default-path:Tests/" + target])
+
+
 def lightweight_target_preview(config, classification, inventory, repo, head, *,
                                nonregular_paths=(), stage="ready", source_trust="internal"):
     """Static target/argv proposals only; no test collection, no execution authority."""
@@ -1589,6 +1737,12 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
     cache = {}
     blob_cache = {}
     deferred = stage in ("draft", "none")
+    swift_manifest_paths = {}
+    if adapter == "swift-package":
+        for entry in all_paths:
+            parent, _, name = entry.rpartition("/")
+            if re.fullmatch(r"package(?:@swift-[^/]+)?\.swift", name, re.I):
+                swift_manifest_paths.setdefault(parent.casefold(), []).append(entry)
 
     def read_blob(path):
         if path not in blob_cache:
@@ -1617,12 +1771,30 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             manifest_raw = read_blob(manifest)
             recipe, argv, declarations = _node_native_target_recipe(relative, manifest_raw)
             blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
+        elif adapter == "swift-package":
+            manifest = "Package.swift" if root == "." else root + "/Package.swift"
+            # Alternative/version-specific manifests or nested packages may
+            # select a different test target. Include nonregular names.
+            prefix = "" if root == "." else root + "/"
+            parent_dirs = {prefix.rstrip("/")}
+            pieces = relative.split("/")[:-1]
+            parent_dirs.update((prefix + "/".join(pieces[:i])) for i in range(1, len(pieces) + 1))
+            if any(entry != manifest for parent in parent_dirs
+                   for entry in swift_manifest_paths.get(parent.casefold(), [])):
+                raise RouteError("SWIFT_PACKAGE_MANIFEST_BOUNDARY_REQUIRES_REVIEW")
+            manifest_raw = read_blob(manifest)
+            recipe, argv, declarations = _swift_package_target_recipe(
+                relative, manifest_raw, config.get("adapter_options", {}))
+            blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
         else:
             recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, all_paths, root)
-        return {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
-                "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
-                "declarations": declarations, "runtime_discovery_verified": False,
-                "execution_authority": "NONE", "coverage_proven": False}
+        proposal = {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
+                    "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
+                    "declarations": declarations, "runtime_discovery_verified": False,
+                    "execution_authority": "NONE", "coverage_proven": False}
+        if adapter == "swift-package":
+            proposal["target_scope"] = "test-target"
+        return proposal
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
                   "status": candidate["status"], "proposal": None}
@@ -1633,7 +1805,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         if candidate["status"] not in ("CONVENTION_CANDIDATE", "CHANGED_TEST_CANDIDATE"):
             continue
         path = candidate["candidate_files"][0]
-        if adapter not in ("python-pytest", "python-unittest", "node"):
+        if adapter not in ("python-pytest", "python-unittest", "node", "swift-package"):
             record["status"] = "FRAMEWORK_TARGET_VALIDATION_REQUIRED"
             continue
         if path not in cache:

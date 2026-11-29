@@ -2912,9 +2912,148 @@ class LightweightTargetPreviewTests(unittest.TestCase):
             self.assertFalse(p["execution_allowed"])
             self.assertEqual(p["test_status"], "NOT_RUN")
 
+    def test_swift_package_literal_manifest_and_target_scope(self):
+        manifest = b"""// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "Example", // static package
+    platforms: [.macOS(.v13)],
+    products: [.library(name: "Worker", targets: ["Worker"])],
+    dependencies: [],
+    targets: [
+        .target(name: "Worker"),
+        .testTarget(name: "WorkerTests", dependencies: ["Worker"]),
+    ]
+)
+"""
+        recipe, argv, declarations = ci._swift_package_target_recipe(
+            "Tests/WorkerTests/Nested/WorkerTests.swift", manifest, {"test_target": "WorkerTests"})
+        self.assertEqual(recipe, "swift-package-test-target")
+        self.assertEqual(argv, ["swift", "test", "--filter", r"^WorkerTests\."])
+        self.assertIn("Package.swift:testTarget:WorkerTests", declarations)
+        for raw in (
+            manifest.replace(b".testTarget", b".target"),
+            manifest.replace(b'.testTarget(name: "WorkerTests", dependencies: ["Worker"])',
+                             b'.testTarget(name: "WorkerTests", path: "Other")'),
+            manifest.replace(b'.testTarget(name: "WorkerTests", dependencies: ["Worker"])',
+                             b'// .testTarget(name: "WorkerTests"),'),
+            manifest.replace(b'let package', b'var package'),
+            manifest + b'\npackage.targets = []',
+            manifest.replace(b'.target(name: "Worker")', b'.target(name: "workertests")'),
+            manifest.replace(b'"WorkerTests"', b'"Worker-Tests"'),
+            manifest.replace(b'.target(name: "Worker")', b'/* .target(name: "Worker") */'),
+            manifest.replace(b'    dependencies: [],', b'    dependencies: deps,'),
+            manifest.replace(b'// static package\n', b'// static package\x0b'),
+            manifest.replace(b'// static package\n', b'// static package\xe2\x80\xa8'),
+            manifest.replace(b'// static package\n', b'// static package\r'),
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ci.RouteError):
+                    ci._swift_package_target_recipe("Tests/WorkerTests/WorkerTests.swift", raw, {})
+        for path, options in (
+            ("Tests/WorkerTests.swift", {}),
+            ("Tests/OtherTests/WorkerTests.swift", {}),
+            ("Tests/WorkerTests/WorkerTests.swift", {"test_target": "OtherTests"}),
+            ("Tests/WorkerTests/WorkerTests.swift", {"scheme": "Example"}),
+        ):
+            with self.subTest(path=path, options=options):
+                with self.assertRaises(ci.RouteError):
+                    ci._swift_package_target_recipe(path, manifest, options)
+
+    def test_swift_package_committed_boundary_and_proposal(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg("swift-package")
+        cfg["adapter_options"] = {"root": "pkg", "test_target": "WorkerTests"}
+        paths = ["pkg/Sources/Worker/Worker.swift", "pkg/Tests/WorkerTests/WorkerTests.swift"]
+        manifest = "pkg/Package.swift"
+        raw = b'// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: "X", targets: [.testTarget(name: "WorkerTests")])'
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        def read(repo, head, path, inventory):
+            if path not in inventory:
+                raise ci.RouteError("TARGET_NOT_REGULAR_HEAD_BLOB")
+            return raw if path == manifest else b"import XCTest\n"
+        with patch.object(ci, "_read_target_blob", side_effect=read) as mocked:
+            p = ci.lightweight_target_preview(cfg, cls, paths + [manifest], Path("."), "b"*40)
+        self.assertEqual(mocked.call_count, 2)
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+        proposal = p["target_proposals"][0]["proposal"]
+        self.assertEqual(proposal["target_scope"], "test-target")
+        self.assertEqual(proposal["argv"], ["swift", "test", "--filter", r"^WorkerTests\."])
+        self.assertEqual(proposal["cwd"], "pkg")
+        self.assertEqual([b["path"] for b in proposal["evidence_blobs"]], [paths[1], manifest])
+        self.assertFalse(proposal["coverage_proven"])
+        self.assertFalse(proposal["runtime_discovery_verified"])
+        self.assertEqual(proposal["execution_authority"], "NONE")
+        for alternate in ("pkg/Package@swift-6.swift", "pkg/Tests/Package.swift",
+                          "pkg/Tests/WorkerTests/Package.swift", "pkg/package.swift",
+                          "PKG/tests/WorkerTests/PACKAGE.swift"):
+            for special in (False, True):
+                with patch.object(ci, "_read_target_blob", side_effect=read):
+                    p = ci.lightweight_target_preview(
+                        cfg, cls, paths + [manifest] + ([] if special else [alternate]),
+                        Path("."), "b"*40, nonregular_paths=[alternate] if special else [])
+                self.assertTrue(all(x["status"] == "SWIFT_PACKAGE_MANIFEST_BOUNDARY_REQUIRES_REVIEW"
+                                    and x["proposal"] is None for x in p["target_proposals"]))
+        with patch.object(ci, "_read_target_blob", side_effect=read):
+            p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40,
+                                               nonregular_paths=[manifest])
+        self.assertTrue(all(x["status"] == "TARGET_NOT_REGULAR_HEAD_BLOB"
+                            and x["proposal"] is None for x in p["target_proposals"]))
+
+    def test_swift_package_cli_committed_tree_and_deferred_gates(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg("swift-package")
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            source = repo / "Sources/Worker/Worker.swift"
+            source.parent.mkdir(parents=True)
+            source.write_text("struct Worker {}\n")
+            candidate = repo / "Tests/WorkerTests/WorkerTests.swift"
+            candidate.parent.mkdir(parents=True)
+            candidate.write_text("import XCTest\nfinal class WorkerTests: XCTestCase {}\n")
+            manifest = repo / "Package.swift"
+            manifest.write_text('// swift-tools-version: 5.9\nimport PackageDescription\n'
+                                'let package = Package(name: "X", targets: ['
+                                '.target(name: "Worker"), .testTarget(name: "WorkerTests", '
+                                'dependencies: ["Worker"])])\n')
+            committed = manifest.read_bytes()
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            source.write_text("struct Worker { let x = 1 }\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            manifest.write_text("not a valid manifest")
+            candidate.write_text("not a valid test file")
+            def invoke(*flags):
+                proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                       "--repo-root", d, "--base", base, "--head", head, *flags],
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+            report = invoke()
+            row = report["target_proposals"][0]
+            self.assertEqual(row["status"], "STATIC_RECIPE_PROPOSED")
+            self.assertEqual(row["proposal"]["target_scope"], "test-target")
+            import hashlib
+            self.assertEqual(row["proposal"]["evidence_blobs"][1]["sha256"],
+                             hashlib.sha256(committed).hexdigest())
+            self.assertFalse(report["execution_allowed"])
+            self.assertEqual(report["test_status"], "NOT_RUN")
+            for flags, status in ((["--source-trust", "fork"], "FORK_TARGET_REVIEW_REQUIRED"),
+                                  (["--stage", "draft"], "DEFERRED")):
+                row = invoke(*flags)["target_proposals"][0]
+                self.assertEqual(row["status"], status)
+                self.assertIsNone(row["proposal"])
+
     def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
         for adapter, path, inventory, status in (
-            ("swift-package", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
             ("swift-xcode", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
             ("shell", "src/worker.sh", ["tests/test_worker.sh"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
             ("python-pytest", "src/worker.py", ["tests/test_worker.py", "other/tests/test_worker.py"], "AMBIGUOUS_TEST_CANDIDATES"),
