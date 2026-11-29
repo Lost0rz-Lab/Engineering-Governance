@@ -1,6 +1,7 @@
 """Portable CI router tests: Swift, Node, Python, source identity and runner scope."""
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
