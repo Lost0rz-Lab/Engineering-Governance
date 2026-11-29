@@ -1369,11 +1369,17 @@ def lightweight_test_candidates(config, classification, inventory):
             return stem
         if adapter == "python-unittest":
             return stem.removeprefix("test_") if stem.startswith("test_") else stem.removeprefix("test")
+        # Strip exactly one test-name marker. Stacked stripping may erase
+        # part of the actual source name (WindowTestTests -> WindowTest).
         if adapter == "node":
-            return stem.removesuffix(".test").removesuffix(".spec").removeprefix("test-")
+            if stem.endswith(".test"):
+                return stem.removesuffix(".test")
+            if stem.endswith(".spec"):
+                return stem.removesuffix(".spec")
+            return stem.removeprefix("test-")
         if adapter.startswith("swift-"):
-            return stem.removesuffix("Tests").removesuffix("Test")
-        return stem.removeprefix("test_").removesuffix("_test")
+            return stem.removesuffix("Tests") if stem.endswith("Tests") else stem.removesuffix("Test")
+        return stem.removeprefix("test_") if stem.startswith("test_") else stem.removesuffix("_test")
     available = sorted(set(inventory))
     if any(not safe_path(path) for path in available):
         raise RouteError("INVALID_CANDIDATE_INVENTORY")

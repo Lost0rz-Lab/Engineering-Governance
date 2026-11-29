@@ -2683,6 +2683,7 @@ class FilterFusionAuditTests(unittest.TestCase):
             ("python-unittest", "src/Worker.py", "tests/testWorker.py"),
             ("shell", "src/worker.sh", "test_worker.sh"),
             ("swift-xcode", "Sources/WindowTest.swift", "Tests/WindowTestTests.swift"),
+            ("node", "src/test-worker.ts", "tests/test-worker.test.ts"),
         ):
             with self.subTest(adapter=adapter, test=test):
                 cfg = helper.cfg(adapter)
