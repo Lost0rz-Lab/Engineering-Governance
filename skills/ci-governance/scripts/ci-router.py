@@ -31,6 +31,7 @@ LINE_EVIDENCE_INPUT = "EG_CI_LINE_EVIDENCE_INPUT_V1"
 LINE_AUDIT_PREVIEW = "EG_CI_LINE_AUDIT_PREVIEW_V1"
 REDUNDANCY_AUDIT_PREVIEW = "EG_CI_REDUNDANCY_AUDIT_PREVIEW_V1"
 ACCEPTED_V2_PLAN = "EG_CI_ACCEPTED_PLAN_V2"
+ACCEPTED_V2_RUN = "EG_CI_ACCEPTED_RUN_V2"
 REDUNDANCY_WORK_LIMIT = 2000000
 LINE_PATH_LIMIT = 64
 LINE_FILE_LIMIT = 10000
@@ -3948,9 +3949,108 @@ def run_accepted_v2_plan(args):
     return accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
 
 
+def _verify_accepted_checkout(repo, plan):
+    """Conservative Git boundary for the initial committed local executor.
+
+    This is not a sandbox or cryptographic worktree attestation. The host
+    must supply an isolated checkout, trusted Git config, runtime and router.
+    """
+    root = Path(git(repo, "rev-parse", "--show-toplevel").decode("utf-8").strip()).resolve()
+    if root != repo.resolve():
+        raise RouteError("ACCEPTED_RUN_REQUIRES_REPO_ROOT")
+    if git(repo, "rev-parse", "HEAD").decode().strip() != plan["head"]:
+        raise RouteError("ACCEPTED_RUN_CHECKOUT_HEAD_MISMATCH")
+    if git(repo, "rev-parse", "--verify", plan["accepted_ref"] + "^{commit}").decode().strip() != plan["base"]:
+        raise RouteError("ACCEPTED_RUN_BASE_MOVED")
+    # Reject hidden index flags rather than letting status omit those files.
+    flags = git(repo, "ls-files", "-v", "-z")
+    if any(not entry.startswith(b"H ") for entry in flags.split(b"\0") if entry):
+        raise RouteError("ACCEPTED_RUN_UNSUPPORTED_INDEX_FLAGS")
+    _, special = tracked_entries(repo, plan["head"])
+    if special:
+        raise RouteError("ACCEPTED_RUN_NONREGULAR_TREE")
+    if git(repo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "-z",
+           "--untracked-files=all", "--ignored", "--ignore-submodules=none"):
+        raise RouteError("ACCEPTED_RUN_WORKTREE_NOT_CLEAN")
+    return root
+
+
+def run_accepted_v2(args):
+    """Explicit, sequential local execution using the existing lane runner.
+
+    The reviewed digest is a consistency check, not authorization from a
+    remote service. Runner labels are host declarations, not attestations.
+    """
+    if not args.head or not re.fullmatch(r"[0-9a-f]{64}", args.expect_plan_sha256 or ""):
+        raise RouteError("ACCEPTED_RUN_REQUIRES_HEAD_AND_PLAN_DIGEST")
+    labels = args.runner_label
+    if (not labels or len(labels) > 8 or len(set(labels)) != len(labels)
+            or any(not re.fullmatch(r"[\w.:-]{1,90}", label) for label in labels)):
+        raise RouteError("ACCEPTED_RUN_INVALID_RUNNER_LABELS")
+    plan = run_accepted_v2_plan(args)
+    if plan["plan_sha256"] != args.expect_plan_sha256:
+        raise RouteError("ACCEPTED_RUN_PLAN_DIGEST_MISMATCH")
+    if plan["plan_status"] == "BLOCKED_REVIEW":
+        raise RouteError("ACCEPTED_RUN_PLAN_BLOCKED")
+    root = _verify_accepted_checkout(args.repo_root, plan)
+    lanes = plan["lane_specs"]
+    for lane in lanes:
+        if set(lane["runner"]) != set(labels):
+            raise RouteError("ACCEPTED_RUN_RUNNER_LABEL_MISMATCH")
+        cwd = (root / lane["cwd"]).resolve()
+        if not cwd.is_relative_to(root) or not cwd.is_dir():
+            raise RouteError("ACCEPTED_RUN_INVALID_CWD")
+    rows = []
+    stopped = None
+    workspace_verified = True
+    io_lock = threading.Lock()
+    for idx, lane in enumerate(lanes, start=1):
+        row = {"id": lane["id"], "tier": lane["tier"], "status": "NOT_RUN",
+               "command_exit_code": None, "duration_ms": None}
+        rows.append(row)
+        if stopped:
+            row["diagnostic"] = "EARLIER_LANE_OR_CHECKOUT_FAILED"
+            continue
+        try:
+            _verify_accepted_checkout(root, plan)
+        except RouteError as exc:
+            stopped = str(exc)
+            workspace_verified = False
+            row["diagnostic"] = stopped
+            continue
+        outcome = _run_single_lane(idx, len(lanes), lane, root, capture_output=False, io_lock=io_lock)
+        row.update(status="COMMAND_SEQUENCE_EXIT_ZERO" if outcome["exit_code"] == 0 else outcome["outcome"],
+                   command_exit_code=outcome["exit_code"], duration_ms=outcome["duration_ms"])
+        if outcome["exit_code"]:
+            stopped = "LANE_COMMAND_FAILED"
+        try:
+            _verify_accepted_checkout(root, plan)
+        except RouteError as exc:
+            workspace_verified = False
+            row["checkout_diagnostic"] = str(exc)
+            stopped = str(exc)
+    result = {"contract": ACCEPTED_V2_RUN, "catalog_contract": PREVIEW_CONTRACT,
+              "mode": plan["mode"], "stage": plan["stage"], "base": plan["base"],
+              "head": plan["head"], "config_ref": plan["config_ref"],
+              "config_sha256": plan["config_sha256"], "plan_sha256": plan["plan_sha256"],
+              "accepted_ref": plan["accepted_ref"], "runner_labels": sorted(labels),
+              "runner_identity_verified": False, "host_ref_provenance_verified": False,
+              "checkout_git_boundary_checks_passed": workspace_verified,
+              "selected_lane_ids": plan["selected_lane_ids"], "retained_lane_ids": plan["retained_lane_ids"],
+              "pruned_lane_ids": [], "lane_receipts": rows, "stop_reason": stopped,
+              "command_status": ("INCOMPLETE_OR_FAILED" if stopped else
+                                 "ALL_SELECTED_COMMANDS_EXIT_ZERO" if rows else "NO_SELECTED_LANES"),
+              "evidence_origin": "LOCAL_ROUTER_COMMAND_RECEIPTS",
+              "test_report_collected": False, "runtime_coverage": "UNVERIFIED",
+              "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
+              "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
+              "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    return result, 1 if stopped else 0
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan", "accepted-run"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -3971,9 +4071,13 @@ def main():
     p.add_argument("--preview-lane", default="")
     p.add_argument("--output", type=Path)
     p.add_argument("--github-output", type=Path)
+    p.add_argument("--expect-plan-sha256", default="")
+    p.add_argument("--runner-label", action="append", default=[])
     args = p.parse_args()
     exit_code = 0
     try:
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label):
+            raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
         if args.mode not in ("domain-plan", "lightweight-plan", "lightweight-targets") and (args.preview_scope or args.preview_domain or args.preview_lane):
@@ -3992,6 +4096,8 @@ def main():
                                                 redundancy_audit=args.mode == "redundancy-audit")
         elif args.mode == "accepted-plan":
             result = run_accepted_v2_plan(args)
+        elif args.mode == "accepted-run":
+            result, exit_code = run_accepted_v2(args)
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
