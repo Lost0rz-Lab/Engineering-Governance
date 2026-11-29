@@ -310,17 +310,124 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_completed_self_shadow_probe_is_not_implicitly_invoked(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
-        self.assertNotIn("\n  self-shadow:", workflow)
-        self.assertNotIn("feat/eg-ci06c-", workflow)
-        v1, pilot = workflow.split("\n  ci08-shadow:\n", 1)
+        for marker in ("\n  self-shadow:", "\n  ci08-shadow:", "feat/eg-ci06c-", "feat/eg-ci08c-", "feat/eg-ci08d2-"):
+            self.assertNotIn(marker, workflow)
+        select, rest = workflow.split("\n  select-engine:\n", 1)[1].split("\n  contracts:\n", 1)
+        v1, rest = rest.split("\n  v2-candidate:\n", 1)
+        v2, result = rest.split("\n  ready-result:\n", 1)
+        self.assertIn("vars.EG_SELF_READY_ENGINE != ''", select)
+        self.assertIn("choose_v1 control_change", select)
+        self.assertIn("choose_v1 accepted_control_pin_update_required", select)
+        self.assertIn('git rev-list --parents -n 1 HEAD', select)
+        self.assertIn("PIN: e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3", select)
         self.assertIn("name: Python governance contracts", v1)
+        self.assertIn("needs.select-engine.outputs.engine == 'v1'", v1)
+        self.assertIn("github.event_name == 'workflow_dispatch'", v1)
         self.assertNotIn("ci-v2-shadow.yml@", v1)
-        self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("if:")],
-                         ["if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && (github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-full-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-empty-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-negative-20261129')"])
-        self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("uses:")],
-                         ["uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3"])
-        self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", pilot)
-        self.assertNotIn("secrets:", pilot)
+        self.assertIn("needs.select-engine.outputs.engine == 'v2'", v2)
+        self.assertIn("uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3", v2)
+        self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", v2)
+        self.assertNotIn("secrets:", v2)
+        self.assertIn("needs: [select-engine, contracts, v2-candidate]", result)
+        self.assertIn("if: always() && github.event_name == 'pull_request'", result)
+
+    def test_ready_engine_selector_uses_committed_identity_and_control_diff(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        block = workflow.split("\n  select-engine:\n", 1)[1].split("\n  contracts:\n", 1)[0]
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        cases = (
+            ("ordinary", "README.md", False, {}, "v2"),
+            ("control", ".github/ci-capabilities.json", False, {}, "v1"),
+            ("host", "skills/ci-governance/scripts/ci-host-shadow.py", False, {}, "v1"),
+            ("workflow", ".github/workflows/governance-contract-checks.yml", False, {}, "v1"),
+            ("accepted_drift", "README.md", True, {}, "v1"),
+            ("fork", "README.md", False, {"HEAD_REPO": "fork/project"}, "v1"),
+            ("other_base", "README.md", False, {"BASE_REF": "feature"}, "v1"),
+            ("bad_setting", "README.md", False, {"REQUESTED": "invalid"}, None),
+            ("wrong_head", "README.md", False, {"HEAD": "0"*40}, None),
+            ("wrong_pin", "README.md", False, {"PIN": "0"*40}, None),
+        )
+        for label, path, drift, overrides, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = root / "project"
+                project.mkdir()
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args],
+                                                   stderr=subprocess.STDOUT, text=True).strip()
+                def write(name, value):
+                    file = project / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(value, encoding="utf-8")
+                git("init", "-q", "-b", "main")
+                git("config", "user.name", "test")
+                git("config", "user.email", "test@example.invalid")
+                git("config", "commit.gpgsign", "false")
+                write("README.md", "base\n")
+                write("skills/ci-governance/scripts/ci-router.py", "base\n")
+                git("add", ".")
+                git("commit", "-qm", "pin")
+                pin = git("rev-parse", "HEAD")
+                if drift:
+                    write("skills/ci-governance/scripts/ci-router.py", "accepted drift\n")
+                    git("add", ".")
+                    git("commit", "-qm", "accepted control drift")
+                base = git("rev-parse", "HEAD")
+                git("update-ref", "refs/remotes/origin/main", base)
+                git("checkout", "-qb", "candidate")
+                write(path, "candidate\n")
+                git("add", ".")
+                git("commit", "-qm", "candidate")
+                head = git("rev-parse", "HEAD")
+                git("checkout", "-q", "main")
+                git("merge", "--no-ff", "-m", "tested merge", "candidate")
+                output = root / "output"
+                env = dict(os.environ, REQUESTED="v2", BASE=base, HEAD=head,
+                           HEAD_REPO="example/project", BASE_REPO="example/project", BASE_REF="main",
+                           DEFAULT_BRANCH="main", PIN=pin, GITHUB_SHA=git("rev-parse", "HEAD"),
+                           GITHUB_REPOSITORY="example/project", GITHUB_OUTPUT=str(output))
+                env.update(overrides)
+                proc = subprocess.run(["bash", "-c", script], cwd=project, env=env,
+                                      capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(output.read_text().splitlines(), ["engine=" + expected])
+
+    def test_ready_engine_result_rejects_skip_failure_and_ambiguous_execution(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        block = workflow.split("\n  ready-result:\n", 1)[1].split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in block.splitlines())
+        cases = [
+            ("", "skipped", "", "success", "skipped", 0, "READY_ENGINE_V1"),
+            ("v1", "skipped", "", "success", "skipped", 0, "READY_ENGINE_V1"),
+            ("v2", "success", "v1", "success", "skipped", 0, "READY_ENGINE_V1_EXPLICIT_SCOPE"),
+            ("v2", "success", "v2", "skipped", "success", 0, "READY_ENGINE_V2"),
+            ("v2", "success", "v2", "success", "failure", 1, ""),
+            ("v2", "success", "v2", "skipped", "failure", 1, ""),
+            ("v2", "success", "v2", "skipped", "skipped", 1, ""),
+            ("v2", "success", "v2", "success", "success", 1, ""),
+            ("v2", "success", "v1", "failure", "skipped", 1, ""),
+            ("v2", "failure", "", "success", "skipped", 2, ""),
+            ("v2", "cancelled", "", "skipped", "skipped", 2, ""),
+            ("v2", "skipped", "", "success", "skipped", 2, ""),
+            ("v2", "success", "", "skipped", "skipped", 2, ""),
+            ("", "skipped", "", "failure", "skipped", 1, ""),
+            ("invalid", "success", "v1", "success", "skipped", 2, ""),
+        ]
+        for requested, selection, engine, v1, v2, rc, marker in cases:
+            with self.subTest(requested=requested, selection=selection, engine=engine, v1=v1, v2=v2):
+                env = dict(os.environ, REQUESTED=requested, SELECT_RESULT=selection, ENGINE=engine,
+                           V1_RESULT=v1, V2_RESULT=v2)
+                proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                if marker:
+                    self.assertIn(marker, proc.stdout)
+                else:
+                    self.assertNotIn("READY_ENGINE_V1\n", proc.stdout)
+                    self.assertNotIn("READY_ENGINE_V2\n", proc.stdout)
 
     def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
         workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
