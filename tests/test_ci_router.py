@@ -5296,6 +5296,7 @@ class PythonReportAdapterTests(unittest.TestCase):
             self.assertFalse(report.exists())
             git("checkout", "--detach", accepted)
             git("rm", "examples/one.json")
+            examples.mkdir(exist_ok=True)
             (examples / "two.json").write_text("{}")
             git("add", "examples/two.json")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
