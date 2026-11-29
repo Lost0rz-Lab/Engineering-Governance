@@ -1585,7 +1585,12 @@ def _swift_package_target_recipe(relative, manifest_raw, options):
             or options.get("test_target", target) != target):
         raise RouteError("SWIFT_PACKAGE_TARGET_OPTIONS_MISMATCH")
     try:
-        lines = manifest_raw.decode("utf-8").splitlines()
+        manifest = manifest_raw.decode("ascii").replace("\r\n", "\n")
+        # Do not reinterpret non-Swift line separators as a new declaration
+        # outside a line comment. Restrict this static grammar to ASCII.
+        if any(ord(ch) < 32 and ch not in "\n\t" or ord(ch) == 127 for ch in manifest):
+            raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED")
+        lines = manifest.split("\n")
     except UnicodeError as exc:
         raise RouteError("SWIFT_PACKAGE_MANIFEST_UNVERIFIED") from exc
     if not lines or not re.fullmatch(r"//\s*swift-tools-version:\s*[0-9]+\.[0-9]+(?:\.[0-9]+)?\s*", lines[0]):
@@ -1732,6 +1737,12 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
     cache = {}
     blob_cache = {}
     deferred = stage in ("draft", "none")
+    swift_manifest_paths = {}
+    if adapter == "swift-package":
+        for entry in all_paths:
+            parent, _, name = entry.rpartition("/")
+            if re.fullmatch(r"package(?:@swift-[^/]+)?\.swift", name, re.I):
+                swift_manifest_paths.setdefault(parent.casefold(), []).append(entry)
 
     def read_blob(path):
         if path not in blob_cache:
@@ -1768,22 +1779,22 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             parent_dirs = {prefix.rstrip("/")}
             pieces = relative.split("/")[:-1]
             parent_dirs.update((prefix + "/".join(pieces[:i])) for i in range(1, len(pieces) + 1))
-            for entry in all_paths:
-                parent, _, name = entry.rpartition("/")
-                if (parent in parent_dirs and re.fullmatch(r"package(?:@swift-[^/]+)?\.swift", name, re.I)
-                        and entry != manifest):
-                    raise RouteError("SWIFT_PACKAGE_MANIFEST_BOUNDARY_REQUIRES_REVIEW")
+            if any(entry != manifest for parent in parent_dirs
+                   for entry in swift_manifest_paths.get(parent.casefold(), [])):
+                raise RouteError("SWIFT_PACKAGE_MANIFEST_BOUNDARY_REQUIRES_REVIEW")
             manifest_raw = read_blob(manifest)
             recipe, argv, declarations = _swift_package_target_recipe(
                 relative, manifest_raw, config.get("adapter_options", {}))
             blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
         else:
             recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, all_paths, root)
-        return {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
-                "target_scope": "test-target" if adapter == "swift-package" else "test-file",
-                "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
-                "declarations": declarations, "runtime_discovery_verified": False,
-                "execution_authority": "NONE", "coverage_proven": False}
+        proposal = {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
+                    "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
+                    "declarations": declarations, "runtime_discovery_verified": False,
+                    "execution_authority": "NONE", "coverage_proven": False}
+        if adapter == "swift-package":
+            proposal["target_scope"] = "test-target"
+        return proposal
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
                   "status": candidate["status"], "proposal": None}
