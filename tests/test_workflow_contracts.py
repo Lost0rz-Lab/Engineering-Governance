@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
@@ -297,12 +298,136 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("pull_request_target:", workflow)
         self.assertNotIn("workflow_call:", workflow)
         self.assertNotIn("EG Ready verification", workflow)
-        self.assertIn("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)", workflow)
-        self.assertIn("runs-on: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
-        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("expected_sha:", workflow)
+        self.assertIn("runs-on: ubuntu-latest", workflow)
+        self.assertIn("needs: authorize", workflow)
+        self.assertIn("needs.authorize.result == 'success'", workflow)
+        self.assertIn("needs.authorize.outputs.authorized_sha == github.sha", workflow)
+        self.assertIn("inputs.expected_sha == github.sha", workflow)
+        self.assertIn("github.workflow_sha == github.sha", workflow)
+        self.assertIn("github.repository_id == '1407289329'", workflow)
+        self.assertIn("github.workflow_ref == 'Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-macos-pilot.yml@refs/heads/main'", workflow)
+        self.assertIn("github.actor == 'Lost0rz'", workflow)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"', workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("github.run_attempt == 1", workflow)
+        self.assertIn("github.actor_id == '123608299'", workflow)
+        self.assertIn("github.triggering_actor == 'Lost0rz'", workflow)
+        self.assertIn("group: CI-Trusted", workflow)
+        self.assertIn("labels: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
+        self.assertIn("ref: ${{ needs.authorize.outputs.authorized_sha }}", workflow)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("python3 -I -B scripts/ci-runner-trust.py", workflow)
         self.assertIn("pytest==9.0.2", workflow)
         self.assertIn("ci-macos-host-probe.py", workflow)
         self.assertIn("MERGE_READINESS_UNVERIFIED", workflow)
+
+    def test_macos_runner_trust_requires_owner_and_exact_first_dispatch(self):
+        from copy import deepcopy
+        spec = importlib.util.spec_from_file_location(
+            "eg_runner_trust", ROOT / "scripts/ci-runner-trust.py")
+        trust = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trust)
+        sha = "a" * 40
+        env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_REPOSITORY": trust.REPO,
+            "GITHUB_REPOSITORY_ID": trust.REPO_ID,
+            "GITHUB_REF": trust.REF,
+            "GITHUB_WORKFLOW_REF": trust.WORKFLOW_REF,
+            "GITHUB_ACTOR": trust.OWNER,
+            "GITHUB_ACTOR_ID": trust.OWNER_ID,
+            "GITHUB_TRIGGERING_ACTOR": trust.OWNER,
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": sha,
+            "GITHUB_WORKFLOW_SHA": sha,
+        }
+        event = {
+            "repository": {"full_name": trust.REPO, "id": int(trust.REPO_ID),
+                           "default_branch": "main"},
+            "sender": {"login": trust.OWNER, "id": int(trust.OWNER_ID)},
+            "ref": "main",
+            "inputs": {"expected_sha": sha},
+        }
+        self.assertEqual(trust.authorize(env, event), sha)
+        full_ref = deepcopy(event)
+        full_ref["ref"] = "refs/heads/main"
+        self.assertEqual(trust.authorize(env, full_ref), sha)
+        for key in env:
+            with self.subTest(missing=key):
+                altered = dict(env)
+                del altered[key]
+                with self.assertRaises(ValueError):
+                    trust.authorize(altered, event)
+        for key, value in (
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_NAME", "pull_request_target"),
+            ("GITHUB_EVENT_NAME", "workflow_call"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REPOSITORY", "fork/Engineering-Governance"),
+            ("GITHUB_REPOSITORY_ID", "1"),
+            ("GITHUB_REF", "refs/heads/candidate"),
+            ("GITHUB_WORKFLOW_REF", trust.REPO + "/.github/workflows/other.yml@refs/heads/main"),
+            ("GITHUB_ACTOR", "contributor"),
+            ("GITHUB_ACTOR_ID", "1"),
+            ("GITHUB_TRIGGERING_ACTOR", "contributor"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("GITHUB_SHA", "main"),
+            ("GITHUB_WORKFLOW_SHA", "b" * 40),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(ValueError):
+                    trust.authorize(dict(env, **{key: value}), event)
+        for key, value in (
+            ("repository", dict(event["repository"], id=1)),
+            ("repository", dict(event["repository"], default_branch="candidate")),
+            ("sender", dict(event["sender"], id=1)),
+            ("sender", dict(event["sender"], login="contributor")),
+            ("ref", "refs/heads/candidate"),
+            ("inputs", {}),
+            ("inputs", {"expected_sha": "b" * 40}),
+            ("inputs", {"expected_sha": "main"}),
+            ("inputs", None),
+        ):
+            with self.subTest(event_key=key, value=value):
+                with self.assertRaises(ValueError):
+                    trust.authorize(env, dict(event, **{key: value}))
+
+    def test_macos_runner_trust_cli_only_emits_authorized_sha(self):
+        script = ROOT / "scripts/ci-runner-trust.py"
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as d:
+            event_path = Path(d) / "event.json"
+            output = Path(d) / "output"
+            env = dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_REPOSITORY="Lost0rz-Lab/Engineering-Governance",
+                       GITHUB_REPOSITORY_ID="1407289329", GITHUB_REF="refs/heads/main",
+                       GITHUB_WORKFLOW_REF="Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-macos-pilot.yml@refs/heads/main",
+                       GITHUB_ACTOR="Lost0rz", GITHUB_ACTOR_ID="123608299",
+                       GITHUB_TRIGGERING_ACTOR="Lost0rz", GITHUB_RUN_ATTEMPT="1",
+                       GITHUB_SHA=sha, GITHUB_WORKFLOW_SHA=sha,
+                       GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
+            event = {
+                "repository": {"full_name": env["GITHUB_REPOSITORY"],
+                               "id": 1407289329, "default_branch": "main"},
+                "sender": {"login": "Lost0rz", "id": 123608299},
+                "ref": "main", "inputs": {"expected_sha": sha},
+            }
+            for payload, accepted in (
+                ("{", False),
+                (json.dumps(dict(event, inputs={"expected_sha": "b" * 40})), False),
+                (json.dumps(event), True),
+            ):
+                with self.subTest(accepted=accepted, payload=payload[:20]):
+                    output.write_text("", encoding="utf-8")
+                    event_path.write_text(payload, encoding="utf-8")
+                    proc = subprocess.run([sys.executable, "-I", "-B", str(script)],
+                                          env=env, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 0 if accepted else 1, proc.stderr)
+                    self.assertEqual(output.read_text(encoding="utf-8"),
+                                     "authorized_sha=" + sha + "\n" if accepted else "")
+                    self.assertIn("EG_RUNNER_TRUST_AUTHORIZED" if accepted else "EG_RUNNER_TRUST_DENIED",
+                                  proc.stdout if accepted else proc.stderr)
 
     def test_v2_shadow_does_not_impersonate_required_ready_check(self):
         workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")

@@ -2,6 +2,11 @@ name: Governance macOS pilot (manual, non-Ready)
 
 on:
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: "Exact reviewed main commit (40 lowercase hex characters)"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -11,16 +16,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  authorize:
+    name: Hosted runner authorization (non-Ready)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      authorized_sha: ${{ steps.trust.outputs.authorized_sha }}
+    steps:
+      - name: Checkout authorization code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Verify original dispatch and exact reviewed SHA
+        id: trust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_WORKFLOW_SHA"
+          python3 -I -B scripts/ci-runner-trust.py
+
   macos-pilot:
     name: macOS real pytest pilot (non-Ready)
-    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: [self-hosted, macOS, ARM64, macmini-shared]
+    needs: authorize
+    if: >-
+      needs.authorize.result == 'success' &&
+      needs.authorize.outputs.authorized_sha == github.sha &&
+      inputs.expected_sha == github.sha &&
+      github.workflow_sha == github.sha &&
+      github.repository_id == '1407289329' &&
+      github.workflow_ref == 'Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-macos-pilot.yml@refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_attempt == 1 &&
+      github.actor_id == '123608299' &&
+      github.actor == 'Lost0rz' &&
+      github.triggering_actor == 'Lost0rz'
+    runs-on:
+      group: CI-Trusted
+      labels: [self-hosted, macOS, ARM64, macmini-shared]
     timeout-minutes: 20
     steps:
       - name: Checkout accepted Governance
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.authorize.outputs.authorized_sha }}
           persist-credentials: false
           path: governance
       - name: Run real macOS host acceptance probe
@@ -28,6 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git -C governance rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
           test "$(uname -s)" = Darwin
           test "$(uname -m)" = arm64
           printf 'MACOS_PILOT_RUNNER=%s\n' "$RUNNER_NAME"
