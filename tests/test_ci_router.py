@@ -3357,10 +3357,163 @@ BuildableName="WorkerTests.xctest" ReferencedContainer="container:Worker.xcodepr
                 self.assertEqual(row["status"], status)
                 self.assertIsNone(row["proposal"])
 
+    @staticmethod
+    def shell_cfg(runner="bash", target="tests/test_worker.sh"):
+        cfg = LightweightFoundationTests.cfg("shell")
+        cfg["tests"] = [{"id": "shell-unit", "tier": "V1", "scope": "module",
+                         "paths": ["src/worker.sh", target], "runner": ["ubuntu-latest"],
+                         "command": [runner, "./" + target], "fork_safe": True}]
+        return cfg
+
+    def test_shell_literal_selected_lane_and_interpreter(self):
+        for runner, target, raw, recipe in (
+            ("bash", "tests/test_worker.sh", b"#!/usr/bin/env bash\nset -eu\n", "shell-script-file"),
+            ("sh", "tests/worker_test.sh", b"#!/bin/sh\n", "shell-script-file"),
+            ("bats", "tests/worker.bats", b"#!/usr/bin/env bats\n", "bats-test-file"),
+        ):
+            cfg = self.shell_cfg(runner, target)
+            selected = [{"id": "shell-unit", "matched_files": ["src/worker.sh", target]}]
+            result = ci._shell_target_recipe(target, raw, cfg, selected, {target}, ".")
+            self.assertEqual(result, (recipe, [runner, "./" + target],
+                                      ["catalog:lane:shell-unit", "interpreter:" + runner], "shell-unit"))
+            for invalid in (b"", b"#!/usr/bin/env -S bash -e\n", b"#!/bin/zsh\n",
+                            b"#!/bin/bash\r\n", b"\x00#!/bin/bash\n"):
+                with self.subTest(runner=runner, invalid=invalid):
+                    with self.assertRaises(ci.RouteError):
+                        ci._shell_target_recipe(target, invalid, cfg, selected, {target}, ".")
+            for overrides in (
+                {"command": [runner, "-c", "true"]},
+                {"command": [runner, "./" + target, "extra"]},
+                {"command": ["env", runner, "./" + target]},
+                {"command": [runner, "./tests"]},
+                {"scope": "full"},
+                {"tier": "V0"},
+                {"cwd": "other"},
+                {"setup": [["true"]]},
+                {"requires": ["setup"]},
+            ):
+                changed = self.shell_cfg(runner, target)
+                changed["tests"][0].update(overrides)
+                with self.assertRaises(ci.RouteError):
+                    ci._shell_target_recipe(target, raw, changed, selected, {target}, ".")
+            with self.assertRaisesRegex(ci.RouteError, "SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED"):
+                ci._shell_target_recipe(target, raw, cfg, [], {target}, ".")
+            with self.assertRaisesRegex(ci.RouteError, "SHELL_TARGET_PATH_AMBIGUOUS"):
+                ci._shell_target_recipe(target, raw, cfg, selected, {target, target.upper()}, ".")
+            cfg["tests"].append(dict(cfg["tests"][0], id="shell-other"))
+            with self.assertRaisesRegex(ci.RouteError, "SHELL_TARGET_LANE_AMBIGUOUS"):
+                ci._shell_target_recipe(target, raw, cfg, selected + [
+                    {"id": "shell-other", "matched_files": [target]}], {target}, ".")
+
+    def test_shell_preview_bats_and_shell_lanes(self):
+        from unittest.mock import patch
+        for runner, target, raw in (("bash", "tests/test_worker.sh", b"#!/bin/bash\n"),
+                                    ("bats", "tests/worker.bats", b"#!/usr/bin/env bats\n")):
+            cfg = self.shell_cfg(runner, target)
+            paths = ["src/worker.sh", target]
+            cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+            with patch.object(ci, "_read_target_blob", return_value=raw) as mocked:
+                p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+            self.assertEqual(mocked.call_count, 1)
+            self.assertEqual(len(p["target_proposals"]), 2)
+            self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+            proposal = p["target_proposals"][0]["proposal"]
+            self.assertEqual(proposal["declared_lane_id"], "shell-unit")
+            self.assertEqual(proposal["target_scope"], "test-file")
+            self.assertEqual(proposal["execution_authority"], "NONE")
+            self.assertFalse(proposal["runtime_discovery_verified"])
+            self.assertFalse(proposal["coverage_proven"])
+            self.assertFalse(p["execution_allowed"])
+            for stage, trust in (("draft", "internal"), ("ready", "fork")):
+                with patch.object(ci, "_read_target_blob") as mocked:
+                    p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40,
+                                                       stage=stage, source_trust=trust)
+                mocked.assert_not_called()
+                self.assertTrue(all(x["proposal"] is None for x in p["target_proposals"]))
+            cfg["tests"][0]["paths"] = [target]
+            with patch.object(ci, "_read_target_blob", return_value=raw):
+                p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+            by_path = {row["path"]: row for row in p["target_proposals"]}
+            self.assertIsNone(by_path["src/worker.sh"]["proposal"])
+            self.assertEqual(by_path[target]["status"], "STATIC_RECIPE_PROPOSED")
+            # Another selected lane cannot authorize a shell proposal for a
+            # changed path that the declaring shell lane did not match.
+            cfg["tests"].append({"id": "other-unit", "tier": "V1", "scope": "module",
+                                 "paths": ["src/worker.sh"], "runner": ["ubuntu-latest"],
+                                 "command": ["true"], "fork_safe": True})
+            with patch.object(ci, "_read_target_blob", return_value=raw):
+                p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+            by_path = {row["path"]: row for row in p["target_proposals"]}
+            self.assertEqual(by_path["src/worker.sh"]["status"], "SHELL_LANE_PATH_NOT_SELECTED")
+            self.assertIsNone(by_path["src/worker.sh"]["proposal"])
+            self.assertEqual(by_path[target]["status"], "STATIC_RECIPE_PROPOSED")
+            with patch.object(ci, "_read_target_blob") as mocked:
+                p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40,
+                                                   nonregular_paths=[target])
+            mocked.assert_not_called()
+            self.assertTrue(all(row["proposal"] is None for row in p["target_proposals"]))
+
+    def test_shell_root_and_explicit_command_semantics(self):
+        cfg = self.shell_cfg()
+        cfg["adapter_options"] = {"root": "pkg"}
+        cfg["tests"][0].update(cwd="pkg", command=["bash", "tests/test_worker.sh"])
+        selected = [{"id": "shell-unit", "matched_files": ["pkg/src/worker.sh"]}]
+        raw = b"#!/bin/bash\n"
+        self.assertEqual(ci._shell_target_recipe("tests/test_worker.sh", raw, cfg, selected,
+                         {"pkg/tests/test_worker.sh"}, "pkg")[1], ["bash", "./tests/test_worker.sh"])
+        cfg["tests"][0]["command"] = ["bash", "test_worker.sh"]
+        with self.assertRaisesRegex(ci.RouteError, "SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED"):
+            ci._shell_target_recipe("test_worker.sh", raw, cfg, selected, {"pkg/test_worker.sh"}, "pkg")
+        cfg["tests"][0]["command"] = ["bash", "./test_worker.sh"]
+        self.assertEqual(ci._shell_target_recipe("test_worker.sh", raw, cfg, selected,
+                         {"pkg/test_worker.sh"}, "pkg")[1], ["bash", "./test_worker.sh"])
+        cfg["adapter_options"]["scheme"] = "unused"
+        with self.assertRaisesRegex(ci.RouteError, "SHELL_ADAPTER_OPTIONS_REQUIRE_REVIEW"):
+            ci._shell_target_recipe("test_worker.sh", raw, cfg, selected, {"pkg/test_worker.sh"}, "pkg")
+
+    def test_shell_cli_reads_committed_file_never_runs_script(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(self.shell_cfg()))
+            source = repo / "src/worker.sh"
+            target = repo / "tests/test_worker.sh"
+            source.parent.mkdir()
+            target.parent.mkdir()
+            source.write_text("#!/bin/bash\nx=1\n")
+            target.write_text("#!/bin/bash\ntouch EXECUTED\n")
+            committed = target.read_bytes()
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            source.write_text("#!/bin/bash\nx=2\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            target.write_text("invalid local script")
+            proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                   "--repo-root", d, "--base", base, "--head", head],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            row = p["target_proposals"][0]
+            self.assertEqual(row["status"], "STATIC_RECIPE_PROPOSED")
+            self.assertEqual(row["proposal"]["head"], head)
+            self.assertEqual(row["proposal"]["evidence_blobs"][0]["sha256"],
+                             hashlib.sha256(committed).hexdigest())
+            self.assertFalse(p["execution_allowed"])
+            self.assertEqual(p["test_status"], "NOT_RUN")
+            self.assertFalse((repo / "EXECUTED").exists())
+
     def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
         for adapter, path, inventory, status in (
             ("swift-xcode", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "XCODE_EXPLICIT_PROJECT_SCHEME_TARGET_REQUIRED"),
-            ("shell", "src/worker.sh", ["tests/test_worker.sh"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
+            ("shell", "src/worker.sh", ["tests/test_worker.sh"], "SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED"),
             ("python-pytest", "src/worker.py", ["tests/test_worker.py", "other/tests/test_worker.py"], "AMBIGUOUS_TEST_CANDIDATES"),
         ):
             cfg = LightweightFoundationTests.cfg(adapter)

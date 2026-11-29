@@ -1344,7 +1344,7 @@ def lightweight_test_candidates(config, classification, inventory):
         "python-pytest": (".py",), "python-unittest": (".py",),
         "node": (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"),
         "swift-package": (".swift",), "swift-xcode": (".swift",),
-        "shell": (".sh",),
+        "shell": (".sh", ".bats"),
     }[adapter]
     def inside(path):
         return root == "." or path.startswith(root + "/")
@@ -1363,6 +1363,8 @@ def lightweight_test_candidates(config, classification, inventory):
                     or stem.startswith("test-"))
         if adapter.startswith("swift-"):
             return stem.endswith(("Tests", "Test"))
+        if adapter == "shell" and name.endswith(".bats"):
+            return any(part in ("test", "tests", "selftests") for part in path.split("/")[:-1])
         return stem.startswith("test_") or stem.endswith("_test")
     def key(path, *, is_test=False):
         stem = Path(path).stem
@@ -2065,6 +2067,59 @@ def _xcode_static_target(project_raw, scheme_raw, identity):
     return members, target_id, configuration
 
 
+def _shell_target_recipe(relative, raw, config, selected, all_paths, root):
+    """A literal selected single-file lane is required for shell proposals.
+
+    A shebang is interpreter evidence, not proof of assertions or safe code.
+    Never interpret shell source or Bats declarations, or forward arbitrary
+    lane commands, wrappers, setup steps, or flags.
+    """
+    if set(config.get("adapter_options", {})) - {"root"}:
+        raise RouteError("SHELL_ADAPTER_OPTIONS_REQUIRE_REVIEW")
+    if relative.endswith(".bats"):
+        interpreters = {"bats": (b"#!/usr/bin/env bats", b"#!/usr/bin/bats", b"#!/bin/bats")}
+    elif relative.endswith(".sh"):
+        interpreters = {
+            "bash": (b"#!/usr/bin/env bash", b"#!/bin/bash", b"#!/usr/bin/bash"),
+            "sh": (b"#!/usr/bin/env sh", b"#!/bin/sh", b"#!/usr/bin/sh"),
+        }
+    else:
+        raise RouteError("SHELL_TEST_EXTENSION_UNVERIFIED")
+    path = relative if root == "." else root + "/" + relative
+    if any(other != path and other.casefold() == path.casefold() for other in all_paths):
+        raise RouteError("SHELL_TARGET_PATH_AMBIGUOUS")
+    # Require an explicit matching lane rather than guessing execution
+    # authority from a filename or arbitrary source text.
+    selected_ids = {item["id"] for item in selected if item["matched_files"]}
+    matching = []
+    for lane in config.get("tests", []):
+        if (lane["id"] not in selected_ids or lane["scope"] not in ("focused", "module", "affected")
+                or lane["tier"] == "V0" or lane.get("cwd", ".") != root
+                or lane.get("setup") or lane.get("requires")):
+            continue
+        for runner in interpreters:
+            # A bare basename can be resolved via PATH by some interpreters.
+            # Accept it only with an explicit directory component.
+            allowed = [[runner, "./" + relative]]
+            if "/" in relative:
+                allowed.append([runner, relative])
+            if lane["command"] in allowed:
+                matching.append((lane["id"], runner))
+    if not matching:
+        raise RouteError("SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED")
+    if len(matching) != 1:
+        raise RouteError("SHELL_TARGET_LANE_AMBIGUOUS")
+    lane_id, runner = matching[0]
+    if b"\x00" in raw or raw.startswith(b"\xef\xbb\xbf"):
+        raise RouteError("SHELL_TEST_SOURCE_UNVERIFIED")
+    first = raw.partition(b"\n")[0]
+    if first not in interpreters[runner]:
+        raise RouteError("SHELL_INTERPRETER_UNVERIFIED")
+    return ("bats-test-file" if runner == "bats" else "shell-script-file",
+            [runner, "./" + relative], ["catalog:lane:" + lane_id,
+                                        "interpreter:" + runner], lane_id)
+
+
 def lightweight_target_preview(config, classification, inventory, repo, head, *,
                                nonregular_paths=(), stage="ready", source_trust="internal"):
     """Static target/argv proposals only; no test collection, no execution authority."""
@@ -2137,6 +2192,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         raw = read_blob(path)
         blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
         framework_scope = None
+        shell_lane_id = None
         if adapter == "node":
             # Do not let an outer package's glob claim an inner package's tests.
             parts = relative.split("/")[:-1]
@@ -2181,6 +2237,9 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             declarations = ["shared-scheme:" + scheme, "PBXNativeTarget:" + target_id,
                             "PBXSourcesBuildPhase:" + relative]
             blobs.extend(graph_blobs)
+        elif adapter == "shell":
+            recipe, argv, declarations, shell_lane_id = _shell_target_recipe(
+                relative, raw, config, plan["selected"], all_paths, root)
         else:
             recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, all_paths, root)
         proposal = {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
@@ -2194,6 +2253,10 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         if framework_scope:
             proposal["target_scope"] = framework_scope
             proposal["runtime_parameters_required"] = ["installed_framework", "effective_config", "discovery"]
+        if shell_lane_id:
+            proposal["target_scope"] = "test-file"
+            proposal["declared_lane_id"] = shell_lane_id
+            proposal["runtime_parameters_required"] = ["interpreter", "runner", "environment"]
         return proposal
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
@@ -2205,8 +2268,12 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         if candidate["status"] not in ("CONVENTION_CANDIDATE", "CHANGED_TEST_CANDIDATE"):
             continue
         path = candidate["candidate_files"][0]
-        if adapter not in ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode"):
+        if adapter not in ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode", "shell"):
             record["status"] = "FRAMEWORK_TARGET_VALIDATION_REQUIRED"
+            continue
+        if adapter == "shell" and not any(
+                candidate["path"] in selected["matched_files"] for selected in plan["selected"]):
+            record["status"] = "SHELL_EXPLICIT_SINGLE_FILE_LANE_REQUIRED"
             continue
         if path not in cache:
             if len(cache) >= TARGET_COUNT_LIMIT:
@@ -2217,6 +2284,10 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             except RouteError as exc:
                 cache[path] = (str(exc), None)
         record["status"], record["proposal"] = cache[path]
+        if adapter == "shell" and record["proposal"] is not None and not any(
+                selected["id"] == record["proposal"]["declared_lane_id"]
+                and candidate["path"] in selected["matched_files"] for selected in plan["selected"]):
+            record["status"], record["proposal"] = "SHELL_LANE_PATH_NOT_SELECTED", None
     plan.update(contract=LIGHTWEIGHT_TARGET_PREVIEW, target_proposals=targets,
                 execution_authority="NONE", execution_allowed=False, test_status="NOT_RUN",
                 review_required=True)
