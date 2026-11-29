@@ -4496,7 +4496,8 @@ class AcceptedPlanTests(unittest.TestCase):
 
 
 class AcceptedRunTests(unittest.TestCase):
-    def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False):
+    def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False,
+                alternate_catalog=False):
         def git(*args):
             return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
         root.mkdir()
@@ -4560,6 +4561,8 @@ class AcceptedRunTests(unittest.TestCase):
             cfg["tests"][1]["command"] = ["python3", "scripts/ci-python-junit.py", "pytest",
                                            "--reject-xpass", "tests/test_probe.py"]
         (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+        if alternate_catalog:
+            (root / ".github/ci-capabilities-v2.preview.json").write_text(json.dumps(cfg))
         if behavior in ("junit-policy", "junit-policy-missing", "junit-policy-gate"):
             (root / ".github/ci-skip-policy.json").write_text(json.dumps({
                 "contract": "EG_SKIP_POLICY_V1", "lane_id": "unit", "rules": [
@@ -5001,6 +5004,7 @@ class AcceptedRunTests(unittest.TestCase):
             _, _, _, plan, _ = self.fixture(root, behavior="junit-pass")
             args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
                                    base=plan["base"], head=plan["head"], stage="ready",
+                                   config_path=".github/ci-capabilities.json",
                                    allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
                                    policy_condition=[], execute=False, expect_plan_sha256="",
                                    expect_pilot_sha256="")
@@ -5035,6 +5039,47 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(result["merge_readiness"], "UNVERIFIED")
                 with self.assertRaisesRegex(host.HostError, "LABEL_MISMATCH"):
                     host.run_pilot(args, root, ROOT, {"runner_labels": ["other"]}, env)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX host pilot fixture")
+    def test_macos_pilot_explicit_alternate_accepted_catalog_binding(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        host_spec = importlib.util.spec_from_file_location("eg_mac_host_alt", SCRIPT.with_name("ci-host-macos.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            _, _, _, legacy_plan, _ = self.fixture(root, behavior="junit-pass", alternate_catalog=True)
+            args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
+                                   base=legacy_plan["base"], head=legacy_plan["head"], stage="ready",
+                                   config_path=".github/ci-capabilities-v2.preview.json",
+                                   allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
+                                   policy_condition=[], execute=False, expect_plan_sha256="",
+                                   expect_pilot_sha256="")
+            runtime = {"runner_labels": ["ubuntu-latest"]}
+            env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+            env.update(TMPDIR=d, PYTHONDONTWRITEBYTECODE="1")
+            with patch.object(host, "governance_checkout"):
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(result["pilot_status"], "PLAN_REVIEW_ONLY")
+                plan = result["plan"]
+                self.assertEqual(plan["config_path"], args.config_path)
+                self.assertEqual(plan["config_sha256"], legacy_plan["config_sha256"])
+                self.assertNotEqual(plan["plan_sha256"], legacy_plan["plan_sha256"])
+                args.execute = True
+                args.expect_plan_sha256 = legacy_plan["plan_sha256"]
+                args.expect_pilot_sha256 = result["pilot_sha256"]
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PLAN_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, env)
+                args.expect_plan_sha256 = plan["plan_sha256"]
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertTrue(result["receipt_consistent"])
+                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+                args.config_path = "unreviewed.json"
+                with self.assertRaisesRegex(host.HostError, "UNAPPROVED_CATALOG_PATH"):
+                    host.run_pilot(args, root, ROOT, runtime, env)
 
     def test_macos_host_preflight_and_environment_boundaries(self):
         from types import SimpleNamespace
