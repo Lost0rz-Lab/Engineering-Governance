@@ -2307,7 +2307,13 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
         raise RouteError("COVERAGE_AUDIT_REQUIRES_V2")
     if classification.get("worktree_included") or classification.get("head") != head:
         raise RouteError("COVERAGE_AUDIT_REQUIRES_COMMITTED_HEAD")
-    if not SHA.fullmatch(head):
+    if (classification.get("contract") != PREVIEW_REPORT
+            or classification.get("catalog_contract") != PREVIEW_CONTRACT
+            or classification.get("mode") != config["mode"]):
+        raise RouteError("COVERAGE_AUDIT_CLASSIFICATION_MISMATCH")
+    if classification.get("config_source") == "LOCAL_FILE_PREVIEW":
+        raise RouteError("COVERAGE_AUDIT_REQUIRES_COMMITTED_CATALOG")
+    if not SHA.fullmatch(head) or not SHA.fullmatch(classification.get("base", "")):
         raise RouteError("INVALID_REF")
     if config["mode"] == "domain":
         plan = domain_plan_preview(config, classification, stage=stage, source_trust=source_trust)
@@ -2324,6 +2330,8 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
     path_rows = []
     counts = {"declared_covered": 0, "missing": 0, "unresolved": 0,
               "documentation_candidate": 0, "deferred": 0}
+    obligation_counts = {"declared_covered": 0, "missing": 0}
+    matched_units = {lid: set() for lid in selected}
     # Index the actual selected lane evidence; prerequisites do not acquire
     # path coverage merely because they were retained.
     evidence = {}
@@ -2337,12 +2345,17 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
             if path not in reasons:
                 continue
             statuses = {event["status"] for event in entry["events"] if event["matched"]}
-            evidence.setdefault(path, []).append((lid, reasons[path], statuses))
+            members = reasons[path]
+            evidence.setdefault(path, []).append((lid, members, statuses))
+            matched_units[lid].update((path, domain, status)
+                                      for domain in (members or {""}) for status in statuses)
     for impact in plan["path_impacts"]:
         path = impact["path"]
         row = {"path": path, "kind": by_change[path]["kind"], "minimum_level": impact["minimum_level"],
                "direct_domains": impact["direct_domains"], "consumer_domains": impact["consumer_domains"],
                "statuses": impact["statuses"], "obligations": [],
+               "change_events": by_change[path].get("change_events", []),
+               "removed": by_change[path]["removed"], "nonregular": by_change[path]["nonregular"],
                "runtime_coverage": "UNVERIFIED", "test_validity": "UNVERIFIED"}
         if deferred:
             row["routing_status"] = "DEFERRED"
@@ -2369,6 +2382,7 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
                     row["obligations"].append({"domain": domain, "status": status,
                         "declared_lanes": sorted(sufficient), "below_minimum_lanes": sorted(below),
                         "routing_status": "DECLARED_COVERED" if sufficient else "MISSING"})
+                    obligation_counts["declared_covered" if sufficient else "missing"] += 1
             row["routing_status"] = ("DECLARED_COVERED" if all(o["declared_lanes"] for o in row["obligations"])
                                      else "MISSING")
             counts["declared_covered" if row["routing_status"] == "DECLARED_COVERED" else "missing"] += 1
@@ -2404,6 +2418,7 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
             ids = sorted(ids)
             duplicates.append({"lanes": ids, "status": "IDENTICAL_DECLARED_INVOCATION_REVIEW",
                                "same_affected_obligations": all(obligations[lid] == obligations[ids[0]] for lid in ids),
+                               "same_matched_units": all(matched_units[lid] == matched_units[ids[0]] for lid in ids),
                                "pruning_allowed": False})
     supersedes = []
     required = {dep for lane in selected.values() for dep in lane["requires"]}
@@ -2411,13 +2426,17 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
         for sub in sorted(lane.get("supersedes", [])):
             both = lid in selected and sub in selected
             missing = sorted(obligations[sub] - obligations[lid]) if both else []
+            unmatched = sorted(matched_units[sub] - matched_units[lid]) if both else []
             supersedes.append({"lane": lid, "supersedes": sub,
                 "status": ("NOT_BOTH_SELECTED" if not both else
                            "REQUIRED_PREREQUISITE" if sub in required else
                            "AFFECTED_OBLIGATION_GAP" if missing else
+                           "MATCHED_UNIT_GAP" if unmatched else
+                           "NO_AFFECTED_OBLIGATIONS" if not obligations[sub] else
                            "SEMANTIC_EQUIVALENCE_UNVERIFIED"),
                 "same_declared_invocation": fingerprints[lid] == fingerprints[sub],
                 "missing_obligation_count": len(missing),
+                "missing_matched_unit_count": len(unmatched),
                 "missing_obligation_sample": [{"path": p, "domain": d or None, "status": s}
                                               for p, d, s in missing[:32]],
                 "pruning_allowed": False})
@@ -2428,7 +2447,18 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
             "config_ref": classification.get("config_ref"),
             "scope": "affected", "stage": stage, "source_trust": source_trust,
             "path_audit": path_rows, "routing_counts": counts,
+            "obligation_counts": obligation_counts,
+            "audit_status": ("DEFERRED" if deferred else
+                             "REVIEW_REQUIRED" if counts["missing"] or counts["unresolved"] or plan["mapping_issues"] else
+                             "NO_CHANGED_PATHS" if not path_rows else "DECLARATIONS_ONLY"),
             "mapping_issues": plan["mapping_issues"], "selected_lane_ids": list(selected),
+            "lane_evidence": [{"id": lid, "tier": lane["tier"], "scope": lane["scope"],
+                               "requires": lane["requires"], "matched_files": lane["matched_files"],
+                               "matched_unit_count": len(matched_units[lid]),
+                               "sufficient_obligation_count": len(obligations[lid])}
+                              for lid, lane in selected.items()],
+            "excluded_lanes": [{"id": lane["id"], "reason": lane["reason"]}
+                               for lane in plan["excluded"]],
             "duplicate_invocation_reviews": sorted(duplicates, key=lambda item: item["lanes"]),
             "supersedes_reviews": supersedes, "pruned_lane_ids": [],
             "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
@@ -2476,9 +2506,25 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     result["worktree_included"] = args.worktree
     if coverage_audit:
         tracked, special = tracked_entries(args.repo_root, head)
-        return coverage_audit_preview(config, result, sorted(set(tracked) - set(special)),
-                                      args.repo_root, head, nonregular_paths=special,
-                                      stage=args.stage, source_trust=args.source_trust)
+        audit = coverage_audit_preview(config, result, sorted(set(tracked) - set(special)),
+                                       args.repo_root, head, nonregular_paths=special,
+                                       stage=args.stage, source_trust=args.source_trust)
+        # Record catalog drift independently of comparison-base changes.
+        # The proposed catalog is not trusted or executed.
+        audit["catalog_changed_in_diff"] = args.config_path in changed
+        head_digest = None
+        if args.config_path in tracked and args.config_path not in special:
+            try:
+                _, head_digest = read_catalog(args.repo_root, head, args.config_path, "head")
+            except RouteError:
+                pass
+        audit["head_catalog_sha256"] = head_digest
+        audit["catalog_comparison"] = ("HEAD_CATALOG_UNAVAILABLE_OR_INVALID" if head_digest is None else
+                                       "SAME_BYTES" if head_digest == digest else "DIFFERENT_BYTES")
+        if (audit["catalog_changed_in_diff"] or audit["catalog_comparison"] != "SAME_BYTES"
+                or args.config_source == "head") and audit["audit_status"] != "DEFERRED":
+            audit["audit_status"] = "REVIEW_REQUIRED"
+        return audit
     if lightweight_plan or lightweight_targets:
         if args.preview_domain or args.preview_scope == "domain":
             raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
