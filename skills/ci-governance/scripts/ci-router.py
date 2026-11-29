@@ -21,6 +21,8 @@ CONTRACT = "EG_CI_CAPABILITIES_V1"
 PLAN = "EG_CI_PLAN_V1"
 PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
 PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
+DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
+DOMAIN_PREVIEW_SCOPES = ("affected", "domain", "focused", "full")
 PREVIEW_ADAPTERS = ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode", "shell")
 PREVIEW_SCOPES = ("focused", "module", "domain", "affected", "integration", "full")
 PREVIEW_EXPLICIT_KINDS = ("DOCUMENTATION", "GOVERNANCE_CONTRACT", "PUBLIC_CONTRACT", "SHARED_RUNTIME",
@@ -586,7 +588,7 @@ def validate_preview_catalog(config):
         if not isinstance(domains, list) or not 1 <= len(domains) <= 48:
             raise RouteError("INVALID_V2_DOMAINS")
         for domain in domains:
-            if not isinstance(domain, dict) or set(domain) - {"id", "paths", "public_contracts"}:
+            if not isinstance(domain, dict) or set(domain) - {"id", "paths", "public_contracts", "contract_consumers"}:
                 raise RouteError("INVALID_V2_DOMAIN")
             name = domain.get("id")
             if not isinstance(name, str) or not ID.fullmatch(name) or name in domain_ids:
@@ -594,6 +596,14 @@ def validate_preview_catalog(config):
             domain_ids.add(name)
             _preview_patterns(domain.get("paths"), required=True)
             _preview_patterns(domain.get("public_contracts", []))
+        for domain in domains:
+            consumers = domain.get("contract_consumers", [])
+            if (not isinstance(consumers, list)
+                    or any(not isinstance(n, str) for n in consumers)
+                    or len(set(consumers)) != len(consumers)
+                    or set(consumers) - (domain_ids - {domain["id"]})
+                    or (consumers and not domain.get("public_contracts"))):
+                raise RouteError("INVALID_V2_CONTRACT_CONSUMERS")
     else:
         if config.get("adapter") not in PREVIEW_ADAPTERS:
             raise RouteError("INVALID_V2_ADAPTER")
@@ -822,7 +832,221 @@ def classification_preview(config, changed, base, head, digest, *, nonregular_pa
             "full_suite_claim": False}
 
 
-def run_classification_preview(args):
+
+def _domain_preview_stages(lane):
+    if lane["tier"] == "V0":
+        return tuple(lane.get("stages", VALID_LANE_STAGES))
+    return effective_stages(lane)
+
+
+def domain_plan_preview(config, classification, *, stage="ready", scope="affected",
+                        domain="", focused="", source_trust="internal"):
+    """Read-only V2 Domain routing; never returns a command, matrix or readiness PASS.
+
+    Affected paths are matched individually. Consumers are one-hop contract
+    declarations, not a recursive expansion of every test in those Domains.
+    """
+    validate_preview_catalog(config)
+    if config.get("contract") != PREVIEW_CONTRACT or config["mode"] != "domain":
+        raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
+    if (stage not in ("draft", "none", *VALID_LANE_STAGES)
+            or scope not in DOMAIN_PREVIEW_SCOPES or source_trust not in ("internal", "fork")):
+        raise RouteError("INVALID_DOMAIN_PREVIEW_REQUEST")
+    domains = {item["id"]: item for item in config["domains"]}
+    lanes = {item["id"]: item for item in config["tests"]}
+    if (scope == "domain" and domain not in domains
+            or scope != "domain" and domain
+            or scope == "focused" and focused not in lanes
+            or scope != "focused" and focused):
+        raise RouteError("INVALID_DOMAIN_PREVIEW_TARGET")
+    if scope == "focused" and lanes[focused]["scope"] == "full":
+        raise RouteError("FULL_SCOPE_REQUIRES_EXPLICIT_FULL")
+    reasons = {}
+    issues = []
+    evidence = []
+    matched = {}
+    deferred = stage in ("draft", "none")
+
+    def issue(code, **fields):
+        issues.append({"code": code, **fields})
+
+    def add(lid, reason, **fields):
+        item = {"reason": reason, **fields}
+        if item not in reasons.setdefault(lid, []):
+            reasons[lid].append(item)
+
+    for record in classification["changes"]:
+        path = record["path"]
+        owners = set(record["owner_candidates"])
+        contracts = set(record["contract_domains"])
+        flags = set(record["impact_flags"]) | {record["kind"]}
+        direct = owners | contracts
+        consumers = {c for owner in contracts for c in domains[owner].get("contract_consumers", [])}
+        impacted = direct | consumers
+        # Preview-only defaults. A higher matched lane remains selected;
+        # these minimums diagnose insufficient coverage rather than cap depth.
+        if flags & {"PUBLIC_CONTRACT", "SHARED_RUNTIME", "SECURITY", "DEPENDENCY",
+                    "TEST_INFRASTRUCTURE", "TEST_CONFIG"}:
+            minimum = 2
+        elif flags & {"GOVERNANCE_CONTRACT", "CI_CONFIG", "BUILD_CONFIG", "DOCUMENTATION"}:
+            minimum = 0
+        else:
+            minimum = 1
+        unresolved = (record["kind"] == "UNKNOWN" or record["classification_conflict"]
+                      or record["nonregular"] or len(owners) > 1
+                      or (len(contracts) > 1 and not owners)
+                      or (owners and contracts and not contracts <= owners))
+        doc_candidate = (record["kind"] == "DOCUMENTATION" and not unresolved
+                         and not record["executable"] and not flags - {"DOCUMENTATION"})
+        if not direct and not doc_candidate and flags & {"IMPLEMENTATION", "PUBLIC_CONTRACT",
+                                                          "SHARED_RUNTIME", "SECURITY",
+                                                          "TEST_ONLY", "TEST_INFRASTRUCTURE"}:
+            unresolved = True
+        item = {"path": path, "direct_domains": sorted(direct),
+                "consumer_domains": sorted(consumers - direct),
+                "minimum_level": "V" + str(minimum),
+                "documentation_candidate": doc_candidate,
+                "unresolved": unresolved}
+        evidence.append(item)
+        if scope not in ("affected", "full") or deferred:
+            continue
+        if unresolved:
+            issue("UNRESOLVED_CHANGE", path=path)
+            continue
+        hits = []
+        for lid, lane in lanes.items():
+            members = set(lane.get("domains", []))
+            if lane["scope"] in ("full", "focused"):
+                continue
+            if doc_candidate and not lane.get("include_docs", False):
+                continue
+            if not any(match(pattern, path) for pattern in lane["paths"]):
+                continue
+            if any(match(pattern, path) for pattern in lane.get("exclude_paths", [])):
+                continue
+            if members and (not members <= impacted or not members & impacted):
+                continue
+            if stage not in _domain_preview_stages(lane):
+                continue
+            hits.append(lid)
+            add(lid, "affected_path", path=path, domains=sorted(members))
+        matched[path] = hits
+
+    if not deferred:
+        if scope == "domain":
+            for lid, lane in lanes.items():
+                if (lane["scope"] not in ("full", "focused")
+                        and set(lane.get("domains", [])) == {domain}
+                        and stage in _domain_preview_stages(lane)):
+                    add(lid, "explicit_domain", domain=domain)
+            if not reasons:
+                issue("NO_DOMAIN_LANES", domain=domain)
+        elif scope == "focused":
+            if stage in _domain_preview_stages(lanes[focused]):
+                add(focused, "explicit_focused")
+            else:
+                issue("LANE_STAGE_INELIGIBLE", lane=focused)
+        elif scope == "full":
+            for lid, lane in lanes.items():
+                if stage in _domain_preview_stages(lane):
+                    add(lid, "explicit_full")
+            if not any(lanes[lid]["scope"] == "full" for lid in reasons):
+                issue("NO_ELIGIBLE_FULL_LANE")
+
+    # Expand only declared prerequisites. A lane cannot survive an ineligible
+    # prerequisite (including fork safety); no hidden stage or Full override.
+    blocked = {}
+    def expand(lid):
+        lane = lanes[lid]
+        if stage not in _domain_preview_stages(lane):
+            blocked[lid] = "LANE_STAGE_INELIGIBLE"
+        elif source_trust == "fork" and not lane.get("fork_safe", False):
+            blocked[lid] = "FORK_UNSAFE"
+        elif scope != "full" and lane["scope"] == "full":
+            blocked[lid] = "FULL_SCOPE_REQUIRES_EXPLICIT_FULL"
+        for dep in lane.get("requires", []):
+            new = dep not in reasons
+            add(dep, "prerequisite", required_by=lid)
+            if new:
+                expand(dep)
+    for lid in list(reasons):
+        expand(lid)
+    changed = True
+    while changed:
+        changed = False
+        for lid in reasons:
+            if lid not in blocked and any(dep in blocked for dep in lanes[lid].get("requires", [])):
+                blocked[lid] = "PREREQUISITE_BLOCKED"
+                changed = True
+    for lid, code in sorted(blocked.items()):
+        issue(code, lane=lid)
+    # Do not run standalone prerequisites of a blocked root merely because
+    # they were discovered during dependency expansion.
+    roots = {lid for lid, why in reasons.items()
+             if any(x["reason"] != "prerequisite" for x in why)}
+    selected_ids = set()
+    def retain(lid):
+        if lid in blocked or lid in selected_ids:
+            return
+        selected_ids.add(lid)
+        for dep in lanes[lid].get("requires", []):
+            retain(dep)
+    for lid in roots:
+        retain(lid)
+
+    # No supersedes-based pruning until equivalence and path/domain coverage
+    # can be verified in the later coverage-audit phase.
+    if not deferred and scope in ("affected", "full"):
+        for item in evidence:
+            path = item["path"]
+            if item["unresolved"]:
+                continue
+            ids = [lid for lid in matched.get(path, []) if lid in selected_ids]
+            item["matched_lanes"] = ids
+            if item["documentation_candidate"] and not ids:
+                continue
+            minimum = int(item["minimum_level"][1])
+            impacted = set(item["direct_domains"]) | set(item["consumer_domains"])
+            # A global lane is not evidence of an owned Domain's business
+            # coverage. Test prerequisites do not prove coverage of this path.
+            for target in sorted(impacted) if impacted else [""]:
+                eligible = [lid for lid in ids
+                            if int(lanes[lid]["tier"][1]) >= minimum
+                            and (target in lanes[lid].get("domains", []) if target
+                                 else not lanes[lid].get("domains", []))]
+                if not eligible:
+                    issue("PATH_LEVEL_COVERAGE_MISSING", path=path,
+                          domain=target or None, minimum_level=item["minimum_level"])
+
+    ordered = []
+    remaining = set(selected_ids)
+    while remaining:
+        ready = [lid for lid in remaining if set(lanes[lid].get("requires", [])) <= set(ordered)]
+        if not ready:
+            raise RouteError("INVALID_DOMAIN_PREVIEW_DEPENDENCIES")
+        lid = min(ready, key=lambda key: (int(lanes[key]["tier"][1]), key))
+        remaining.remove(lid)
+        ordered.append(lid)
+    result = dict(classification)
+    result.update(contract=DOMAIN_PLAN_PREVIEW, scope=scope, stage=stage,
+                  source_trust=source_trust, path_impacts=evidence, mapping_issues=issues,
+                  selected=[{"id": lid, "tier": lanes[lid]["tier"], "scope": lanes[lid]["scope"],
+                             "domains": lanes[lid].get("domains", []),
+                             "requires": lanes[lid].get("requires", []),
+                             "reasons": reasons[lid]} for lid in ordered],
+                  excluded=[{"id": lid, "reason": blocked.get(lid,
+                              "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
+                              else "DEFERRED" if deferred
+                              else "FULL_SCOPE_NOT_REQUESTED" if lanes[lid]["scope"] == "full" and scope != "full"
+                              else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT")}
+                            for lid in sorted(lanes) if lid not in selected_ids],
+                  effective_level=max((lanes[lid]["tier"] for lid in ordered), default="V0"),
+                  coverage="PREVIEW_ONLY", test_status="NOT_RUN",
+                  execution_allowed=False, review_required=True, full_suite_claim=False)
+    return result
+
+
+def run_classification_preview(args, *, domain_plan=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -846,6 +1070,11 @@ def run_classification_preview(args):
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
     result["worktree_included"] = args.worktree
+    if domain_plan:
+        return domain_plan_preview(config, result, stage=args.stage,
+                                   scope=args.preview_scope or "affected",
+                                   domain=args.preview_domain, focused=args.preview_lane,
+                                   source_trust=args.source_trust)
     return result
 
 
@@ -1491,7 +1720,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -1507,6 +1736,9 @@ def main():
     p.add_argument("--require-complete-mapping", action="store_true", help="Fail check-catalog if any tracked non-doc file is unmapped")
     p.add_argument("--source-trust", choices=("internal", "fork"), default="internal")
     p.add_argument("--focused", default="")
+    p.add_argument("--preview-scope", choices=DOMAIN_PREVIEW_SCOPES)
+    p.add_argument("--preview-domain", default="")
+    p.add_argument("--preview-lane", default="")
     p.add_argument("--output", type=Path)
     p.add_argument("--github-output", type=Path)
     args = p.parse_args()
@@ -1514,12 +1746,14 @@ def main():
     try:
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")
+        if args.mode != "domain-plan" and (args.preview_scope or args.preview_domain or args.preview_lane):
+            raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")
         if args.mode == "discover":
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode == "preview":
-            result = run_classification_preview(args)
+        elif args.mode in ("preview", "domain-plan"):
+            result = run_classification_preview(args, domain_plan=args.mode == "domain-plan")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
