@@ -564,28 +564,119 @@ def _preview_patterns(value, *, docs=False, required=False):
 
 
 
-def preview_lane_patterns(config, lane):
-    """Expand only flat, named inclusion groups. Never mutate the catalog."""
-    patterns = _preview_patterns(lane.get("paths", []))
+def preview_rule_patterns(config, rule, *, required=False):
+    """Expand flat named inclusion groups without mutating the catalog."""
+    patterns = _preview_patterns(rule.get("paths", []))
     groups = config.get("path_groups", {})
-    refs = lane.get("path_groups", [])
+    refs = rule.get("path_groups", [])
     if (not isinstance(refs, list) or len(refs) > 48
             or any(not isinstance(name, str) or name not in groups for name in refs)
             or len(set(refs)) != len(refs)):
         raise RouteError("INVALID_V2_PATH_GROUP_REFERENCE")
     result = sorted(set(patterns) | {p for name in refs for p in groups[name]})
-    _preview_patterns(result, required=lane["scope"] != "full")
-    if lane["scope"] == "full" and (result or refs):
-        raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
+    return _preview_patterns(result, required=required)
+
+
+def preview_statuses(value):
+    if (not isinstance(value, list) or any(x not in CHANGE_STATUSES for x in value)
+            or len(set(value)) != len(value)):
+        raise RouteError("INVALID_V2_CHANGE_STATUSES")
+    return value
+
+
+def preview_structured_rules(config, lane, field):
+    rules = lane.get(field, [])
+    if not isinstance(rules, list) or len(rules) > 24:
+        raise RouteError("INVALID_V2_FILTER_RULES")
+    result = []
+    for i, rule in enumerate(rules):
+        if not isinstance(rule, dict) or set(rule) - {"paths", "path_groups", "statuses"}:
+            raise RouteError("INVALID_V2_FILTER_RULE")
+        patterns = preview_rule_patterns(config, rule, required=True)
+        if any(p.startswith("!") for p in patterns):
+            raise RouteError("V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY")
+        statuses = preview_statuses(rule.get("statuses", []))
+        if "statuses" in rule and not statuses:
+            raise RouteError("EMPTY_V2_FILTER_RULE_STATUSES")
+        result.append({"rule": f"{field}[{i}]", "patterns": patterns,
+                       "statuses": sorted(statuses)})
     return result
 
 
-def preview_filter_match(record, patterns, excludes=(), statuses=()):
-    """Common V2 predicate: positive inclusion AND no exclusion AND status."""
+def preview_lane_filters(config, lane):
+    """Compile old shorthand and explicit rules into a single event predicate."""
+    patterns = preview_rule_patterns(config, lane)
+    statuses = preview_statuses(lane.get("change_statuses", []))
+    excludes = lane.get("exclude_paths", [])
+    if (not isinstance(excludes, list) or len(excludes) > 24
+            or any(not isinstance(p, str) for p in excludes)):
+        raise RouteError("INVALID_EXCLUDE_PATHS")
+    _preview_patterns(excludes)
+    include = preview_structured_rules(config, lane, "include_rules")
+    exclude = preview_structured_rules(config, lane, "exclude_rules")
+    if lane["scope"] == "full":
+        if patterns or lane.get("path_groups") or include or exclude or excludes or statuses or lane.get("include_docs", False):
+            raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
+    elif not patterns and not include:
+        raise RouteError("MISSING_V2_POSITIVE_FILTER")
+    if patterns:
+        include.insert(0, {"rule": "paths/path_groups", "patterns": patterns, "statuses": []})
+    if excludes:
+        exclude.insert(0, {"rule": "exclude_paths", "patterns": sorted(excludes), "statuses": []})
+    # Bound the fully expanded rule set as well as each individual declaration.
+    if sum(len(rule["patterns"]) for rule in include + exclude) > 512:
+        raise RouteError("V2_FILTER_PATTERN_BUDGET")
+    return {"include": include, "exclude": exclude, "statuses": sorted(statuses)}
+
+
+def preview_lane_patterns(config, lane):
+    """Return all positive patterns for legacy validation, not routing."""
+    filters = preview_lane_filters(config, lane)
+    return sorted({p for rule in filters["include"] for p in rule["patterns"]})
+
+
+def preview_filter_evidence(record, filters):
+    """Evaluate each distinct status independently, with final exclusion.
+
+    The lane-wide status constraint intersects every rule. Unconditional
+    excludes veto all statuses; a conditional exclude vetoes only its status.
+    A re-created rename source may have both added and deleted events.
+    """
     path = record["path"]
-    return (any(match(pattern, path) for pattern in patterns)
-            and not any(match(pattern, path) for pattern in excludes)
-            and (not statuses or bool(set(statuses) & set(record.get("statuses", ["unknown"])))))
+    statuses = sorted(set(record.get("statuses") or ["unknown"]))
+    if any(status not in CHANGE_STATUSES for status in statuses):
+        raise RouteError("INVALID_PREVIEW_CHANGE_STATUS")
+    def matching(rules, status):
+        hits = []
+        for rule in rules:
+            if rule["statuses"] and status not in rule["statuses"]:
+                continue
+            patterns = [p for p in rule["patterns"] if match(p, path)]
+            if patterns:
+                hits.append({"rule": rule["rule"], "patterns": patterns})
+        return hits
+    evidence = []
+    for status in statuses:
+        if filters["statuses"] and status not in filters["statuses"]:
+            evidence.append({"status": status, "matched": False,
+                             "reason": "LANE_STATUS_NOT_MATCHED", "includes": [], "excludes": []})
+            continue
+        includes = matching(filters["include"], status)
+        excludes = matching(filters["exclude"], status)
+        accepted = bool(includes) and not excludes
+        evidence.append({"status": status, "matched": accepted,
+                         "reason": "MATCHED" if accepted else
+                                   "EXCLUDED" if excludes else "NO_POSITIVE_MATCH",
+                         "includes": includes, "excludes": excludes})
+    return evidence
+
+
+def preview_filter_match(record, patterns, excludes=(), statuses=()):
+    """Compatibility helper for the simple positive/final-exclusion predicate."""
+    filters = {"include": [{"rule": "paths/path_groups", "patterns": patterns, "statuses": []}],
+               "exclude": [{"rule": "exclude_paths", "patterns": excludes, "statuses": []}],
+               "statuses": statuses}
+    return any(hit["matched"] for hit in preview_filter_evidence(record, filters))
 
 
 def preview_change_events(repo, base, head, changed, include_worktree=False):
@@ -706,7 +797,7 @@ def validate_preview_catalog(config):
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
                     "stages", "exclude_paths", "include_docs", "integration_trigger",
-                    "path_groups", "change_statuses"}
+                    "path_groups", "change_statuses", "include_rules", "exclude_rules"}
     for lane in tests:
         if not isinstance(lane, dict) or set(lane) - allowed_lane:
             raise RouteError("INVALID_V2_TEST_ENTRY")
@@ -725,15 +816,10 @@ def validate_preview_catalog(config):
                 or len(members) < 2 or lane["integration_trigger"] not in INTEGRATION_TRIGGERS):
             raise RouteError("INVALID_V2_INTEGRATION_TRIGGER")
         patterns = preview_lane_patterns(config, lane)
-        statuses = lane.get("change_statuses", [])
-        if (not isinstance(statuses, list) or any(x not in CHANGE_STATUSES for x in statuses)
-                or len(set(statuses)) != len(statuses)):
-            raise RouteError("INVALID_V2_CHANGE_STATUSES")
-        if scope == "full" and (lane.get("exclude_paths") or lane.get("include_docs", False) or statuses):
-            raise RouteError("V2_FULL_SCOPE_MUST_BE_EXPLICIT")
         # Reuse V1's command/runner/dependency validation; V0 is checked separately.
         compat = {k: v for k, v in lane.items() if k not in
-                  ("scope", "domains", "integration_trigger", "path_groups", "change_statuses")}
+                  ("scope", "domains", "integration_trigger", "path_groups", "change_statuses",
+                   "include_rules", "exclude_rules")}
         compat["paths"] = patterns
         compat["tier"] = "V1" if tier == "V0" else tier
         if scope == "full" and not compat.get("paths"):
@@ -966,7 +1052,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
         raise RouteError("INVALID_DOMAIN_PREVIEW_REQUEST")
     domains = {item["id"]: item for item in config.get("domains", [])}
     lanes = {item["id"]: item for item in config.get("tests", [])}
-    lane_patterns = {lid: preview_lane_patterns(config, lane) for lid, lane in lanes.items()}
+    lane_filters = {lid: preview_lane_filters(config, lane) for lid, lane in lanes.items()}
     if (scope == "domain" and domain not in domains
             or scope != "domain" and domain
             or scope == "focused" and focused not in lanes
@@ -978,6 +1064,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     issues = []
     evidence = []
     matched = {}
+    filter_hits = {}
     integration_matches = {}
     deferred = stage in ("draft", "none")
 
@@ -1028,7 +1115,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                                                           "SHARED_RUNTIME", "SECURITY",
                                                           "TEST_ONLY", "TEST_INFRASTRUCTURE"}:
             unresolved = True
-        item = {"path": path, "direct_domains": sorted(direct),
+        item = {"path": path, "statuses": sorted(set(record.get("statuses") or ["unknown"])),
+                "direct_domains": sorted(direct),
                 "consumer_domains": sorted(consumers - direct),
                 "minimum_level": "V" + str(minimum),
                 "baseline_minimum_level": "V" + str(baseline_minimum),
@@ -1048,9 +1136,10 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                 continue
             if doc_candidate and (not lane.get("include_docs", False) or lane["tier"] != "V0"):
                 continue
-            if not preview_filter_match(record, lane_patterns[lid],
-                                        lane.get("exclude_paths", []), lane.get("change_statuses", [])):
+            hits_for_status = preview_filter_evidence(record, lane_filters[lid])
+            if not any(hit["matched"] for hit in hits_for_status):
                 continue
+            filter_hits[lid, path] = hits_for_status
             if stage not in _domain_preview_stages(lane):
                 continue
             if lane["scope"] == "integration" and len(members) > 1:
@@ -1170,6 +1259,15 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                 if not eligible:
                     issue("PATH_LEVEL_COVERAGE_MISSING", path=path,
                           domain=target or None, minimum_level=item["minimum_level"])
+                else:
+                    covered_statuses = {hit["status"] for lid in eligible
+                                        for hit in filter_hits.get((lid, path), [])
+                                        if hit["matched"]}
+                    missing_statuses = sorted(set(item["statuses"]) - covered_statuses)
+                    if missing_statuses:
+                        issue("CHANGE_STATUS_COVERAGE_MISSING", path=path,
+                              domain=target or None, minimum_level=item["minimum_level"],
+                              statuses=missing_statuses)
 
     ordered = []
     remaining = set(selected_ids)
@@ -1190,6 +1288,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                                                      if lanes[lid]["scope"] == "integration" and len(lanes[lid].get("domains", [])) > 1 else None),
                              "matched_files": sorted({why["path"] for why in reasons[lid] if "path" in why}),
                              "matched_count": len({why["path"] for why in reasons[lid] if "path" in why}),
+                             "filter_evidence": [{"path": path, "events": filter_hits[lid, path]}
+                                                 for path in sorted({why["path"] for why in reasons[lid] if "path" in why})],
                              "reasons": reasons[lid]} for lid in ordered],
                   excluded=[{"id": lid, "reason": blocked.get(lid,
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
