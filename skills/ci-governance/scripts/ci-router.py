@@ -725,10 +725,18 @@ def _preview_builtin_kind(path, name, parts):
             or re.fullmatch(r"tsconfig\.[a-z0-9_.-]+\.json", name)
             or re.fullmatch(r"(?:vite|webpack|rollup|esbuild|babel|eslint|next|svelte)\.config\.[a-z0-9]+", name)):
         return "BUILD_CONFIG", "known_build_configuration"
-    if (any(part in ("test", "tests", "__tests__", "selftests", "e2e", "spec", "specs")
-            or part.endswith("tests") for part in parts[:-1])
-            or name.startswith("test_")
-            or re.search(r"(?:_test|[.]test|[.]spec|tests)[.](?:py|js|jsx|mjs|cjs|ts|tsx|swift|go|rs)$", name)):
+    # A prose spec directory is not a test suite; Swift target naming is case-sensitive
+    # evidence rather than an arbitrary lowercase suffix (e.g. src/contests/).
+    original_parts = path.split("/")
+    explicit_test_dir = any(part in ("test", "tests", "__tests__", "selftests", "e2e")
+                            for part in parts[:-1])
+    swift_test_target = any(part.endswith("Tests") for part in original_parts[:-1])
+    source_like = name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".swift", ".go", ".rs"))
+    if (explicit_test_dir or swift_test_target
+            or (source_like and (any(part in ("spec", "specs") for part in parts[:-1])
+                                or name.startswith("test_")
+                                or re.search(r"(?:_test|[.]test|[.]spec)[.](?:py|js|jsx|mjs|cjs|ts|tsx|swift|go|rs)$", name)
+                                or original_parts[-1].endswith("Tests.swift")))):
         return "TEST_ONLY", "test_path_convention"
     return None, None
 

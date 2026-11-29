@@ -1900,6 +1900,12 @@ class DualModePreviewTests(unittest.TestCase):
             "docs/SCRIPT_FIRST_UNIFIED_BASELINE_20261124.md": "UNKNOWN",
             "docs/diagnostics/ADR-0001-single-diagnostic-authority.md": "UNKNOWN",
             "docs/plan.md": "DOCUMENTATION",
+            "docs/superpowers/specs/feature-design.md": "DOCUMENTATION",
+            "docs/test_notes.md": "DOCUMENTATION",
+            "src/contests/Contest.swift": "IMPLEMENTATION",
+            "src/Contests.swift": "IMPLEMENTATION",
+            "AppTests/WindowTests.swift": "TEST_ONLY",
+            "tests/fixture.txt": "TEST_ONLY",
             "docs/requirements-asr.txt": "DEPENDENCY",
         }
         for path, kind in cases.items():
