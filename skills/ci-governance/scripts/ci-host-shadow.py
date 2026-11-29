@@ -56,7 +56,13 @@ def host_context(env, project, governance):
     if (git(governance, "rev-parse", "HEAD") != pin
             or git(governance, "status", "--porcelain=v1", "--untracked-files=all", "--ignored")):
         raise ShadowError("SHADOW_ROUTER_CHECKOUT_MISMATCH")
+    catalog_path = env.get("EG_CAPABILITIES_PATH", ".github/ci-capabilities.json")
+    if (catalog_path != ".github/ci-capabilities.json"
+            and not (env["GITHUB_REPOSITORY"] == REPO
+                     and catalog_path == "scripts/self-shadow-capabilities.json")):
+        raise ShadowError("SHADOW_UNSUPPORTED_CATALOG_PATH")
     return {"repository": env["GITHUB_REPOSITORY"], "run_id": run_id, "run_attempt": attempt,
+            "catalog_path": catalog_path,
             "event": "pull_request", "base": base, "pr_head": head, "tested_merge": tested,
             "governance_sha": pin, "default_branch": branch, "runner_labels": ["ubuntu-latest"]}
 
@@ -86,13 +92,15 @@ def run_shadow(env, project, governance):
     child_env.update(CI="true", GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1")
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", identity["default_branch"], "--base", identity["base"],
-              "--head", identity["tested_merge"], "--stage", "ready"]
+              "--head", identity["tested_merge"], "--stage", "ready",
+              "--config-path", identity["catalog_path"]]
     entry = [sys.executable, "-I", "-B", str(router)]
     rc, plan = command_json(entry + ["accepted-plan"] + common, child_env)
     digest = plan.get("plan_sha256", "")
     if (rc or plan.get("contract") != "EG_CI_ACCEPTED_PLAN_V2"
             or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
             or plan.get("config_ref") != identity["base"]
+            or plan.get("config_path") != identity["catalog_path"]
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")):
         raise ShadowError("SHADOW_PLAN_BLOCKED")
