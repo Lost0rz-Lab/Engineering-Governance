@@ -80,13 +80,15 @@ def command_json(argv, env):
     return proc.returncode, value
 
 
-def successful_receipt_consistent(plan, receipt):
+def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
     """Check internal consistency, not independent evidence or Ready authority."""
     specs = plan.get("lane_specs")
     rows = receipt.get("lane_receipts")
     selected = plan.get("selected_lane_ids")
     if (not isinstance(specs, list) or not isinstance(rows, list)
             or not isinstance(selected, list)
+            or any(not isinstance(x, str) or not x for x in selected)
+            or len(selected) != len(set(selected))
             or any(not isinstance(x, dict) for x in specs + rows)
             or [x.get("id") for x in specs] != selected
             or [x.get("id") for x in rows] != selected
@@ -97,6 +99,34 @@ def successful_receipt_consistent(plan, receipt):
             or receipt.get("report_collection_requested") is not True
             or receipt.get("command_status") != (
                 "ALL_SELECTED_COMMANDS_EXIT_ZERO" if selected else "NO_SELECTED_LANES")):
+        return False
+    policy_lane = None
+    if policy_expected is not None:
+        keys = {"lane_id", "accepted_ref", "accepted_policy_blob_sha256", "policy_sha256",
+                "host_conditions_sha256", "adapter_bundle_sha256"}
+        if not isinstance(policy_expected, dict) or set(policy_expected) != keys:
+            return False
+        policy_lane = policy_expected["lane_id"]
+        if (not isinstance(policy_lane, str) or selected.count(policy_lane) != 1
+                or policy_expected["accepted_ref"] != plan.get("base")
+                or any(not isinstance(policy_expected[k], str)
+                       or not re.fullmatch(r"[0-9a-f]{64}", policy_expected[k])
+                       for k in keys - {"lane_id", "accepted_ref"})):
+            return False
+        execution = receipt.get("skip_policy_execution")
+        request = receipt.get("skip_policy_review_request")
+        if (not isinstance(execution, dict) or not isinstance(request, dict)
+                or execution.get("lane_id") != policy_lane
+                or execution.get("authority") != "EXPLICIT_LOCAL_OPT_IN"
+                or execution.get("adapter_bundle_sha256") != policy_expected["adapter_bundle_sha256"]
+                or execution.get("host_context_verified") is not False
+                or execution.get("merge_readiness") != "UNVERIFIED"
+                or any(request.get(k) != policy_expected[k] for k in
+                       ("lane_id", "accepted_ref", "accepted_policy_blob_sha256", "host_conditions_sha256"))
+                or request.get("host_context_verified") is not False
+                or request.get("merge_readiness") != "UNVERIFIED"):
+            return False
+    elif "skip_policy_execution" in receipt:
         return False
     digests = set()
     for spec, row in zip(specs, rows):
@@ -109,8 +139,10 @@ def successful_receipt_consistent(plan, receipt):
         report = row.get("test_report")
         if not isinstance(report, dict):
             return False
+        if row["id"] != policy_lane and "policy_gate_status" in row:
+            return False
         if tier == "V0":
-            if (report.get("status") != "V0_NONTEST_COMMAND"
+            if (row["id"] == policy_lane or report.get("status") != "V0_NONTEST_COMMAND"
                     or "counts" not in report or report["counts"] is not None
                     or "report_sha256" not in report or report["report_sha256"] is not None):
                 return False
@@ -118,16 +150,48 @@ def successful_receipt_consistent(plan, receipt):
         counts = report.get("counts")
         digest = report.get("report_sha256")
         keys = {"tests", "passed", "failures", "errors", "skipped"}
-        if (report.get("status") != "NONEMPTY_PASS_REPORTED"
-                or not isinstance(counts, dict) or set(counts) != keys
+        if (not isinstance(counts, dict) or set(counts) != keys
                 or any(type(v) is not int or v < 0 for v in counts.values())
-                or counts["tests"] <= 0 or counts["passed"] != counts["tests"]
-                or any(counts[k] for k in ("failures", "errors", "skipped"))
+                or counts["passed"] <= 0 or counts["tests"] != counts["passed"] + counts["skipped"]
+                or any(counts[k] for k in ("failures", "errors"))
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or digest in digests):
             return False
+        if row["id"] == policy_lane:
+            preview = report.get("skip_policy_preview")
+            strict_status = "PARTIAL_SKIP_REPORTED" if counts["skipped"] else "NONEMPTY_PASS_REPORTED"
+            preview_status = "PARTIAL_SKIP_POLICY_MATCH_REPORTED" if counts["skipped"] else "NONEMPTY_PASS_REPORTED"
+            gate_status = "POLICY_PARTIAL_SKIP_ACCEPTED" if counts["skipped"] else "POLICY_NONEMPTY_PASS_ACCEPTED"
+            if (not isinstance(preview, dict)
+                    or preview.get("contract") != "EG_SKIP_POLICY_PREVIEW_V1"
+                    or report.get("status") != strict_status or row.get("policy_gate_status") != gate_status
+                    or "policy_adapter_diagnostic" in row
+                    or preview.get("status") != preview_status or request.get("status") != preview_status
+                    or request.get("strict_report_status") != strict_status
+                    or request.get("lane_command_status") != row["status"]
+                    or preview.get("report_sha256") != digest
+                    or not isinstance(preview.get("counts"), dict)
+                    or any(type(v) is not int for v in preview["counts"].values())
+                    or preview["counts"] != counts
+                    or type(preview.get("command_exit_code")) is not int or preview["command_exit_code"] != 0
+                    or type(preview.get("allowed_skip_count")) is not int
+                    or preview["allowed_skip_count"] != counts["skipped"]
+                    or any(type(preview.get(k)) is not int or preview[k] != 0 for k in
+                           ("denied_skip_count", "missing_policy_case_count", "unknown_condition_count"))
+                    or any(preview.get(k) != policy_expected[k] for k in
+                           ("lane_id", "accepted_ref", "accepted_policy_blob_sha256", "policy_sha256",
+                            "host_conditions_sha256"))
+                    or preview.get("host_context_verified") is not False
+                    or preview.get("policy_provenance_verified") is not False
+                    or preview.get("report_provenance") != "SUPPLIED_UNVERIFIED"
+                    or preview.get("merge_readiness") != "UNVERIFIED"
+                    or preview.get("review_required") is not True):
+                return False
+        elif report.get("status") != "NONEMPTY_PASS_REPORTED" or counts["skipped"]:
+            return False
         digests.add(digest)
     return (receipt.get("reported_test_status") == (
+                "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED" if policy_lane is not None else
                 "ALL_TEST_LANES_REPORT_NONEMPTY_PASS" if digests else "NO_TEST_LANES_SELECTED")
             and receipt.get("test_report_collected") is bool(digests))
 

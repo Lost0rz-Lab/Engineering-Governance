@@ -4934,6 +4934,32 @@ class AcceptedRunTests(unittest.TestCase):
             host_spec.loader.exec_module(host)
             self.assertFalse(host.successful_receipt_consistent(plan, receipt))
             self.assertFalse(host.successful_receipt_consistent(plan, all_pass))
+            expected = {"lane_id": "unit", "accepted_ref": plan["base"],
+                        "accepted_policy_blob_sha256": digest, "adapter_bundle_sha256": bundle,
+                        "policy_sha256": ci.hashlib.sha256(json.dumps(review["policy"], sort_keys=True,
+                            separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(),
+                        "host_conditions_sha256": ci.hashlib.sha256(json.dumps(review["conditions"], sort_keys=True,
+                            separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()}
+            self.assertTrue(host.successful_receipt_consistent(plan, receipt, policy_expected=expected))
+            passed_expected = dict(expected, host_conditions_sha256=ci.hashlib.sha256(json.dumps(
+                {"runtime-unavailable": False}, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=True).encode("ascii")).hexdigest())
+            self.assertTrue(host.successful_receipt_consistent(plan, all_pass, policy_expected=passed_expected))
+            self.assertFalse(host.successful_receipt_consistent(plan, all_pass, policy_expected=expected))
+            for field in ("accepted_policy_blob_sha256", "adapter_bundle_sha256",
+                          "policy_sha256", "host_conditions_sha256"):
+                self.assertFalse(host.successful_receipt_consistent(
+                    plan, receipt, policy_expected=dict(expected, **{field: "0" * 64})))
+            for field, value in (("allowed_skip_count", 0), ("missing_policy_case_count", 1),
+                                 ("unknown_condition_count", 1), ("report_sha256", "0" * 64),
+                                 ("command_exit_code", False)):
+                corrupted = copy.deepcopy(receipt)
+                corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"][field] = value
+                self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
+
+            corrupted = copy.deepcopy(receipt)
+            corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"]["counts"]["passed"] = True
+            self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
             for bad_xml, code, condition in ((xml, 0, "false"), (xml, 1, "true"),
                     (xml.replace("pytest.skip", "pytest.xfail"), 0, "true"),
                     ("<testsuite>" + good + "</testsuite>", 0, "true"),
@@ -4962,6 +4988,102 @@ class AcceptedRunTests(unittest.TestCase):
             bad = run(*flags[:-1], "0" * 64)
             self.assertEqual(bad.returncode, 2)
             self.assertIn("ADAPTER_DIGEST_MISMATCH", bad.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX host pilot fixture")
+    def test_macos_pilot_plan_and_explicit_execution_contract(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        host_spec = importlib.util.spec_from_file_location("eg_mac_host", SCRIPT.with_name("ci-host-macos.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            _, _, _, plan, _ = self.fixture(root, behavior="junit-pass")
+            args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
+                                   base=plan["base"], head=plan["head"], stage="ready",
+                                   allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
+                                   policy_condition=[], execute=False, expect_plan_sha256="",
+                                   expect_pilot_sha256="")
+            # Exercise real Git plan and router subprocesses on the contract
+            # runner; actual Darwin and venv checks are tested separately.
+            runtime = {"runner_labels": ["ubuntu-latest"]}
+            env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+            env["TMPDIR"] = d
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            with patch.object(host, "governance_checkout"):
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(result["pilot_status"], "PLAN_REVIEW_ONLY")
+                self.assertNotIn("command_receipt", result)
+                self.assertEqual(result["plan"]["plan_sha256"], plan["plan_sha256"])
+                args.execute = True
+                args.expect_plan_sha256 = "0" * 64
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PLAN_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, env)
+                args.expect_plan_sha256 = plan["plan_sha256"]
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, env)
+                args.expect_pilot_sha256 = result["pilot_sha256"]
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, dict(runtime, pytest="8.4.0"), env)
+                with self.assertRaisesRegex(host.HostError, "REVIEWED_PILOT_DIGEST"):
+                    host.run_pilot(args, root, ROOT, runtime, dict(env, LANG="C"))
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertTrue(result["receipt_consistent"])
+                self.assertEqual(result["pilot_status"], "COMMANDS_REPORTED")
+                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+                with self.assertRaisesRegex(host.HostError, "LABEL_MISMATCH"):
+                    host.run_pilot(args, root, ROOT, {"runner_labels": ["other"]}, env)
+
+    def test_macos_host_preflight_and_environment_boundaries(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        host_spec = importlib.util.spec_from_file_location("eg_mac_host", SCRIPT.with_name("ci-host-macos.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            project, governance, runner_temp = (root / name for name in ("project", "governance", "temp"))
+            for directory in (project, governance, runner_temp):
+                directory.mkdir()
+            prefix = runner_temp / "venv"
+            (prefix / "bin").mkdir(parents=True)
+            cfg = prefix / "pyvenv.cfg"
+            cfg.write_text("include-system-site-packages = false\n")
+            dist = SimpleNamespace(version="9.0.2", locate_file=lambda _: prefix / "lib")
+            labels = ["self-hosted", "macOS", "ARM64", "shared"]
+            with patch.object(host.platform, "system", return_value="Darwin"), \
+                    patch.object(host.platform, "machine", return_value="arm64"), \
+                    patch.object(host.sys, "flags", SimpleNamespace(isolated=1)), \
+                    patch.object(host.sys, "dont_write_bytecode", True), \
+                    patch.object(host.sys, "prefix", str(prefix)), \
+                    patch.object(host.sys, "base_prefix", "/external/python"), \
+                    patch.object(host.sys, "executable", str(prefix / "bin/python")), \
+                    patch.object(host.importlib.metadata, "distribution", return_value=dist), \
+                    patch.object(host.platform, "python_version", return_value="3.12.0"):
+                runtime = host.runtime_preflight(project, governance, runner_temp, labels)
+                self.assertTrue(runtime["external_venv"])
+                self.assertFalse(runtime["runner_identity_verified"])
+                with self.assertRaisesRegex(host.HostError, "INVALID_DECLARED_LABELS"):
+                    host.runtime_preflight(project, governance, runner_temp, labels[:-1])
+                with patch.object(host.platform, "machine", return_value="x86_64"):
+                    with self.assertRaisesRegex(host.HostError, "NATIVE_ARM64"):
+                        host.runtime_preflight(project, governance, runner_temp, labels)
+                cfg.write_text("include-system-site-packages = true\n")
+                with self.assertRaisesRegex(host.HostError, "SYSTEM_SITE_PACKAGES"):
+                    host.runtime_preflight(project, governance, runner_temp, labels)
+            env = host.child_environment({"PATH": "/usr/bin:/bin", "HOME": "/home/test",
+                                          "GH_TOKEN": "test", "GITHUB_OUTPUT": "test",
+                                          "PYTEST_ADDOPTS": "-k narrow", "PYTHONPATH": "test"},
+                                         project, governance, runner_temp)
+            for key in ("GH_TOKEN", "GITHUB_OUTPUT", "PYTEST_ADDOPTS", "PYTHONPATH"):
+                self.assertNotIn(key, env)
+            self.assertEqual(env["TMPDIR"], str(runner_temp))
+            with self.assertRaisesRegex(host.HostError, "UNSAFE_PATH"):
+                host.child_environment({"PATH": ".:/usr/bin"}, project, governance, runner_temp)
+            with self.assertRaisesRegex(host.HostError, "UNSAFE_PATH"):
+                host.child_environment({"PATH": str(project)}, project, governance, runner_temp)
 
     def test_shadow_success_requires_per_lane_report_consistency(self):
         import copy
