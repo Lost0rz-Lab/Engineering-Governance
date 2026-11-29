@@ -4446,6 +4446,34 @@ class AcceptedRunTests(unittest.TestCase):
         for lane in cfg["tests"][:3]:
             lane["command"] = command(lane["id"], behavior == "fail" and lane["id"] == "unit")
         cfg["tests"][0]["setup"] = [command("setup")]
+        if behavior.startswith("junit-"):
+            cfg["tests"][0]["setup"] = [[sys.executable, "-c",
+                "import os; assert 'EG_CI_JUNIT_PATH' not in os.environ"]]
+            cfg["tests"][0]["command"] = [sys.executable, "-c",
+                "import os; assert 'EG_CI_JUNIT_PATH' not in os.environ"]
+            for lane in cfg["tests"][1:3]:
+                lid = lane["id"]
+                xml = '<testsuite tests="1"><testcase name="'+lid+'"/></testsuite>'
+                if behavior == "junit-repeat":
+                    xml = '<testsuite><testcase name="same"/></testsuite>'
+                elif lid == "unit" and behavior == "junit-skip":
+                    xml = '<testsuite><testcase name="skip"><skipped/></testcase></testsuite>'
+                elif lid == "unit" and behavior == "junit-zero":
+                    xml = '<testsuite tests="0"/>'
+                elif lid == "unit" and behavior == "junit-conflict":
+                    xml = '<testsuite><testcase name="fail"><failure/></testcase></testsuite>'
+                code = "import os; from pathlib import Path; p=Path(os.environ['EG_CI_JUNIT_PATH']); assert not p.exists(); "
+                if lid == "unit" and behavior == "junit-missing":
+                    code += "pass"
+                elif lid == "unit" and behavior == "junit-symlink":
+                    code += "p.symlink_to('/dev/null')"
+                elif lid == "unit" and behavior == "junit-fifo":
+                    code += "os.mkfifo(p)"
+                elif lid == "unit" and behavior == "junit-large":
+                    code += "p.write_bytes(b'x' * 512001)"
+                else:
+                    code += "p.write_text("+repr(xml)+")"
+                lane["command"] = [sys.executable, "-c", code]
         if behavior == "dirty":
             cfg["tests"][1]["command"] = [sys.executable, "-c", "from pathlib import Path; Path('src/worker.py').write_text('dirty')"]
         if behavior == "wrong-runner":
@@ -4538,6 +4566,54 @@ class AcceptedRunTests(unittest.TestCase):
             _, _, run, _, record = self.fixture(Path(d)/"repo", behavior="wrong-runner")
             self.assertIn("RUNNER_LABEL_MISMATCH", run().stderr)
             self.assertFalse(record.exists())
+
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_collected_junit_per_lane_and_v0_is_not_test_pass(self):
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                _, _, run, plan, _ = self.fixture(Path(d)/"repo", mode, "junit-pass")
+                p = run("--collect-junit")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                result = json.loads(p.stdout)
+                self.assertEqual(result["plan_sha256"], plan["plan_sha256"])
+                self.assertEqual(result["reported_test_status"], "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
+                self.assertTrue(result["test_report_collected"])
+                self.assertEqual(result["report_provenance"], "COMMAND_GENERATED_UNVERIFIED")
+                self.assertEqual(result["test_status"], "UNVERIFIED")
+                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+                reports = [row["test_report"] for row in result["lane_receipts"]]
+                self.assertEqual(reports[0]["status"], "V0_NONTEST_COMMAND")
+                self.assertIsNone(reports[0]["counts"])
+                self.assertEqual([r["counts"]["passed"] for r in reports[1:]], [1, 1])
+                self.assertNotEqual(reports[1]["report_sha256"], reports[2]["report_sha256"])
+                self.assertNotIn("junit.xml", p.stdout)
+                self.assertNotIn("testcase", p.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_missing_zero_skip_invalid_and_reused_reports_block(self):
+        for behavior, status, lane_index in (
+            ("junit-missing", "TEST_REPORT_MISSING", 1),
+            ("junit-zero", "ZERO_TESTS_REPORTED", 1),
+            ("junit-skip", "ALL_TESTS_SKIPPED_REPORTED", 1),
+            ("junit-conflict", "EXIT_REPORT_CONFLICT", 1),
+            ("junit-symlink", "INVALID_TEST_REPORT", 1),
+            ("junit-fifo", "INVALID_TEST_REPORT", 1),
+            ("junit-large", "INVALID_TEST_REPORT", 1),
+            ("junit-repeat", "REPEATED_REPORT_BYTES", 2),
+        ):
+            with self.subTest(behavior=behavior), tempfile.TemporaryDirectory() as d:
+                _, _, run, _, _ = self.fixture(Path(d)/"repo", behavior=behavior)
+                p = run("--collect-junit")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                result = json.loads(p.stdout)
+                self.assertEqual(result["reported_test_status"], "REVIEW_REQUIRED")
+                self.assertEqual(result["stop_reason"], "LANE_TEST_REPORT_REVIEW_REQUIRED")
+                self.assertEqual(result["lane_receipts"][lane_index]["test_report"]["status"], status)
+                if lane_index == 1:
+                    self.assertEqual(result["lane_receipts"][2]["status"], "NOT_RUN")
+                self.assertEqual(result["test_validity"], "UNVERIFIED")
+                self.assertTrue(result["review_required"])
 
 
 if __name__ == "__main__":
