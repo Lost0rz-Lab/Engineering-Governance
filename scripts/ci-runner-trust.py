@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-closed authorization for the first-party, manual Governance Mac pilot.
+"""Central first-party manual-dispatch trust contract.
 
-Run only on the GitHub-hosted control job of the allowlisted workflow. This
-is a pilot-specific contract, not an authorization service for arbitrary PRs.
+The accepted Governance pilot is the only executable target. A VWL shadow
+profile checks identity without issuing any runner authorization. The
+GitHub runner-group policy remains the external enforcement boundary.
 """
 from __future__ import annotations
 
@@ -20,14 +21,32 @@ REF = "refs/heads/main"
 WORKFLOW_REF = REPO + "/.github/workflows/ci-macos-pilot.yml@" + REF
 
 
-def authorize(env, event):
-    """Authorize only an explicit first-attempt owner dispatch of exact main SHA."""
+# These identities belong to the reviewed Governance source, never to
+# workflow inputs, candidate files, repository variables, or caller commands.
+# A new executable profile requires a separate reviewed migration.
+_TARGETS = {
+    REPO_ID: (REPO, WORKFLOW_REF, "pilot"),
+    "1456302039": (
+        "Lost0rz-Lab/VideoWorkflowLab",
+        "Lost0rz-Lab/VideoWorkflowLab/.github/workflows/vwl-runner-trust-shadow.yml@" + REF,
+        "shadow",
+    ),
+}
+
+
+def _validate_dispatch(env, event, *, mode):
+    """Validate direct first-attempt dispatch; no PR or caller-selected target."""
+    repo_id = env.get("GITHUB_REPOSITORY_ID")
+    target = _TARGETS.get(repo_id)
+    if target is None or target[2] != mode:
+        raise ValueError("TRUST_TARGET_NOT_ENABLED")
+    repo, workflow_ref, _ = target
     checks = {
         "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REPOSITORY": REPO,
-        "GITHUB_REPOSITORY_ID": REPO_ID,
+        "GITHUB_REPOSITORY": repo,
+        "GITHUB_REPOSITORY_ID": repo_id,
         "GITHUB_REF": REF,
-        "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
+        "GITHUB_WORKFLOW_REF": workflow_ref,
         "GITHUB_ACTOR": OWNER,
         "GITHUB_ACTOR_ID": OWNER_ID,
         "GITHUB_TRIGGERING_ACTOR": OWNER,
@@ -44,9 +63,9 @@ def authorize(env, event):
     repository = event.get("repository")
     sender = event.get("sender")
     inputs = event.get("inputs")
-    if (not isinstance(repository, dict) or repository.get("full_name") != REPO
+    if (not isinstance(repository, dict) or repository.get("full_name") != repo
             or type(repository.get("id")) is not int
-            or str(repository["id"]) != REPO_ID
+            or str(repository["id"]) != repo_id
             or repository.get("default_branch") != "main"):
         raise ValueError("TRUST_EVENT_REPOSITORY_MISMATCH")
     if (not isinstance(sender, dict) or sender.get("login") != OWNER
@@ -59,9 +78,26 @@ def authorize(env, event):
     return sha
 
 
+def authorize(env, event):
+    """Only the existing Governance pilot can emit executable SHA authority."""
+    return _validate_dispatch(env, event, mode="pilot")
+
+
+def check_shadow(env, event):
+    """Check identity only; never return a SHA or execution authority."""
+    _validate_dispatch(env, event, mode="shadow")
+
+
 def main():
     try:
         payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        args = sys.argv[1:]
+        if args == ["--shadow"]:
+            check_shadow(os.environ, payload)
+            print("EG_RUNNER_TRUST_SHADOW_PASS / EXECUTION_NOT_AUTHORIZED")
+            return 0
+        if args:
+            raise ValueError("TRUST_MODE_INVALID")
         sha = authorize(os.environ, payload)
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
             stream.write("authorized_sha=" + sha + "\n")
