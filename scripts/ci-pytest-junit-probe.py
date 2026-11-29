@@ -26,7 +26,7 @@ def main():
     spec.loader.exec_module(router)
     base = "a" * 40
     policy = {"contract": "EG_SKIP_POLICY_V1", "accepted_ref": base, "lane_id": "unit",
-              "rules": [{"classname": "test_probe", "name": "test_optional",
+              "rules": [{"classname": "tests.test_probe", "name": "test_optional",
                          "condition": "runtime-unavailable"}]}
     common = "import pytest\n\ndef test_pass(): pass\n"
     skip = "@pytest.mark.skip(reason='optional runtime')\ndef test_optional(): pass\n"
