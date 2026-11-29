@@ -1860,6 +1860,12 @@ class DualModePreviewTests(unittest.TestCase):
             lambda c: c["tests"][0].update(command="true"),
             lambda c: c["tests"][0].update(tier="V0", requires=["full"]),
             lambda c: c["tests"][0].update(tier="V3", requires=["full"]),
+            lambda c: c["tests"][0].update(tier="V3", supersedes=["full"]),
+            lambda c: c["tests"][1].update(paths=["src/**"]),
+            lambda c: c["tests"][1].update(exclude_paths=["src/**"]),
+            lambda c: c["tests"][1].update(include_docs=True),
+            lambda c: c["classification"].update(DOCUMENTATION=["docs/**"]),
+            lambda c: c["classification"].update(DOCUMENTATION=["src/rfq/service.py"]),
             lambda c: c["tests"][0].update(fork_safe=True, runner=["self-hosted"]),
             lambda c: c.update(documentation_paths=["**"]),
         ):
@@ -1876,6 +1882,119 @@ class DualModePreviewTests(unittest.TestCase):
         cfg["classification"]["SHARED_RUNTIME"] = ["src/auth.py"]
         self.assertEqual(ci.classify_preview_path(cfg, "src/auth.py")["reason"],
                          "conflicting_explicit_classification")
+
+    def test_preview_real_project_configuration_and_document_types(self):
+        cfg = self.domain_catalog()
+        cases = {
+            "backend/conftest.py": "TEST_INFRASTRUCTURE",
+            "backend/ops_api/conftest.py": "TEST_INFRASTRUCTURE",
+            "remote-orbit/SelfTests/main.swift": "TEST_ONLY",
+            "playwright.config.ts": "TEST_CONFIG",
+            "vitest.config.mts": "TEST_CONFIG",
+            "apps/web/tsconfig.test.json": "TEST_CONFIG",
+            "requirements-asr.txt": "DEPENDENCY",
+            "requirements/dev.txt": "DEPENDENCY",
+            "apps/web/tsconfig.build.json": "BUILD_CONFIG",
+            "docs/STATIC_RELEASE_LOCAL_WORKFLOW.md": "UNKNOWN",
+            "docs/PRODUCTION_LAUNCH_READINESS_DECISIONS.md": "UNKNOWN",
+            "docs/SCRIPT_FIRST_UNIFIED_BASELINE_20261124.md": "UNKNOWN",
+            "docs/diagnostics/ADR-0001-single-diagnostic-authority.md": "UNKNOWN",
+            "docs/plan.md": "DOCUMENTATION",
+            "docs/requirements-asr.txt": "DEPENDENCY",
+        }
+        for path, kind in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(ci.classify_preview_path(cfg, path)["kind"], kind)
+        cfg["classification"]["DOCUMENTATION"] = ["docs/STATIC_RELEASE_LOCAL_WORKFLOW.md"]
+        ci.validate_preview_catalog(cfg)
+        path = "docs/STATIC_RELEASE_LOCAL_WORKFLOW.md"
+        self.assertEqual(ci.classify_preview_path(cfg, path)["kind"], "DOCUMENTATION")
+        for special in ({"executable": True}, {"nonregular": True}):
+            result = ci.classify_preview_path(cfg, path, **special)
+            self.assertEqual(result["kind"], "UNKNOWN")
+        cfg["classification"]["SECURITY"].append(path)
+        result = ci.classify_preview_path(cfg, path)
+        self.assertEqual(result["kind"], "UNKNOWN")
+        self.assertIn("SECURITY", result["impact_flags"])
+        self.assertTrue(result["classification_conflict"])
+
+    def test_preview_keeps_security_and_contract_attributes(self):
+        cfg = self.domain_catalog()
+        path = ".github/workflows/ci.yml"
+        cfg["classification"]["SECURITY"].append(path)
+        cfg["domains"][0]["public_contracts"].append(path)
+        result = ci.classification_preview(cfg, [path], "a"*40, "b"*40, "digest")["changes"][0]
+        self.assertEqual(result["kind"], "CI_CONFIG")
+        self.assertEqual(result["impact_flags"], ["CI_CONFIG", "PUBLIC_CONTRACT", "SECURITY"])
+        self.assertEqual(result["contract_domains"], ["rfq"])
+        self.assertEqual(result["owner_candidates"], [])
+        self.assertTrue(result["classification_conflict"])
+        result = ci.classify_preview_path(cfg, path, nonregular=True)
+        self.assertEqual(result["kind"], "UNKNOWN")
+        self.assertIn("SECURITY", result["impact_flags"])
+
+    def test_preview_legacy_selection_compatibility_across_stages(self):
+        cfg = catalog()
+        cfg["tests"][2]["requires"] = ["node-unit"]
+        cfg["tests"][1]["fork_safe"] = True
+        examples = (
+            (["docs/plan.md"], "ready", "internal", [], False),
+            (["backend/rfq.py"], "ready", "internal", ["node-unit", "python-unit"], False),
+            (["packages/shared/api.ts"], "ready", "internal", ["node-unit"], False),
+            (["backend/rfq.py"], "ready", "fork", ["node-unit"], True),
+            (["unknown.bin"], "ready", "internal", ["smoke"], True),
+            (["scripts/ci/check.py"], "milestone", "internal", [], False),
+            (["docs/plan.md"], "release", "internal",
+             ["swift-unit", "node-unit", "python-unit", "smoke"], False),
+        )
+        for paths, stage, trust, expected, review in examples:
+            with self.subTest(paths=paths, stage=stage, trust=trust):
+                before = ci.select(cfg, paths, stage, "a"*40, "b"*40, "digest", source_trust=trust)
+                ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+                after = ci.select(cfg, paths, stage, "a"*40, "b"*40, "digest", source_trust=trust)
+                self.assertEqual(before, after)
+                self.assertEqual(after["selected_test_ids"], expected)
+                self.assertEqual(after["review_required"], review)
+
+    def test_preview_git_executable_evidence_for_rename_and_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "core.filemode", "true")
+            (repo / "docs").mkdir()
+            old = repo / "docs/old.md"
+            old.write_text("# original content\n")
+            old.chmod(0o755)
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("mv", "docs/old.md", "docs/new.md")
+            new = repo / "docs/new.md"
+            new.chmod(0o644)
+            git("add", "-A")
+            git("commit", "-qm", "rename")
+            head = git("rev-parse", "HEAD")
+            changed = ci.changes(repo, base, head)
+            executable = ci.preview_executable_paths(repo, base, head, changed)
+            self.assertIn("docs/old.md", executable)
+            self.assertIn("docs/new.md", changed)
+            result = ci.classification_preview(self.domain_catalog(), changed, base, head, "digest",
+                                                executable_paths=executable,
+                                                removed_paths=ci.removed_paths(repo, base, head))
+            by = {x["path"]: x for x in result["changes"]}
+            self.assertEqual(by["docs/old.md"]["kind"], "UNKNOWN")
+            self.assertTrue(by["docs/old.md"]["removed"])
+            new.chmod(0o755)
+            local = repo / "docs/local.md"
+            local.write_text("# local")
+            local.chmod(0o755)
+            changed = ci.changes(repo, base, head, True)
+            self.assertEqual(ci.preview_executable_paths(repo, base, head, changed, True),
+                             ["docs/local.md", "docs/new.md", "docs/old.md"])
 
     def test_cli_preview_never_executes_or_emits_github_outputs(self):
         with tempfile.TemporaryDirectory() as d:
