@@ -5210,6 +5210,67 @@ class PythonReportAdapterTests(unittest.TestCase):
             self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
             self.assertEqual(sorted(p.name for p in report_dir.iterdir()), ["junit.xml"])
 
+    def test_dynamic_pytest_groups_match_committed_inventory(self):
+        script = ROOT / "scripts/ci-python-junit.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            tests = project / "tests"
+            examples = project / "examples"
+            tests.mkdir(parents=True)
+            examples.mkdir()
+            names = ["test_bridge.py", "test_remotion.py", "test_remotion_bridge.py"]
+            for name in names + ["test_unrelated.py"]:
+                (tests / name).write_text("def test_one(): pass\n")
+            (examples / "one.json").write_text("{}")
+            (project / "pytest.py").write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "args=sys.argv[1:]\n"
+                "assert args[:3]==['-q','-p','no:cacheprovider']\n"
+                "assert args[5:]==['--','tests/test_bridge.py','tests/test_remotion.py','tests/test_remotion_bridge.py']\n"
+                "Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"one\"/></testsuite>')\n")
+            def git(*args):
+                subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
+            git("init", "-q")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "fixture")
+            reports = root / "reports"
+            reports.mkdir()
+            report = reports / "junit.xml"
+            groups = ("--group", "test_*remotion*.py", "--group", "test_*bridge*.py",
+                      "--validate-json-examples")
+            def invoke(*args):
+                return subprocess.run([sys.executable, "-B", str(script), "pytest-groups", *args],
+                                      cwd=project, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                      capture_output=True, text=True)
+            for args in (("--group", "../test_*.py"), ("--group", "test_*absent*.py"),
+                         ("--group", "test_*bridge*.py", "--group", "test_*bridge*.py")):
+                self.assertNotEqual(invoke(*args).returncode, 0)
+                self.assertFalse(report.exists())
+            extra = tests / "test_untracked_bridge.py"
+            extra.write_text("pass")
+            self.assertNotEqual(invoke(*groups).returncode, 0)
+            self.assertFalse(report.exists())
+            extra.unlink()
+            (examples / "one.json").write_text("{")
+            self.assertNotEqual(invoke(*groups).returncode, 0)
+            self.assertFalse(report.exists())
+            (examples / "one.json").write_text("{}")
+            missing = tests / "test_bridge.py"
+            missing.unlink()
+            self.assertNotEqual(invoke(*groups).returncode, 0)
+            self.assertFalse(report.exists())
+            missing.symlink_to("test_remotion.py")
+            self.assertNotEqual(invoke(*groups).returncode, 0)
+            self.assertFalse(report.exists())
+            missing.unlink()
+            missing.write_text("def test_one(): pass\n")
+            p = invoke(*groups)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
+            self.assertEqual(sorted(p.name for p in reports.iterdir()), ["junit.xml"])
+
 
 
 if __name__ == "__main__":
