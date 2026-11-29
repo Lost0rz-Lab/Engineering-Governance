@@ -331,6 +331,71 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("needs: [select-engine, contracts, v2-candidate]", result)
         self.assertIn("if: always() && github.event_name == 'pull_request'", result)
 
+    def test_ready_engine_selector_uses_committed_identity_and_control_diff(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        block = workflow.split("\n  select-engine:\n", 1)[1].split("\n  contracts:\n", 1)[0]
+        script = "\n".join(line[10:] for line in block.split("        run: |\n", 1)[1].splitlines())
+        cases = (
+            ("ordinary", "README.md", False, {}, "v2"),
+            ("control", ".github/ci-capabilities.json", False, {}, "v1"),
+            ("host", "skills/ci-governance/scripts/ci-host-shadow.py", False, {}, "v1"),
+            ("workflow", ".github/workflows/governance-contract-checks.yml", False, {}, "v1"),
+            ("accepted_drift", "README.md", True, {}, "v1"),
+            ("fork", "README.md", False, {"HEAD_REPO": "fork/project"}, "v1"),
+            ("other_base", "README.md", False, {"BASE_REF": "feature"}, "v1"),
+            ("bad_setting", "README.md", False, {"REQUESTED": "invalid"}, None),
+            ("wrong_head", "README.md", False, {"HEAD": "0"*40}, None),
+            ("wrong_pin", "README.md", False, {"PIN": "0"*40}, None),
+        )
+        for label, path, drift, overrides, expected in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = root / "project"
+                project.mkdir()
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(project), *args],
+                                                   stderr=subprocess.STDOUT, text=True).strip()
+                def write(name, value):
+                    file = project / name
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(value, encoding="utf-8")
+                git("init", "-q", "-b", "main")
+                git("config", "user.name", "test")
+                git("config", "user.email", "test@example.invalid")
+                git("config", "commit.gpgsign", "false")
+                write("README.md", "base\n")
+                write("skills/ci-governance/scripts/ci-router.py", "base\n")
+                git("add", ".")
+                git("commit", "-qm", "pin")
+                pin = git("rev-parse", "HEAD")
+                if drift:
+                    write("skills/ci-governance/scripts/ci-router.py", "accepted drift\n")
+                    git("add", ".")
+                    git("commit", "-qm", "accepted control drift")
+                base = git("rev-parse", "HEAD")
+                git("update-ref", "refs/remotes/origin/main", base)
+                git("checkout", "-qb", "candidate")
+                write(path, "candidate\n")
+                git("add", ".")
+                git("commit", "-qm", "candidate")
+                head = git("rev-parse", "HEAD")
+                git("checkout", "-q", "main")
+                git("merge", "--no-ff", "-m", "tested merge", "candidate")
+                output = root / "output"
+                env = dict(os.environ, REQUESTED="v2", BASE=base, HEAD=head,
+                           HEAD_REPO="example/project", BASE_REPO="example/project", BASE_REF="main",
+                           DEFAULT_BRANCH="main", PIN=pin, GITHUB_SHA=git("rev-parse", "HEAD"),
+                           GITHUB_REPOSITORY="example/project", GITHUB_OUTPUT=str(output))
+                env.update(overrides)
+                proc = subprocess.run(["bash", "-c", script], cwd=project, env=env,
+                                      capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual(output.read_text().splitlines(), ["engine=" + expected])
+
     def test_ready_engine_result_rejects_skip_failure_and_ambiguous_execution(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
         block = workflow.split("\n  ready-result:\n", 1)[1].split("        run: |\n", 1)[1]
