@@ -2865,6 +2865,53 @@ class LightweightTargetPreviewTests(unittest.TestCase):
         self.assertEqual([x["status"] for x in p["target_proposals"]],
                          ["TARGET_BLOB_TOO_LARGE", "TARGET_BLOB_TOO_LARGE", "TARGET_PREVIEW_BUDGET_EXCEEDED"])
 
+
+    def test_native_node_cli_exact_head_and_nonregular_blob_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(LightweightFoundationTests.cfg("node")))
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            manifest = repo / "package.json"
+            manifest.write_text('{"scripts":{"test":"node --test --test-timeout=15000 tests/*.test.js"}}')
+            for name in ("worker", "large", "linked"):
+                (repo / f"src/{name}.js").write_text("export const x = 1;\n")
+            test = repo / "tests/worker.test.js"
+            test.write_text("import test from 'node:test';\ntest('worker', () => {});\n")
+            (repo / "tests/large.test.js").write_text("x" * (ci.TARGET_BLOB_LIMIT + 1))
+            (repo / "tests/linked.test.js").symlink_to("worker.test.js")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            for name in ("worker", "large", "linked"):
+                (repo / f"src/{name}.js").write_text("export const x = 2;\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            original = manifest.read_bytes()
+            manifest.write_text('{"scripts":{"test":"npm run arbitrary"}}')
+            proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                   "--repo-root", d, "--base", base, "--head", head],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            by = {x["path"]: x for x in p["target_proposals"]}
+            self.assertEqual(by["src/worker.js"]["status"], "STATIC_RECIPE_PROPOSED")
+            self.assertEqual(by["src/worker.js"]["proposal"]["argv"],
+                             ["node", "--test", "--test-timeout=15000", "./tests/worker.test.js"])
+            import hashlib
+            self.assertEqual(by["src/worker.js"]["proposal"]["evidence_blobs"][1]["sha256"],
+                             hashlib.sha256(original).hexdigest())
+            self.assertEqual(by["src/large.js"]["status"], "TARGET_BLOB_TOO_LARGE")
+            self.assertEqual(by["src/linked.js"]["status"], "TEST_MAPPING_REQUIRED")
+            self.assertFalse(p["execution_allowed"])
+            self.assertEqual(p["test_status"], "NOT_RUN")
+
     def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
         for adapter, path, inventory, status in (
             ("swift-package", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),

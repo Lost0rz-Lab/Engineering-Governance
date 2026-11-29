@@ -1578,10 +1578,11 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_TREE")
     if not SHA.fullmatch(head) or classification.get("head") != head:
         raise RouteError("TARGET_PREVIEW_HEAD_MISMATCH")
+    special = set(nonregular_paths)
+    inventory = set(inventory) - special
     plan = lightweight_plan_preview(config, classification, inventory, stage=stage,
                                     source_trust=source_trust)
-    inventory = set(inventory)
-    all_paths = inventory | set(nonregular_paths)
+    all_paths = inventory | special
     root = config.get("adapter_options", {}).get("root", ".")
     adapter = config["adapter"]
     targets = []
