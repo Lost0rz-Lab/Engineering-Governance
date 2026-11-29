@@ -142,7 +142,7 @@ def dynamic_pytest_files(root, groups, validate_json_examples, accepted_base):
     return files
 
 
-def run_pytest(files, report, root):
+def run_pytest(files, report, root, *, reject_xpass=False):
     for name in files:
         if not TEST_FILE.fullmatch(name):
             raise ValueError("explicit tests/test_*.py paths required")
@@ -155,9 +155,11 @@ def run_pytest(files, report, root):
     # fresh temporary report, then publish it with exclusive creation.
     with tempfile.TemporaryDirectory(prefix="pytest-", dir=report.parent) as directory:
         temporary = Path(directory) / "report.xml"
+        entry = ([sys.executable, "-I", "-B", str(Path(__file__).resolve().with_name("ci-pytest-strict.py"))]
+                 if reject_xpass else [sys.executable, "-m", "pytest"])
         proc = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-             "--junitxml", str(temporary), "--", *files], cwd=root, env=env,
+            entry + ["-q", "-p", "no:cacheprovider",
+                     "--junitxml", str(temporary), "--", *files], cwd=root, env=env,
             stdout=sys.stderr, check=False)
         if not temporary.is_file() or temporary.is_symlink():
             return proc.returncode or 1
@@ -179,11 +181,13 @@ def main():
     unit.add_argument("--pattern", required=True)
     pytest = commands.add_parser("pytest")
     pytest.add_argument("files", nargs="+")
+    pytest.add_argument("--reject-xpass", action="store_true")
     dynamic = commands.add_parser("pytest-groups")
     dynamic.add_argument("--group", action="append", required=True)
     dynamic.add_argument("--accepted-base", required=True,
                          help="Exact accepted commit supplied by trusted host")
     dynamic.add_argument("--validate-json-examples", action="store_true")
+    dynamic.add_argument("--reject-xpass", action="store_true")
     args = parser.parse_args()
     root = Path.cwd().resolve()
     try:
@@ -198,8 +202,8 @@ def main():
             files = dynamic_pytest_files(root, args.group, args.validate_json_examples,
                                          args.accepted_base)
             print("Selected committed test files:", *files, sep="\n", file=sys.stderr)
-            return run_pytest(files, report, root)
-        return run_pytest(args.files, report, root)
+            return run_pytest(files, report, root, reject_xpass=args.reject_xpass)
+        return run_pytest(args.files, report, root, reject_xpass=args.reject_xpass)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print("EG_CI_PYTHON_REPORT_FAILED: " + str(exc), file=sys.stderr)
         return 2
