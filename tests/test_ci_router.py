@@ -4715,10 +4715,10 @@ class AcceptedRunTests(unittest.TestCase):
             project = Path(d)
             for directory in ("skills/ci-governance/scripts", "scripts", "tests"):
                 (project / directory).mkdir(parents=True)
-                (project / directory / "valid.py").write_text("x = 1\\n")
+                (project / directory / "valid.py").write_text("x = 1\n")
             host.self_compile_sources(project, dict(os.environ))
             self.assertEqual(list(project.rglob("__pycache__")), [])
-            (project / "tests/invalid.py").write_text("def invalid(\\n")
+            (project / "tests/invalid.py").write_text("def invalid(\n")
             with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_COMPILE_FAILED"):
                 host.self_compile_sources(project, dict(os.environ))
             self.assertEqual(list(project.rglob("__pycache__")), [])
