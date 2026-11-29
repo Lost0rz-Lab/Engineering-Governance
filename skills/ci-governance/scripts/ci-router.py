@@ -19,6 +19,12 @@ from pathlib import Path
 
 CONTRACT = "EG_CI_CAPABILITIES_V1"
 PLAN = "EG_CI_PLAN_V1"
+PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
+PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
+PREVIEW_ADAPTERS = ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode", "shell")
+PREVIEW_SCOPES = ("focused", "module", "domain", "affected", "integration", "full")
+PREVIEW_EXPLICIT_KINDS = ("GOVERNANCE_CONTRACT", "PUBLIC_CONTRACT", "SHARED_RUNTIME",
+                          "SECURITY", "TEST_ONLY", "BUILD_CONFIG", "DEPENDENCY")
 SHA = re.compile(r"[0-9a-f]{40,64}\Z")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 STAGES = ("draft", "focused", "milestone", "ready", "release", "none")
@@ -501,7 +507,7 @@ def validate(config):
     return config
 
 
-def load(repo, base, path, source):
+def read_catalog(repo, base, path, source):
     if not safe_path(path):
         raise RouteError("INVALID_CONFIG_PATH")
     if source in ("base", "head"):
@@ -520,9 +526,224 @@ def load(repo, base, path, source):
     if len(raw) > 256000:
         raise RouteError("CONFIG_TOO_LARGE")
     try:
-        return validate(json.loads(raw)), hashlib.sha256(raw).hexdigest()
+        return json.loads(raw), hashlib.sha256(raw).hexdigest()
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise RouteError("INVALID_CONFIG_JSON") from exc
+
+
+
+def load(repo, base, path, source):
+    cfg, digest = read_catalog(repo, base, path, source)
+    if isinstance(cfg, dict) and cfg.get("contract") == PREVIEW_CONTRACT:
+        raise RouteError("V2_PREVIEW_ONLY_USE_PREVIEW")
+    return validate(cfg), digest
+
+
+# EG-CI01: inspection only. No new execution authority or replacement plan.
+def _preview_patterns(value, *, docs=False, required=False):
+    if (not isinstance(value, list) or len(value) > 256
+            or (required and not value)
+            or any(not isinstance(p, str) for p in value)
+            or len(set(value)) != len(value)):
+        raise RouteError("INVALID_V2_PATTERNS")
+    for pattern in value:
+        if docs:
+            validate_doc_pattern(pattern)
+        else:
+            match(pattern, "example.py")
+            if pattern in ("**", "*"):
+                raise RouteError("V2_UNBOUNDED_PATTERN")
+    return value
+
+
+def validate_preview_catalog(config):
+    """Validate V1 unchanged, or V2 draft declarations strictly as data."""
+    if not isinstance(config, dict):
+        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
+    if config.get("contract") == CONTRACT:
+        return validate(config)
+    if config.get("contract") != PREVIEW_CONTRACT:
+        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
+    mode = config.get("mode")
+    if mode not in ("domain", "lightweight"):
+        raise RouteError("INVALID_V2_MODE")
+    common = {"contract", "mode", "documentation_paths", "classification", "tests"}
+    allowed = common | ({"domains"} if mode == "domain" else {"adapter", "adapter_options"})
+    if set(config) - allowed:
+        raise RouteError("UNKNOWN_V2_CATALOG_FIELD")
+    _preview_patterns(config.get("documentation_paths", []), docs=True)
+    classification = config.get("classification", {})
+    if not isinstance(classification, dict) or set(classification) - set(PREVIEW_EXPLICIT_KINDS):
+        raise RouteError("INVALID_V2_CLASSIFICATION")
+    for patterns in classification.values():
+        _preview_patterns(patterns, required=True)
+    domain_ids = set()
+    if mode == "domain":
+        domains = config.get("domains")
+        if not isinstance(domains, list) or not 1 <= len(domains) <= 48:
+            raise RouteError("INVALID_V2_DOMAINS")
+        for domain in domains:
+            if not isinstance(domain, dict) or set(domain) - {"id", "paths", "public_contracts"}:
+                raise RouteError("INVALID_V2_DOMAIN")
+            name = domain.get("id")
+            if not isinstance(name, str) or not ID.fullmatch(name) or name in domain_ids:
+                raise RouteError("INVALID_V2_DOMAIN_ID")
+            domain_ids.add(name)
+            _preview_patterns(domain.get("paths"), required=True)
+            _preview_patterns(domain.get("public_contracts", []))
+    else:
+        if config.get("adapter") not in PREVIEW_ADAPTERS:
+            raise RouteError("INVALID_V2_ADAPTER")
+        options = config.get("adapter_options", {})
+        if not isinstance(options, dict) or set(options) - {"root", "project", "scheme", "test_target"}:
+            raise RouteError("INVALID_V2_ADAPTER_OPTIONS")
+        for key, val in options.items():
+            if not isinstance(val, str) or not val or len(val) > 256 or val.startswith("-"):
+                raise RouteError("INVALID_V2_ADAPTER_OPTION")
+            if key in ("root", "project"):
+                if val != "." and not safe_path(val):
+                    raise RouteError("INVALID_V2_ADAPTER_OPTION")
+            elif not re.fullmatch(r"[A-Za-z0-9_. -]+", val):
+                raise RouteError("INVALID_V2_ADAPTER_OPTION")
+    tests = config.get("tests", [])
+    if not isinstance(tests, list) or len(tests) > 48 or (mode == "domain" and not tests):
+        raise RouteError("INVALID_V2_TEST_CATALOG")
+    compatible = []
+    tiers = {}
+    allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
+                    "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
+                    "stages", "exclude_paths", "include_docs"}
+    for lane in tests:
+        if not isinstance(lane, dict) or set(lane) - allowed_lane:
+            raise RouteError("INVALID_V2_TEST_ENTRY")
+        scope, tier = lane.get("scope"), lane.get("tier")
+        if scope not in PREVIEW_SCOPES or tier not in ("V0", "V1", "V2", "V3"):
+            raise RouteError("INVALID_V2_SCOPE_OR_TIER")
+        members = lane.get("domains", [])
+        if (not isinstance(members, list) or any(not isinstance(n, str) for n in members)
+                or len(set(members)) != len(members) or set(members) - domain_ids):
+            raise RouteError("INVALID_V2_TEST_DOMAINS")
+        if mode == "domain" and scope in ("module", "domain", "integration") and not members:
+            raise RouteError("V2_TEST_DOMAIN_REQUIRED")
+        if mode == "lightweight" and scope == "domain":
+            raise RouteError("V2_DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
+        # Full suite declarations are never treated as path-triggered preview coverage.
+        if scope != "full":
+            _preview_patterns(lane.get("paths"), required=True)
+        else:
+            _preview_patterns(lane.get("paths", []))
+        # Reuse V1's command/runner/dependency validation; V0 is checked separately.
+        compat = {k: v for k, v in lane.items() if k not in ("scope", "domains")}
+        compat["tier"] = "V1" if tier == "V0" else tier
+        if scope == "full" and not compat.get("paths"):
+            compat["paths"] = ["**"]  # validation only; never selected or executed
+        compatible.append(compat)
+        name = lane.get("id")
+        if not isinstance(name, str) or not ID.fullmatch(name) or name in tiers:
+            raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
+        tiers[name] = int(tier[1])
+    if compatible:
+        validate({"contract": CONTRACT, "tests": compatible})
+        for lane in tests:
+            for key in ("requires", "supersedes"):
+                if any(tiers[dep] > tiers[lane["id"]] for dep in lane.get(key, [])):
+                    raise RouteError("V2_TIER_ORDER")
+    return config
+
+
+def classify_preview_path(config, path, *, nonregular=False, removed=False):
+    """Classify without making a test-selection or documentation-exemption decision."""
+    if not safe_path(path):
+        raise RouteError("UNSAFE_PATH")
+    name = path.rsplit("/", 1)[-1].lower()
+    parts = path.lower().split("/")
+    v2 = config.get("contract") == PREVIEW_CONTRACT
+    candidates = []
+    public = False
+    if v2 and config["mode"] == "domain":
+        for domain in config["domains"]:
+            owned = any(match(p, path) for p in domain["paths"])
+            boundary = any(match(p, path) for p in domain.get("public_contracts", []))
+            if owned or boundary:
+                candidates.append(domain["id"])
+            public = public or boundary
+    explicit = sorted(kind for kind, patterns in config.get("classification", {}).items()
+                      if any(match(p, path) for p in patterns)) if v2 else []
+    if nonregular:
+        kind, reason = "UNKNOWN", "nonregular_git_mode"
+    elif path.startswith(".github/") and (path.endswith((".yml", ".yaml", ".json")) or path == ".github/CODEOWNERS"):
+        kind, reason = "CI_CONFIG", "ci_control_path"
+    elif name in ("agents.md", "skill.md") or (parts[0] in ("skills", "rules") and descriptive_doc(path)):
+        kind, reason = "GOVERNANCE_CONTRACT", "behavior_instruction"
+    elif name in ("package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+                  "pyproject.toml", "poetry.lock", "uv.lock", "package.swift", "package.resolved",
+                  "cargo.toml", "cargo.lock", "go.mod", "go.sum", "gemfile", "gemfile.lock",
+                  "requirements.txt", "requirements-dev.txt", "pom.xml", "build.gradle", "build.gradle.kts"):
+        kind, reason = "DEPENDENCY", "known_manifest_or_lockfile"
+    elif len(explicit) > 1 or (public and explicit and explicit != ["PUBLIC_CONTRACT"]):
+        kind, reason = "UNKNOWN", "conflicting_explicit_classification"
+    elif explicit:
+        kind, reason = explicit[0], "explicit_catalog_classification"
+    elif public:
+        kind, reason = "PUBLIC_CONTRACT", "declared_domain_contract"
+    elif descriptive_doc(path) and re.search(r"(?:^|[-_.])(?:contract|schema|runbook|policy|spec)(?:[-_.]|$)", name):
+        kind, reason = "UNKNOWN", "semantic_document_requires_classification"
+    elif descriptive_doc(path) and (any(match(p, path) for p in config.get("documentation_paths", []))
+                                   or (v2 and "/" not in path and name in ROOT_DOCS)):
+        kind, reason = "DOCUMENTATION", "descriptive_document_candidate"
+    elif name in ("makefile", "dockerfile", "cmakelists.txt", "tsconfig.json", "vite.config.ts",
+                  "project.pbxproj", "pytest.ini", "setup.cfg") or name.startswith("dockerfile."):
+        kind, reason = "BUILD_CONFIG", "known_build_configuration"
+    elif ("tests" in parts[:-1] or "__tests__" in parts[:-1]
+          or name.startswith("test_") or re.search(r"(?:_test|[.]test|[.]spec|tests)[.](?:py|js|jsx|ts|tsx|swift|go|rs)$", name)):
+        kind, reason = "TEST_ONLY", "test_path_convention"
+    elif name.endswith((".py", ".js", ".jsx", ".ts", ".tsx", ".swift", ".go", ".rs", ".java", ".kt", ".sh", ".c", ".h", ".cpp")):
+        kind, reason = "IMPLEMENTATION", "source_extension"
+    else:
+        kind, reason = "UNKNOWN", "no_reliable_classification"
+    return {"path": path, "kind": kind, "reason": reason,
+            "domain_candidates": sorted(candidates), "removed": removed,
+            "nonregular": nonregular}
+
+
+def classification_preview(config, changed, base, head, digest, *, nonregular_paths=(),
+                           removed_paths=()):
+    validate_preview_catalog(config)
+    nonregular, removed = set(nonregular_paths), set(removed_paths)
+    records = [classify_preview_path(config, path, nonregular=path in nonregular,
+                                     removed=path in removed) for path in sorted(set(changed))]
+    return {"contract": PREVIEW_REPORT, "catalog_contract": config["contract"],
+            "mode": config.get("mode") if config["contract"] == PREVIEW_CONTRACT else "legacy-v1",
+            "base": base, "head": head, "config_sha256": digest,
+            "changes": records, "coverage": "PREVIEW_ONLY", "test_status": "NOT_RUN",
+            "execution_allowed": False, "review_required": True,
+            "full_suite_claim": False}
+
+
+def run_classification_preview(args):
+    # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
+    if (args.github_output or args.output or args.trusted_ref or args.focused
+            or args.keep_going or args.jobs != 1):
+        raise RouteError("PREVIEW_READ_ONLY")
+    if not args.base:
+        raise RouteError("PREVIEW_REQUIRES_EXPLICIT_BASE")
+    if args.config_ref and args.config_source != "base":
+        raise RouteError("PREVIEW_CONFIG_REF_REQUIRES_BASE_SOURCE")
+    base = _resolve_commit_arg(args.repo_root, args.base)
+    head = _resolve_commit_arg(args.repo_root, args.head or "HEAD")
+    config_ref = (head if args.config_source == "head" else
+                  _resolve_commit_arg(args.repo_root, args.config_ref) if args.config_ref else base)
+    config, digest = read_catalog(args.repo_root, config_ref, args.config_path, args.config_source)
+    result = classification_preview(
+        config, changes(args.repo_root, base, head, args.worktree), base, head, digest,
+        nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
+        removed_paths=removed_paths(args.repo_root, base, head, args.worktree))
+    result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
+                               "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
+    result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
+    result["worktree_included"] = args.worktree
+    return result
+
 
 
 def shell(t):
@@ -1166,7 +1387,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -1193,6 +1414,8 @@ def main():
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
+        elif args.mode == "preview":
+            result = run_classification_preview(args)
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
