@@ -5235,13 +5235,14 @@ class PythonReportAdapterTests(unittest.TestCase):
             git("add", ".")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-qm", "fixture")
+            accepted = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
             reports = root / "reports"
             reports.mkdir()
             report = reports / "junit.xml"
             groups = ("--group", "test_*remotion*.py", "--group", "test_*bridge*.py",
                       "--validate-json-examples")
             def invoke(*args):
-                return subprocess.run([sys.executable, "-B", str(script), "pytest-groups", *args],
+                return subprocess.run([sys.executable, "-B", str(script), "pytest-groups", "--accepted-base", accepted, *args],
                                       cwd=project, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
                                       capture_output=True, text=True)
             for args in (("--group", "../test_*.py"), ("--group", "test_*absent*.py"),
@@ -5270,6 +5271,24 @@ class PythonReportAdapterTests(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(ci._junit_counts(report.read_text())[0]["passed"], 1)
             self.assertEqual(sorted(p.name for p in reports.iterdir()), ["junit.xml"])
+            report.unlink()
+            git("rm", "tests/test_bridge.py")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "remove one accepted test while both groups remain nonempty")
+            p = invoke(*groups)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("accepted dynamic inventory removed or renamed", p.stderr)
+            self.assertFalse(report.exists())
+            git("checkout", "--detach", accepted)
+            git("rm", "examples/one.json")
+            (examples / "two.json").write_text("{}")
+            git("add", "examples/two.json")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-qm", "replace accepted example")
+            p = invoke(*groups)
+            self.assertEqual(p.returncode, 2, p.stderr)
+            self.assertIn("accepted dynamic inventory removed or renamed", p.stderr)
+            self.assertFalse(report.exists())
 
 
 
