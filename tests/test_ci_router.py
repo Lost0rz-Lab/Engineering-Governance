@@ -4426,5 +4426,119 @@ class AcceptedPlanTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class AcceptedRunTests(unittest.TestCase):
+    def fixture(self, root, mode="lightweight", behavior="pass"):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+        root.mkdir()
+        git("init", "-q")
+        git("config", "user.name", "test")
+        git("config", "user.email", "test@example.invalid")
+        (root / ".github").mkdir()
+        (root / "src").mkdir()
+        cfg = AcceptedPlanTests.cfg(mode)
+        record = root.parent / "calls"
+        def command(name, fail=False):
+            code = "from pathlib import Path; p=Path("+repr(str(record))+"); p.write_text((p.read_text() if p.exists() else '')+"+repr(name+"\n")+")"
+            if fail:
+                code += "; raise SystemExit(7)"
+            return [sys.executable, "-c", code]
+        for lane in cfg["tests"][:3]:
+            lane["command"] = command(lane["id"], behavior == "fail" and lane["id"] == "unit")
+        cfg["tests"][0]["setup"] = [command("setup")]
+        if behavior == "dirty":
+            cfg["tests"][1]["command"] = [sys.executable, "-c", "from pathlib import Path; Path('src/worker.py').write_text('dirty')"]
+        if behavior == "wrong-runner":
+            cfg["tests"][2]["runner"] = ["macos-latest"]
+        (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+        (root / ".gitignore").write_text("ignored/\n")
+        (root / "src/worker.py").write_text("x=1\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        base = git("rev-parse", "HEAD")
+        git("update-ref", "refs/remotes/origin/main", base)
+        git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        (root / "src/worker.py").write_text("x=2\n")
+        git("commit", "-qam", "head")
+        head = git("rev-parse", "HEAD")
+        def invoke(mode, *flags):
+            return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", str(root),
+                                   "--trusted-ref", "auto", "--head", head, *flags],
+                                  capture_output=True, text=True)
+        p = invoke("accepted-plan")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        plan = json.loads(p.stdout)
+        self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW")
+        def run(*flags):
+            return invoke("accepted-run", "--expect-plan-sha256", plan["plan_sha256"],
+                          "--runner-label", "ubuntu-latest", *flags)
+        return git, invoke, run, plan, record
+
+    def test_explicit_execution_both_modes_reuses_lane_runner_in_order(self):
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                _, _, run, plan, record = self.fixture(Path(d)/"repo", mode)
+                p = run()
+                self.assertEqual(p.returncode, 0, p.stderr)
+                receipt = json.loads(p.stdout)
+                self.assertEqual(receipt["contract"], ci.ACCEPTED_V2_RUN)
+                self.assertEqual(receipt["plan_sha256"], plan["plan_sha256"])
+                self.assertEqual(receipt["command_status"], "ALL_SELECTED_COMMANDS_EXIT_ZERO")
+                self.assertEqual([x["id"] for x in receipt["lane_receipts"]], ["lint", "unit", "integration"])
+                self.assertEqual([x["command_exit_code"] for x in receipt["lane_receipts"]], [0, 0, 0])
+                self.assertEqual(record.read_text().splitlines(), ["setup", "lint", "unit", "integration"])
+                self.assertTrue(receipt["checkout_git_boundary_checks_passed"])
+                self.assertEqual(receipt["test_status"], "UNVERIFIED")
+                self.assertFalse(receipt["test_report_collected"])
+                self.assertFalse(receipt["runner_identity_verified"])
+                self.assertFalse(receipt["checkout_byte_attestation"])
+                self.assertFalse(receipt["sandbox_provided"])
+                self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
+                self.assertEqual(receipt["pruned_lane_ids"], [])
+
+    def test_failure_and_checkout_drift_preserve_unexecuted_receipts(self):
+        for behavior in ("fail", "dirty"):
+            with self.subTest(behavior=behavior), tempfile.TemporaryDirectory() as d:
+                _, _, run, _, record = self.fixture(Path(d)/"repo", behavior=behavior)
+                p = run()
+                self.assertEqual(p.returncode, 1, p.stderr)
+                receipt = json.loads(p.stdout)
+                self.assertEqual(receipt["command_status"], "INCOMPLETE_OR_FAILED")
+                self.assertEqual(receipt["lane_receipts"][-1]["status"], "NOT_RUN")
+                self.assertIsNone(receipt["lane_receipts"][-1]["command_exit_code"])
+                self.assertNotIn("integration", record.read_text())
+                if behavior == "fail":
+                    self.assertEqual(receipt["lane_receipts"][1]["command_exit_code"], 7)
+                    self.assertEqual(receipt["stop_reason"], "LANE_COMMAND_FAILED")
+                else:
+                    self.assertFalse(receipt["checkout_git_boundary_checks_passed"])
+                    self.assertEqual(receipt["stop_reason"], "ACCEPTED_RUN_WORKTREE_NOT_CLEAN")
+
+    def test_preflight_rejects_wrong_digest_runner_and_dirty_or_hidden_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"repo"
+            git, invoke, run, plan, record = self.fixture(root)
+            for flags in ([], ["--expect-plan-sha256", "0"*64, "--runner-label", "ubuntu-latest"],
+                          ["--expect-plan-sha256", plan["plan_sha256"], "--runner-label", "macos-latest"],
+                          ["--expect-plan-sha256", plan["plan_sha256"], "--runner-label", "ubuntu-latest", "--worktree"]):
+                self.assertEqual(invoke("accepted-run", *flags).returncode, 2)
+            self.assertEqual(invoke("accepted-plan", "--runner-label", "ubuntu-latest").returncode, 2)
+            (root / "ignored").mkdir()
+            (root / "ignored/file").write_text("ignored")
+            self.assertEqual(run().returncode, 2)
+            (root / "ignored/file").unlink()
+            (root / "ignored").rmdir()
+            git("update-index", "--assume-unchanged", "src/worker.py")
+            self.assertIn("UNSUPPORTED_INDEX_FLAGS", run().stderr)
+            git("update-index", "--no-assume-unchanged", "src/worker.py")
+            (root / "src/worker.py").write_text("dirty")
+            self.assertIn("WORKTREE_NOT_CLEAN", run().stderr)
+            self.assertFalse(record.exists())
+        with tempfile.TemporaryDirectory() as d:
+            _, _, run, _, record = self.fixture(Path(d)/"repo", behavior="wrong-runner")
+            self.assertIn("RUNNER_LABEL_MISMATCH", run().stderr)
+            self.assertFalse(record.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
