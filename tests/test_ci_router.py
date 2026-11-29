@@ -4648,7 +4648,8 @@ class AcceptedRunTests(unittest.TestCase):
         self.assertTrue(host.successful_receipt_consistent(plan, receipt))
         for key, value in (("reported_test_status", "NO_TEST_LANES_SELECTED"),
                            ("retained_lane_ids", []), ("stop_reason", "failure"),
-                           ("report_collection_requested", False), ("test_report_collected", False)):
+                           ("report_collection_requested", False), ("test_report_collected", False),
+                           ("test_report_collected", "true"), ("lane_receipts", [None])):
             with self.subTest(key=key):
                 bad = copy.deepcopy(receipt)
                 bad[key] = value
