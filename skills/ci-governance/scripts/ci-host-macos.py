@@ -103,21 +103,28 @@ def governance_checkout(governance, pin, env):
         raise HostError("MAC_HOST_GOVERNANCE_CHECKOUT_MISMATCH")
 
 
+ACCEPTED_CATALOG_PATHS = (".github/ci-capabilities.json",
+                          ".github/ci-capabilities-v2.preview.json")
+
+
 def run_pilot(args, project, governance, runtime, env):
+    if args.config_path not in ACCEPTED_CATALOG_PATHS:
+        raise HostError("MAC_HOST_UNAPPROVED_CATALOG_PATH")
     governance_checkout(governance, args.governance_sha, env)
     control = governance / "skills/ci-governance/scripts"
     router = load_module(control / "ci-router.py", "eg_mac_router")
     host = load_module(control / "ci-host-shadow.py", "eg_mac_receipt")
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", args.default_branch, "--base", args.base,
-              "--head", args.head, "--stage", args.stage]
+              "--head", args.head, "--stage", args.stage,
+              "--config-path", args.config_path]
     entry = [sys.executable, "-I", "-B", str(control / "ci-router.py")]
     rc, plan = host.command_json(entry + ["accepted-plan"] + common, env)
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
             or plan.get("base") != args.base or plan.get("head") != args.head
             or plan.get("config_ref") != args.base
             or plan.get("accepted_ref") != "refs/remotes/origin/" + args.default_branch
-            or plan.get("config_path") != ".github/ci-capabilities.json"
+            or plan.get("config_path") != args.config_path
             or plan.get("stage") != args.stage
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or plan.get("pruned_lane_ids") != []
@@ -199,6 +206,9 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", required=True)
     parser.add_argument("--default-branch", required=True)
+    parser.add_argument("--config-path", choices=ACCEPTED_CATALOG_PATHS,
+                        default=ACCEPTED_CATALOG_PATHS[0],
+                        help="Explicit host-selected committed V2 catalog (never candidate-controlled)")
     parser.add_argument("--runner-label", action="append", required=True)
     parser.add_argument("--stage", choices=("ready", "milestone"), default="ready")
     parser.add_argument("--allow-inert-gitlink", action="append", default=[])
