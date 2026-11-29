@@ -17,6 +17,7 @@ Route only tests warranted by actual Git diffs while keeping command execution b
 | Task need | Mode | Next reading |
 | --- | --- | --- |
 | Select or run affected/focused checks (`plan` / `run`) | `SELECT_AND_RUN` | **NONE (this file)** |
+| Preview lightweight affected lanes and test candidates (`lightweight-plan`) | `LIGHTWEIGHT_PLAN_PREVIEW` | [ci-routing.md](references/ci-routing.md) |
 | Preview affected V2 Domain lanes (`domain-plan`) | `DOMAIN_PLAN_PREVIEW` | [ci-routing.md](references/ci-routing.md) |
 | Preview V1/V2 change classifications without executing (`preview`) | `CLASSIFICATION_PREVIEW` | [ci-routing.md](references/ci-routing.md) |
 | Audit dead globs, symlinks, or unmapped files (`check-catalog`) | `VALIDATE_CATALOG` | **NONE (this file)** |

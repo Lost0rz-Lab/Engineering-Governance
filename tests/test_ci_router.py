@@ -2346,5 +2346,363 @@ class DomainPlanPreviewTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+
+class LightweightFoundationTests(unittest.TestCase):
+    @staticmethod
+    def cfg(adapter="python-pytest"):
+        return {"contract": ci.PREVIEW_CONTRACT, "mode": "lightweight",
+                "adapter": adapter, "documentation_paths": ["docs/**"]}
+
+    def plan(self, paths, inventory, cfg=None, **kw):
+        cfg = cfg or self.cfg()
+        events = kw.pop("change_events", None)
+        removed = kw.pop("removed_paths", ())
+        records = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest",
+                                            change_events=events, removed_paths=removed)
+        return ci.lightweight_plan_preview(cfg, records, inventory, **kw)
+
+    def test_shared_groups_and_status_exclusions(self):
+        cfg = self.cfg()
+        cfg["path_groups"] = {"source": ["src/**", ".github/**"]}
+        cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                         "path_groups": ["source"], "exclude_paths": ["src/fixtures/**"],
+                         "change_statuses": ["modified"], "runner": ["ubuntu-latest"],
+                         "command": ["true"], "fork_safe": True}]
+        paths = ["src/app.py", "src/new.py", "src/fixtures/a.py", ".github/workflows/ci.yml"]
+        events = {path: [{"status": "added" if path == "src/new.py" else "modified",
+                         "git_status": "A" if path == "src/new.py" else "M"}] for path in paths}
+        p = self.plan(paths, ["tests/test_app.py"], cfg, change_events=events)
+        self.assertEqual([x["id"] for x in p["selected"]], ["unit"])
+        self.assertEqual(p["selected"][0]["matched_files"], [".github/workflows/ci.yml", "src/app.py"])
+        self.assertEqual(p["selected"][0]["matched_count"], 2)
+        self.assertTrue(any(x["path"] == "src/new.py" for x in p["mapping_issues"]))
+        self.assertNotIn("paths", cfg["tests"][0])
+        for pattern in (["missing"], ["source", "source"]):
+            cfg["tests"][0]["path_groups"] = pattern
+            with self.assertRaises(ci.RouteError):
+                ci.validate_preview_catalog(cfg)
+        cfg["tests"][0]["path_groups"] = ["source"]
+        cfg["tests"][0]["scope"] = "full"
+        with self.assertRaises(ci.RouteError):
+            ci.validate_preview_catalog(cfg)
+
+    def test_domain_reuses_named_filter(self):
+        cfg = DomainPlanPreviewTests.cfg()
+        cfg["path_groups"] = {"rfq-source": ["src/rfq/**"]}
+        cfg["tests"][0].pop("paths")
+        cfg["tests"][0]["path_groups"] = ["rfq-source"]
+        p = ci.domain_plan_preview(cfg, ci.classification_preview(
+            cfg, ["src/rfq/service.py"], "a"*40, "b"*40, "digest"))
+        self.assertEqual([x["id"] for x in p["selected"]], ["rfq-unit"])
+        self.assertEqual(p["selected"][0]["matched_files"], ["src/rfq/service.py"])
+
+    def test_python_candidates_not_coverage_or_execution(self):
+        p = self.plan(["src/app.py", "docs/plan.md", "tests/test_other.py", "tests/test_removed.py"],
+                      ["tests/test_app.py", "tests/test_other.py", "tests/test_removed.py"],
+                      removed_paths=["tests/test_removed.py"])
+        by = {x["path"]: x for x in p["test_candidates"]}
+        self.assertEqual(by["src/app.py"]["candidate_files"], ["tests/test_app.py"])
+        self.assertEqual(by["tests/test_other.py"]["status"], "CHANGED_TEST_CANDIDATE")
+        self.assertEqual(by["tests/test_removed.py"]["status"], "DELETED_TEST_REVIEW")
+        self.assertNotIn("docs/plan.md", by)
+        self.assertEqual(p["selected"], [])
+        self.assertTrue(p["mapping_issues"])
+        self.assertFalse(p["execution_allowed"])
+        self.assertTrue(p["review_required"])
+        self.assertNotIn("matrix", p)
+        self.assertEqual(json.loads(json.dumps(p)), p)
+        self.assertFalse(any(x["coverage_proven"] for x in by.values()))
+
+    def test_adapter_candidates_root_and_ambiguity(self):
+        for adapter, source, matches in (
+            ("python-unittest", "pkg/src/worker.py", ["pkg/tests/test_worker.py", "pkg/other/tests/test_worker.py"]),
+            ("node", "pkg/src/worker.ts", ["pkg/tests/worker.test.ts", "pkg/tests/worker.spec.ts"]),
+            ("swift-xcode", "pkg/Sources/Window.swift", ["pkg/AppTests/WindowTests.swift", "pkg/Tests/WindowTests.swift"]),
+            ("swift-package", "pkg/Sources/Window.swift", ["pkg/Tests/WindowTests.swift", "pkg/OtherTests/WindowTests.swift"]),
+            ("shell", "pkg/src/task.sh", ["pkg/tests/test_task.sh", "pkg/tests/task_test.sh"]),
+        ):
+            cfg = self.cfg(adapter)
+            cfg["adapter_options"] = {"root": "pkg"}
+            p = self.plan([source], matches + ["other/tests/" + matches[0].rsplit("/", 1)[-1]], cfg)
+            self.assertEqual(p["test_candidates"][0]["status"], "AMBIGUOUS_TEST_CANDIDATES", adapter)
+            self.assertEqual(p["test_candidates"][0]["candidate_files"], sorted(matches), adapter)
+            self.assertEqual(p["selected"], [])
+
+    def test_candidate_helpers_and_duplicate_source_names_are_not_proof(self):
+        p = self.plan(["src/app.py"], ["src/app.py", "tests/app.py"])
+        self.assertEqual(p["test_candidates"][0]["status"], "TEST_MAPPING_REQUIRED")
+        p = self.plan(["src/app.py"], ["src/app.py", "other/app.py", "tests/test_app.py"])
+        item = p["test_candidates"][0]
+        self.assertEqual(item["status"], "AMBIGUOUS_SOURCE_CANDIDATES")
+        self.assertEqual(item["other_source_candidates"], ["other/app.py"])
+        self.assertFalse(item["coverage_proven"])
+
+    def test_filter_exclusion_order_and_unknown_status(self):
+        record = {"path": ".github/workflows/ci.yml", "statuses": ["modified"]}
+        self.assertTrue(ci.preview_filter_match(record, [".github/**"], statuses=["modified"]))
+        self.assertFalse(ci.preview_filter_match(record, ["**/*.yml", ".github/**"], [".github/**"]))
+        self.assertFalse(ci.preview_filter_match(record, [], [".github/**"]))
+        self.assertFalse(ci.preview_filter_match(record, [".github/**"], statuses=["added"]))
+        self.assertFalse(ci.preview_filter_match({"path": record["path"]}, [".github/**"],
+                                                 statuses=["modified"]))
+
+    def test_cli_status_rename_and_lightweight_preview(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(self.cfg()))
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src/old.py").write_text("x = 1\n")
+            (repo / "tests/test_new.py").write_text("def test_x(): pass\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("mv", "src/old.py", "src/new.py")
+            git("commit", "-qm", "rename")
+            common = ["--repo-root", d, "--base", base, "--head", "HEAD"]
+            def invoke(mode, *args):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, *common, *args],
+                                      capture_output=True, text=True)
+            p = invoke("lightweight-plan")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            out = json.loads(p.stdout)
+            self.assertEqual(out["contract"], ci.LIGHTWEIGHT_PLAN_PREVIEW)
+            by = {x["path"]: x for x in out["changes"]}
+            self.assertEqual(by["src/old.py"]["statuses"], ["deleted"])
+            self.assertEqual(by["src/new.py"]["statuses"], ["added"])
+            self.assertEqual(by["src/new.py"]["change_events"][0]["peer"], "src/old.py")
+            candidates = {x["path"]: x for x in out["test_candidates"]}
+            self.assertEqual(candidates["src/new.py"]["candidate_files"], ["tests/test_new.py"])
+            (repo / "src/local.py").write_text("x = 2\n")
+            (repo / "src/old.py").write_text("x = 3\n")
+            p = invoke("lightweight-plan", "--worktree")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            local = next(x for x in json.loads(p.stdout)["changes"] if x["path"] == "src/local.py")
+            self.assertEqual(local["statuses"], ["added"])
+            self.assertEqual(local["change_events"][0]["git_status"], "UNTRACKED")
+            old = next(x for x in json.loads(p.stdout)["changes"] if x["path"] == "src/old.py")
+            self.assertEqual(old["statuses"], ["added", "deleted"])
+            self.assertFalse(old["removed"])
+            for mode, flags in (("lightweight-plan", ["--output", str(repo / "out")]),
+                                ("lightweight-plan", ["--github-output", str(repo / "out")]),
+                                ("lightweight-plan", ["--preview-scope", "domain"]),
+                                ("plan", [])):
+                proc = invoke(mode, *flags)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse((repo / "out").exists())
+
+
+
+class FilterFusionTests(unittest.TestCase):
+    @staticmethod
+    def cfg(mode="lightweight"):
+        if mode == "domain":
+            cfg = DomainPlanPreviewTests.cfg()
+            cfg["tests"] = [cfg["tests"][0]]
+            cfg["tests"][0].pop("paths")
+        else:
+            cfg = LightweightFoundationTests.cfg()
+            cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                             "runner": ["ubuntu-latest"], "command": ["true"], "fork_safe": True}]
+        cfg["path_groups"] = {"source": ["src/rfq/**"]}
+        cfg["tests"][0]["include_rules"] = [
+            {"path_groups": ["source"], "statuses": ["added", "modified"]},
+            {"paths": ["src/rfq/legacy.py"], "statuses": ["deleted"]},
+        ]
+        cfg["tests"][0]["exclude_rules"] = [
+            {"paths": ["src/rfq/legacy.py"], "statuses": ["added"]},
+        ]
+        return cfg
+
+    @staticmethod
+    def plan(cfg, events):
+        records = ci.classification_preview(cfg, list(events), "a"*40, "b"*40, "digest",
+                                            change_events={p: [{"status": x, "git_status": "TEST"} for x in statuses]
+                                                           for p, statuses in events.items()})
+        if cfg["mode"] == "domain":
+            return ci.domain_plan_preview(cfg, records)
+        return ci.lightweight_plan_preview(cfg, records, [])
+
+    def test_per_rule_status_and_group_reuse_in_both_modes(self):
+        events = {"src/rfq/new.py": ["added"], "src/rfq/current.py": ["modified"],
+                  "src/rfq/legacy.py": ["deleted"], "src/rfq/other.py": ["deleted"]}
+        for mode in ("domain", "lightweight"):
+            cfg = self.cfg(mode)
+            p = self.plan(cfg, events)
+            self.assertEqual(len(p["selected"]), 1)
+            lane = p["selected"][0]
+            self.assertEqual(lane["matched_files"], ["src/rfq/current.py", "src/rfq/legacy.py", "src/rfq/new.py"])
+            by = {item["path"]: item["events"] for item in lane["filter_evidence"]}
+            self.assertEqual(by["src/rfq/current.py"][0]["includes"],
+                             [{"rule": "include_rules[0]", "patterns": ["src/rfq/**"]}])
+            self.assertEqual(by["src/rfq/legacy.py"][0]["includes"],
+                             [{"rule": "include_rules[1]", "patterns": ["src/rfq/legacy.py"]}])
+            self.assertEqual([i["path"] for i in p["mapping_issues"]], ["src/rfq/other.py"])
+            self.assertEqual(json.loads(json.dumps(p)), p)
+            self.assertFalse(p["execution_allowed"])
+
+    def test_conditional_exclude_cannot_erase_other_status_evidence(self):
+        cfg = self.cfg()
+        p = self.plan(cfg, {"src/rfq/legacy.py": ["added", "deleted"]})
+        ev = p["selected"][0]["filter_evidence"][0]["events"]
+        self.assertEqual([(e["status"], e["matched"], e["reason"]) for e in ev],
+                         [("added", False, "EXCLUDED"), ("deleted", True, "MATCHED")])
+        self.assertEqual(p["mapping_issues"], [
+            {"code": "CHANGE_STATUS_COVERAGE_MISSING", "path": "src/rfq/legacy.py",
+             "domain": None, "minimum_level": "V1", "statuses": ["added"]}])
+        other = dict(cfg["tests"][0], id="added-check", include_rules=[
+            {"paths": ["src/rfq/legacy.py"], "statuses": ["added"]}], exclude_rules=[])
+        cfg["tests"].append(other)
+        self.assertEqual(self.plan(cfg, {"src/rfq/legacy.py": ["added", "deleted"]})["mapping_issues"], [])
+        cfg["tests"][0]["exclude_paths"] = ["src/rfq/legacy.py"]
+        cfg["tests"].pop()
+        self.assertEqual(self.plan(cfg, {"src/rfq/legacy.py": ["added", "deleted"]})["selected"], [])
+
+    def test_lane_constraint_and_unconditional_exclusion_are_final(self):
+        cfg = self.cfg()
+        lane = cfg["tests"][0]
+        lane["change_statuses"] = ["modified"]
+        self.assertEqual(self.plan(cfg, {"src/rfq/legacy.py": ["deleted"]})["selected"], [])
+        self.assertEqual(len(self.plan(cfg, {"src/rfq/legacy.py": ["modified"]})["selected"]), 1)
+        lane["change_statuses"] = []
+        lane["paths"] = ["src/rfq/**"]
+        lane["exclude_rules"].append({"paths": ["src/rfq/**"]})
+        self.assertEqual(self.plan(cfg, {"src/rfq/legacy.py": ["added", "deleted"]})["selected"], [])
+        lane["exclude_rules"].reverse()
+        self.assertEqual(self.plan(cfg, {"src/rfq/legacy.py": ["added", "deleted"]})["selected"], [])
+
+    def test_malformed_rules_and_full_scope_rejected(self):
+        for field, value in (
+            ("include_rules", []),
+            ("include_rules", [{"paths": ["src/**"], "statuses": []}]),
+            ("include_rules", [{"paths": ["src/**"], "statuses": ["typo"]}]),
+            ("include_rules", [{"paths": ["src/**"], "statuses": ["added", "added"]}]),
+            ("include_rules", [{"paths": ["!src/**"]}]),
+            ("include_rules", [{"path_groups": ["missing"]}]),
+            ("include_rules", [{"paths": ["src/**"], "command": ["true"]}]),
+            ("exclude_rules", [{"paths": ["**"]}]),
+            ("exclude_rules", [{"paths": ["src/**"], "statuses": "added"}]),
+            ("scope", "full"),
+        ):
+            cfg = self.cfg()
+            cfg["tests"][0][field] = value
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ci.RouteError):
+                    ci.validate_preview_catalog(cfg)
+
+    def test_plain_shorthand_and_structured_predicate_equivalence(self):
+        for statuses in ([], ["added"], ["modified", "deleted"]):
+            simple = {"scope": "module", "paths": ["src/**"],
+                      "exclude_paths": ["src/docs/**"], "change_statuses": statuses}
+            advanced = {"scope": "module", "include_rules": [{"paths": ["src/**"]}],
+                        "exclude_rules": [{"paths": ["src/docs/**"]}], "change_statuses": statuses}
+            for path in ("src/app.py", "src/docs/guide.md", ".github/ci.yml"):
+                for actual in (["added"], ["modified"], ["added", "deleted"], ["unknown"]):
+                    record = {"path": path, "statuses": actual}
+                    a = ci.preview_filter_evidence(record, ci.preview_lane_filters({}, simple))
+                    b = ci.preview_filter_evidence(record, ci.preview_lane_filters({}, advanced))
+                    self.assertEqual([(x["status"], x["matched"], x["reason"]) for x in a],
+                                     [(x["status"], x["matched"], x["reason"]) for x in b])
+
+
+
+class FilterFusionAuditTests(unittest.TestCase):
+    def test_v2_polarity_rejected_in_every_shorthand_and_group(self):
+        for field, value in (("paths", ["!src/**"]), ("exclude_paths", ["!src/**"]),
+                             ("include_rules", [{"paths": ["!src/**"]}]),
+                             ("exclude_rules", [{"paths": ["!src/**"]}])):
+            cfg = FilterFusionTests.cfg()
+            cfg["tests"][0][field] = value
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ci.RouteError, "V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY"):
+                    ci.validate_preview_catalog(cfg)
+        cfg = FilterFusionTests.cfg()
+        cfg["path_groups"]["source"] = ["!src/**"]
+        with self.assertRaisesRegex(ci.RouteError, "V2_FILTER_RULE_REQUIRES_EXPLICIT_POLARITY"):
+            ci.validate_preview_catalog(cfg)
+
+    def test_rejected_lane_records_exact_path_rule_and_status(self):
+        cfg = FilterFusionTests.cfg()
+        events = {"src/rfq/legacy.py": ["added"], "src/rfq/other.py": ["deleted"],
+                  "unrelated.py": ["added"]}
+        p = FilterFusionTests.plan(cfg, events)
+        self.assertEqual(p["selected"], [])
+        lane = p["excluded"][0]
+        self.assertEqual(lane["reason"], "FILTER_REJECTED")
+        self.assertEqual(lane["filter_rejection_count"], 2)
+        self.assertFalse(lane["filter_rejections_truncated"])
+        by = {x["path"]: x["events"][0] for x in lane["filter_rejections"]}
+        self.assertEqual(by["src/rfq/legacy.py"]["reason"], "EXCLUDED")
+        self.assertEqual(by["src/rfq/legacy.py"]["excludes"][0]["rule"], "exclude_rules[0]")
+        self.assertEqual(by["src/rfq/other.py"]["reason"], "NO_POSITIVE_MATCH")
+        self.assertEqual(by["src/rfq/other.py"]["include_candidates"][0]["statuses"],
+                         ["added", "modified"])
+        self.assertNotIn("unrelated.py", by)
+        cfg["tests"][0]["change_statuses"] = ["modified"]
+        p = FilterFusionTests.plan(cfg, {"src/rfq/new.py": ["added"]})
+        self.assertEqual(p["excluded"][0]["filter_rejections"][0]["events"][0]["reason"],
+                         "LANE_STATUS_NOT_MATCHED")
+
+    def test_rejection_report_is_bounded_and_not_a_false_exclusion_reason(self):
+        cfg = FilterFusionTests.cfg()
+        paths = {f"src/rfq/item{i:02}.py": ["deleted"] for i in range(40)}
+        p = FilterFusionTests.plan(cfg, paths)
+        lane = p["excluded"][0]
+        self.assertEqual(lane["filter_rejection_count"], 40)
+        self.assertEqual(len(lane["filter_rejections"]), 32)
+        self.assertTrue(lane["filter_rejections_truncated"])
+        cfg["tests"][0]["stages"] = ["release"]
+        paths["src/rfq/current.py"] = ["modified"]
+        p = FilterFusionTests.plan(cfg, paths)
+        self.assertEqual(p["excluded"][0]["reason"], "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT")
+        self.assertEqual(p["excluded"][0]["filter_rejection_count"], 40)
+
+    def test_explicit_unknown_git_status_does_not_prove_coverage(self):
+        for mode in ("domain", "lightweight"):
+            cfg = FilterFusionTests.cfg(mode)
+            cfg["tests"][0]["include_rules"] = [{"path_groups": ["source"], "statuses": ["unknown"]}]
+            p = FilterFusionTests.plan(cfg, {"src/rfq/a.py": ["unknown"]})
+            self.assertEqual(p["selected"], [])
+            self.assertEqual({x["code"] for x in p["mapping_issues"]},
+                             {"UNRESOLVED_CHANGE", "UNRESOLVED_GIT_STATUS"})
+            self.assertTrue(p["path_impacts"][0]["unresolved"])
+
+    def test_candidate_normalization_agrees_with_supported_framework_names(self):
+        helper = LightweightFoundationTests()
+        for adapter, source, test in (
+            ("node", "src/worker.mts", "tests/worker.test.mts"),
+            ("node", "src/worker.cts", "tests/worker.spec.cts"),
+            ("node", "src/worker.js", "tests/test-worker.js"),
+            ("python-unittest", "src/worker.py", "tests/testworker.py"),
+            ("python-unittest", "src/Worker.py", "tests/testWorker.py"),
+            ("shell", "src/worker.sh", "test_worker.sh"),
+            ("swift-xcode", "Sources/WindowTest.swift", "Tests/WindowTestTests.swift"),
+            ("node", "src/test-worker.ts", "tests/test-worker.test.ts"),
+        ):
+            with self.subTest(adapter=adapter, test=test):
+                cfg = helper.cfg(adapter)
+                p = helper.plan([source], [source, test], cfg)
+                self.assertEqual(p["test_candidates"][0]["candidate_files"], [test])
+                self.assertFalse(p["test_candidates"][0]["coverage_proven"])
+
+    def test_local_recreated_test_is_not_available_commit_evidence(self):
+        helper = LightweightFoundationTests()
+        cfg = helper.cfg()
+        events = {"tests/test_worker.py": [{"status": "deleted", "git_status": "D"},
+                                          {"status": "added", "git_status": "UNTRACKED"}]}
+        p = helper.plan(["src/worker.py", "tests/test_worker.py"],
+                        ["src/worker.py", "tests/test_worker.py"], cfg, change_events=events)
+        by = {x["path"]: x for x in p["test_candidates"]}
+        self.assertEqual(by["src/worker.py"]["candidate_files"], [])
+        self.assertEqual(by["tests/test_worker.py"]["status"], "WORKTREE_ONLY_TEST_REVIEW")
+        self.assertEqual(by["tests/test_worker.py"]["candidate_files"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
