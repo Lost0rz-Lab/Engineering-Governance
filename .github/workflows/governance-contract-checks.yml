@@ -40,9 +40,69 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  select-engine:
+    name: Select opt-in V2 engine
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && vars.EG_SELF_READY_ENGINE != '' && vars.EG_SELF_READY_ENGINE != 'v1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      engine: ${{ steps.select.outputs.engine }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select before execution (no failure fallback)
+        id: select
+        shell: bash
+        env:
+          REQUESTED: ${{ vars.EG_SELF_READY_ENGINE }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PIN: e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3
+        run: |
+          set -euo pipefail
+          [[ "$REQUESTED" == v2 ]] || { echo "INVALID_ENGINE_SETTING"; exit 2; }
+          choose_v1() {
+            echo "V1_SELECTED_BEFORE_EXECUTION: $1"
+            echo "engine=v1" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" || "$BASE_REPO" != "$GITHUB_REPOSITORY" || "$BASE_REF" != "$DEFAULT_BRANCH" ]]; then
+            choose_v1 unsupported_event_scope
+          fi
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && -n "$DEFAULT_BRANCH" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-list --parents -n 1 HEAD)" == "$GITHUB_SHA $BASE $HEAD" ]]
+          [[ "$(git rev-parse --verify "refs/remotes/origin/$DEFAULT_BRANCH^{commit}")" == "$BASE" ]]
+          git merge-base --is-ancestor "$PIN" "$BASE"
+          changed_control() {
+            local rc=0
+            git diff --quiet --exit-code "$@" || rc=$?
+            case "$rc" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) exit "$rc" ;;
+            esac
+          }
+          if changed_control "$BASE" "$GITHUB_SHA" -- .github/workflows .github/ci-capabilities.json scripts/self-shadow-capabilities.json scripts/ci-unittest-junit.py skills/ci-governance/scripts skills/engineering-workflow/assets/control-policy.json; then
+            choose_v1 control_change
+          fi
+          if changed_control "$PIN" "$BASE" -- .github/workflows/ci-v2-shadow.yml .github/ci-capabilities.json scripts/self-shadow-capabilities.json scripts/ci-unittest-junit.py skills/ci-governance/scripts; then
+            choose_v1 accepted_control_pin_update_required
+          fi
+          echo "V2_SELECTED_BEFORE_EXECUTION"
+          echo "engine=v2" >> "$GITHUB_OUTPUT"
+
   contracts:
     name: Python governance contracts
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.draft == false
+    needs: select-engine
+    if: always() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.draft == false && (((vars.EG_SELF_READY_ENGINE == '' || vars.EG_SELF_READY_ENGINE == 'v1') && needs.select-engine.result == 'skipped') || (vars.EG_SELF_READY_ENGINE == 'v2' && needs.select-engine.result == 'success' && needs.select-engine.outputs.engine == 'v1'))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -247,9 +307,46 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  ci08-shadow:
-    # Bounded pre-cutover experiment only; contracts remains the required V1 job.
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && (github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-full-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-empty-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08d2-preflight-negative-20261129')
+  v2-candidate:
+    if: needs.select-engine.result == 'success' && needs.select-engine.outputs.engine == 'v2'
+    needs: select-engine
     uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3
     with:
       capabilities_path: scripts/self-shadow-capabilities.json
+
+  ready-result:
+    name: Governance Ready result
+    needs: [select-engine, contracts, v2-candidate]
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconcile selected engine and actual job status
+        shell: bash
+        env:
+          REQUESTED: ${{ vars.EG_SELF_READY_ENGINE }}
+          SELECT_RESULT: ${{ needs.select-engine.result }}
+          ENGINE: ${{ needs.select-engine.outputs.engine }}
+          V1_RESULT: ${{ needs.contracts.result }}
+          V2_RESULT: ${{ needs.v2-candidate.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$REQUESTED" == "" || "$REQUESTED" == v1 ]]; then
+            [[ "$SELECT_RESULT" == skipped && -z "$ENGINE" && "$V1_RESULT" == success && "$V2_RESULT" == skipped ]]
+            echo "READY_ENGINE_V1"
+          elif [[ "$REQUESTED" == v2 && "$SELECT_RESULT" == success ]]; then
+            case "$ENGINE" in
+              v1)
+                [[ "$V1_RESULT" == success && "$V2_RESULT" == skipped ]]
+                echo "READY_ENGINE_V1_EXPLICIT_SCOPE"
+                ;;
+              v2)
+                [[ "$V1_RESULT" == skipped && "$V2_RESULT" == success ]]
+                echo "READY_ENGINE_V2"
+                ;;
+              *) exit 2 ;;
+            esac
+          else
+            echo "READY_ENGINE_SELECTION_BLOCKED"
+            exit 2
+          fi
