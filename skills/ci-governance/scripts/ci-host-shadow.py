@@ -80,6 +80,58 @@ def command_json(argv, env):
     return proc.returncode, value
 
 
+def successful_receipt_consistent(plan, receipt):
+    """Check internal consistency, not independent evidence or Ready authority."""
+    specs = plan.get("lane_specs")
+    rows = receipt.get("lane_receipts")
+    selected = plan.get("selected_lane_ids")
+    if (not isinstance(specs, list) or not isinstance(rows, list)
+            or not isinstance(selected, list)
+            or any(not isinstance(x, dict) for x in specs + rows)
+            or [x.get("id") for x in specs] != selected
+            or [x.get("id") for x in rows] != selected
+            or receipt.get("retained_lane_ids") != selected
+            or receipt.get("pruned_lane_ids") != []
+            or receipt.get("checkout_git_boundary_checks_passed") is not True
+            or "stop_reason" not in receipt or receipt["stop_reason"] is not None
+            or receipt.get("report_collection_requested") is not True
+            or receipt.get("command_status") != (
+                "ALL_SELECTED_COMMANDS_EXIT_ZERO" if selected else "NO_SELECTED_LANES")):
+        return False
+    digests = set()
+    for spec, row in zip(specs, rows):
+        tier = spec.get("tier")
+        if (tier not in ("V0", "V1", "V2", "V3") or row.get("tier") != tier
+                or row.get("status") != "COMMAND_SEQUENCE_EXIT_ZERO"
+                or type(row.get("command_exit_code")) is not int
+                or row["command_exit_code"] != 0):
+            return False
+        report = row.get("test_report")
+        if not isinstance(report, dict):
+            return False
+        if tier == "V0":
+            if (report.get("status") != "V0_NONTEST_COMMAND"
+                    or "counts" not in report or report["counts"] is not None
+                    or "report_sha256" not in report or report["report_sha256"] is not None):
+                return False
+            continue
+        counts = report.get("counts")
+        digest = report.get("report_sha256")
+        keys = {"tests", "passed", "failures", "errors", "skipped"}
+        if (report.get("status") != "NONEMPTY_PASS_REPORTED"
+                or not isinstance(counts, dict) or set(counts) != keys
+                or any(type(v) is not int or v < 0 for v in counts.values())
+                or counts["tests"] <= 0 or counts["passed"] != counts["tests"]
+                or any(counts[k] for k in ("failures", "errors", "skipped"))
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                or digest in digests):
+            return False
+        digests.add(digest)
+    return (receipt.get("reported_test_status") == (
+                "ALL_TEST_LANES_REPORT_NONEMPTY_PASS" if digests else "NO_TEST_LANES_SELECTED")
+            and receipt.get("test_report_collected") is bool(digests))
+
+
 def run_shadow(env, project, governance):
     identity = host_context(env, project, governance)
     router = governance / "skills/ci-governance/scripts/ci-router.py"
@@ -113,18 +165,8 @@ def run_shadow(env, project, governance):
     if receipt.get("contract") != "EG_CI_ACCEPTED_RUN_V2":
         raise ShadowError("SHADOW_RECEIPT_CONTRACT_MISMATCH")
     selected = plan["selected_lane_ids"]
-    rows = receipt.get("lane_receipts", [])
-    consistent = ([r.get("id") for r in rows] == selected
-                  and receipt.get("pruned_lane_ids") == []
-                  and receipt.get("checkout_git_boundary_checks_passed") is True)
-    if not rc:
-        consistent &= all(r.get("command_exit_code") == 0 for r in rows)
-        consistent &= receipt.get("command_status") == (
-            "ALL_SELECTED_COMMANDS_EXIT_ZERO" if selected else "NO_SELECTED_LANES")
-        consistent &= receipt.get("reported_test_status") in (
-            "ALL_TEST_LANES_REPORT_NONEMPTY_PASS", "NO_TEST_LANES_SELECTED")
-    if not consistent:
-        rc = rc or 1
+    if not rc and not successful_receipt_consistent(plan, receipt):
+        rc = 1
     return {"contract": "EG_CI_GITHUB_SHADOW_RECEIPT_V1", "host_context": identity,
             "plan_sha256": digest, "command_receipt": receipt,
             "shadow_status": "SHADOW_FAILED_OR_INCONSISTENT" if rc else
