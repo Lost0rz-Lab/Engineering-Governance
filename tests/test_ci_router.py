@@ -4538,7 +4538,7 @@ class AcceptedRunTests(unittest.TestCase):
                 code = "import os; from pathlib import Path; p=Path(os.environ['EG_CI_JUNIT_PATH']); assert not p.exists(); "
                 if behavior == "junit-host":
                     code += "assert all(k not in os.environ for k in ('GITHUB_ENV','GITHUB_OUTPUT','GH_TOKEN','ACTIONS_RUNTIME_TOKEN')); "
-                if lid == "unit" and behavior == "junit-missing":
+                if lid == "unit" and behavior in ("junit-missing", "junit-policy-missing"):
                     code += "pass"
                 elif lid == "unit" and behavior == "junit-symlink":
                     code += "p.symlink_to('/dev/null')"
@@ -4557,7 +4557,7 @@ class AcceptedRunTests(unittest.TestCase):
             cfg["tests"][1]["command"] = [sys.executable, "-c",
                 "from pathlib import Path; Path('vendor/dependency/hidden').write_text('dirty')"]
         (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
-        if behavior == "junit-policy":
+        if behavior in ("junit-policy", "junit-policy-missing"):
             (root / ".github/ci-skip-policy.json").write_text(json.dumps({
                 "contract": "EG_SKIP_POLICY_V1", "lane_id": "unit", "rules": [
                     {"classname": "C", "name": "optional", "condition": "runtime-unavailable"}]}))
@@ -4810,6 +4810,11 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(preview["accepted_policy_blob_sha256"], digest)
             self.assertEqual(preview["report_sha256"], report["report_sha256"])
             self.assertEqual(preview["command_exit_code"], row["command_exit_code"])
+            request = receipt["skip_policy_review_request"]
+            self.assertEqual(request["status"], preview["status"])
+            self.assertEqual(request["strict_report_status"], "PARTIAL_SKIP_REPORTED")
+            self.assertEqual(request["accepted_policy_blob_sha256"], digest)
+            self.assertEqual(request["host_conditions_sha256"], preview["host_conditions_sha256"])
             self.assertFalse(preview["host_context_verified"])
             self.assertEqual(receipt["lane_receipts"][2]["status"], "NOT_RUN")
             self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
@@ -4834,6 +4839,22 @@ class AcceptedRunTests(unittest.TestCase):
             changed = dict(plan, head=git("rev-parse", "HEAD"))
             with self.assertRaisesRegex(ci.RouteError, "SKIP_POLICY_CHANGE_REQUIRES_REVIEW"):
                 ci._load_skip_policy_review(root, changed, digest, ["runtime-unavailable=true"])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_skip_review_request_survives_missing_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            _, _, run, _, _ = self.fixture(root, behavior="junit-policy-missing")
+            digest = ci.hashlib.sha256((root / ".github/ci-skip-policy.json").read_bytes()).hexdigest()
+            p = run("--collect-junit", "--skip-policy-preview-digest", digest,
+                    "--skip-policy-condition", "runtime-unavailable=true")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            receipt = json.loads(p.stdout)
+            self.assertEqual(receipt["skip_policy_review_request"]["status"], "NOT_EVALUATED")
+            self.assertEqual(receipt["skip_policy_review_request"]["strict_report_status"], "TEST_REPORT_MISSING")
+            self.assertEqual(receipt["skip_policy_review_request"]["accepted_policy_blob_sha256"], digest)
+            self.assertNotIn("skip_policy_preview", receipt["lane_receipts"][1]["test_report"])
+            self.assertEqual(receipt["lane_receipts"][2]["status"], "NOT_RUN")
 
     def test_shadow_success_requires_per_lane_report_consistency(self):
         import copy
