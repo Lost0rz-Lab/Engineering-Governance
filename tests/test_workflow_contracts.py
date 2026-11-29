@@ -311,9 +311,16 @@ class WorkflowContractTests(unittest.TestCase):
     def test_completed_self_shadow_probe_is_not_implicitly_invoked(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
         self.assertNotIn("\n  self-shadow:", workflow)
-        self.assertNotIn("ci-v2-shadow.yml@", workflow)
         self.assertNotIn("feat/eg-ci06c-", workflow)
-        self.assertIn("name: Python governance contracts", workflow)
+        v1, pilot = workflow.split("\n  ci08-shadow:\n", 1)
+        self.assertIn("name: Python governance contracts", v1)
+        self.assertNotIn("ci-v2-shadow.yml@", v1)
+        self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("if:")],
+                         ["if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.ref == github.event.repository.default_branch && (github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-full-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-empty-20261129' || github.event.pull_request.head.ref == 'feat/eg-ci08c-dual-negative-20261129')"])
+        self.assertEqual([line.strip() for line in pilot.splitlines() if line.strip().startswith("uses:")],
+                         ["uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e075deffc2c59a643f5f4ae6dc8d35ba01950e75"])
+        self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", pilot)
+        self.assertNotIn("secrets:", pilot)
 
     def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
         workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
