@@ -3523,5 +3523,142 @@ BuildableName="WorkerTests.xctest" ReferencedContainer="container:Worker.xcodepr
             self.assertIsNone(p["target_proposals"][0]["proposal"])
 
 
+class CoverageAuditPreviewTests(unittest.TestCase):
+    @staticmethod
+    def audit(cfg, paths, inventory=(), events=None, **kwargs):
+        if events is None:
+            events = {p: [{"status": "modified", "git_status": "M"}] for p in paths}
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest",
+                                        change_events=events)
+        return ci.coverage_audit_preview(cfg, cls, inventory, Path("."), "b"*40, **kwargs)
+
+    def test_domain_contract_consumer_and_minimum_level_obligations(self):
+        cfg = DomainPlanPreviewTests.cfg()
+        paths = ["api/rfq.json", "docs/plan.md", "rogue.py"]
+        p = self.audit(cfg, paths)
+        by = {row["path"]: row for row in p["path_audit"]}
+        contract = by["api/rfq.json"]
+        self.assertEqual(contract["minimum_level"], "V2")
+        self.assertEqual(contract["consumer_domains"], ["publication"])
+        self.assertEqual({row["domain"]: row["declared_lanes"] for row in contract["obligations"]},
+                         {"rfq": ["rfq-domain", "rfq-publication"], "publication": ["rfq-publication"]})
+        self.assertEqual(contract["routing_status"], "DECLARED_COVERED")
+        self.assertEqual(by["docs/plan.md"]["routing_status"], "DOCUMENTATION_CANDIDATE")
+        self.assertEqual(by["rogue.py"]["routing_status"], "UNRESOLVED")
+        self.assertEqual(p["routing_counts"], {"declared_covered": 1, "missing": 0,
+            "unresolved": 1, "documentation_candidate": 1, "deferred": 0})
+        p = self.audit(cfg, ["api/rfq.json"], stage="milestone")
+        self.assertEqual(p["path_audit"][0]["routing_status"], "MISSING")
+        self.assertEqual([x["domain"] for x in p["path_audit"][0]["obligations"]
+                          if x["routing_status"] == "MISSING"], ["publication"])
+        self.assertNotIn("full", p["selected_lane_ids"])
+        self.assertEqual(p["runtime_coverage"], "UNVERIFIED")
+        self.assertEqual(p["test_validity"], "UNVERIFIED")
+        self.assertEqual(p["test_status"], "NOT_RUN")
+        self.assertFalse(p["execution_allowed"])
+        self.assertFalse(p["full_suite_claim"])
+
+    def test_status_specific_coverage_and_duplicate_invocations_never_pruned(self):
+        cfg = LightweightFoundationTests.cfg()
+        def lane(name, paths, **extra):
+            return {"id": name, "tier": "V1", "scope": "module", "paths": paths,
+                    "runner": ["ubuntu-latest"], "command": ["python3", "-m", "pytest"],
+                    "fork_safe": True, **extra}
+        cfg["tests"] = [lane("a", ["src/a.py"], change_statuses=["modified"]),
+                        lane("b", ["src/a.py", "src/b.py"], supersedes=["a"]),
+                        lane("c", ["src/c.py"], change_statuses=["modified"]),
+                        lane("d", ["src/a.py"], supersedes=["b"])]
+        paths = ["src/a.py", "src/b.py", "src/c.py"]
+        events = {p: [{"status": "modified", "git_status": "M"},
+                      {"status": "added", "git_status": "A"}] for p in paths}
+        p = self.audit(cfg, paths, events=events)
+        by = {row["path"]: row for row in p["path_audit"]}
+        c = by["src/c.py"]
+        self.assertEqual(c["routing_status"], "MISSING")
+        self.assertEqual({o["status"]: o["declared_lanes"] for o in c["obligations"]},
+                         {"added": [], "modified": ["c"]})
+        self.assertEqual(p["duplicate_invocation_reviews"], [{"lanes": ["a", "b", "c", "d"],
+            "status": "IDENTICAL_DECLARED_INVOCATION_REVIEW", "same_affected_obligations": False,
+            "pruning_allowed": False}])
+        by_edge = {(r["lane"], r["supersedes"]): r for r in p["supersedes_reviews"]}
+        self.assertEqual(by_edge["b", "a"]["status"], "SEMANTIC_EQUIVALENCE_UNVERIFIED")
+        self.assertEqual(by_edge["d", "b"]["status"], "AFFECTED_OBLIGATION_GAP")
+        self.assertEqual(by_edge["d", "b"]["missing_obligation_count"], 2)
+        self.assertEqual(p["selected_lane_ids"], ["a", "b", "c", "d"])
+        self.assertEqual(p["pruned_lane_ids"], [])
+        cfg["tests"].append(lane("e", ["src/b.py"], requires=["a"]))
+        p = self.audit(cfg, paths, events=events)
+        self.assertEqual(next(r for r in p["supersedes_reviews"] if r["lane"] == "b")["status"],
+                         "REQUIRED_PREREQUISITE")
+        self.assertFalse(any(r["pruning_allowed"] for r in p["supersedes_reviews"]))
+
+    def test_lightweight_static_candidate_does_not_satisfy_routing_or_runtime(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg()
+        path = "src/worker.py"
+        inventory = [path, "tests/test_worker.py"]
+        with patch.object(ci, "_read_target_blob", return_value=b"def test_worker():\n    assert True\n"):
+            p = self.audit(cfg, [path], inventory)
+        row = p["path_audit"][0]
+        self.assertEqual(row["routing_status"], "MISSING")
+        self.assertEqual(row["candidate"]["status"], "STATIC_RECIPE_PROPOSED")
+        self.assertFalse(row["candidate"]["coverage_proven"])
+        self.assertNotIn("argv", row["candidate"])
+        self.assertEqual(row["runtime_coverage"], "UNVERIFIED")
+        for stage, trust in (("draft", "internal"), ("ready", "fork")):
+            with patch.object(ci, "_read_target_blob") as mocked:
+                p = self.audit(cfg, [path], inventory, stage=stage, source_trust=trust)
+            mocked.assert_not_called()
+            self.assertIn(p["path_audit"][0]["candidate"]["status"],
+                          ("DEFERRED", "FORK_TARGET_REVIEW_REQUIRED"))
+            self.assertFalse(p["execution_allowed"])
+        p = self.audit(cfg, [path], events={})
+        self.assertEqual(p["path_audit"][0]["routing_status"], "UNRESOLVED")
+
+    def test_cli_committed_read_only_and_legacy_isolation(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            cfg = LightweightFoundationTests.cfg()
+            cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
+                "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
+            (repo / ".github").mkdir()
+            config_path = repo / ".github/ci-capabilities.json"
+            config_path.write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "src/worker.py").write_text("x = 1\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "src/worker.py").write_text("x = 2\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            config_path.write_text("invalid local JSON")
+            def invoke(mode, *flags):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--base", base, "--head", head, *flags],
+                                      capture_output=True, text=True)
+            proc = invoke("coverage-audit")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["contract"], ci.COVERAGE_AUDIT_PREVIEW)
+            self.assertEqual(p["head"], head)
+            self.assertEqual(p["config_ref"], base)
+            self.assertEqual(p["path_audit"][0]["routing_status"], "DECLARED_COVERED")
+            self.assertFalse((repo / "EXECUTED").exists())
+            for flags in (["--worktree"], ["--config-source", "file"], ["--output", d+"/out"],
+                          ["--github-output", d+"/out"], ["--preview-scope", "full"],
+                          ["--require-complete-mapping"], ["--keep-going"], ["--jobs", "2"]):
+                self.assertEqual(invoke("coverage-audit", *flags).returncode, 2, flags)
+            self.assertFalse((repo / "out").exists())
+            self.assertEqual(invoke("plan").returncode, 2)
+            self.assertEqual(invoke("run", "--trusted-ref", "auto").returncode, 2)
+
+ 
 if __name__ == "__main__":
     unittest.main()
