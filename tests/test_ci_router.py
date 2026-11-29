@@ -4624,6 +4624,58 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertTrue(result["review_required"])
 
 
+    def test_shadow_success_requires_per_lane_report_consistency(self):
+        import copy
+        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        plan = {"selected_lane_ids": ["lint", "unit", "integration"],
+                "lane_specs": [{"id": "lint", "tier": "V0"}, {"id": "unit", "tier": "V1"},
+                               {"id": "integration", "tier": "V2"}]}
+        rows = [{"id": lane["id"], "tier": lane["tier"], "status": "COMMAND_SEQUENCE_EXIT_ZERO",
+                 "command_exit_code": 0, "test_report": {
+                     "status": "V0_NONTEST_COMMAND" if lane["tier"] == "V0" else "NONEMPTY_PASS_REPORTED",
+                     "counts": None if lane["tier"] == "V0" else
+                         {"tests": 1, "passed": 1, "failures": 0, "errors": 0, "skipped": 0},
+                     "report_sha256": None if lane["tier"] == "V0" else str(i)*64}}
+                for i, lane in enumerate(plan["lane_specs"])]
+        receipt = {"lane_receipts": rows, "retained_lane_ids": plan["selected_lane_ids"],
+                   "pruned_lane_ids": [], "checkout_git_boundary_checks_passed": True,
+                   "stop_reason": None, "report_collection_requested": True,
+                   "command_status": "ALL_SELECTED_COMMANDS_EXIT_ZERO",
+                   "reported_test_status": "ALL_TEST_LANES_REPORT_NONEMPTY_PASS",
+                   "test_report_collected": True}
+        self.assertTrue(host.successful_receipt_consistent(plan, receipt))
+        for key, value in (("reported_test_status", "NO_TEST_LANES_SELECTED"),
+                           ("retained_lane_ids", []), ("stop_reason", "failure"),
+                           ("report_collection_requested", False), ("test_report_collected", False)):
+            with self.subTest(key=key):
+                bad = copy.deepcopy(receipt)
+                bad[key] = value
+                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+        for key, value in (("tier", "V0"), ("status", "NOT_RUN"),
+                           ("command_exit_code", False), ("test_report", None)):
+            with self.subTest(row_key=key):
+                bad = copy.deepcopy(receipt)
+                bad["lane_receipts"][1][key] = value
+                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+        for key, value in (("status", "PARTIAL_SKIP_REPORTED"), ("counts", None),
+                           ("counts", {"tests": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0}),
+                           ("counts", {"tests": 2, "passed": 1, "failures": 0, "errors": 0, "skipped": 1}),
+                           ("report_sha256", "2"*64), ("report_sha256", "invalid")):
+            with self.subTest(report_key=key, value=value):
+                bad = copy.deepcopy(receipt)
+                bad["lane_receipts"][1]["test_report"][key] = value
+                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+        for selected in ([], ["lint"]):
+            with self.subTest(non_test=selected):
+                no_tests = copy.deepcopy(receipt)
+                no_tests.update(lane_receipts=rows[:len(selected)], retained_lane_ids=selected,
+                                command_status="ALL_SELECTED_COMMANDS_EXIT_ZERO" if selected else "NO_SELECTED_LANES",
+                                reported_test_status="NO_TEST_LANES_SELECTED", test_report_collected=False)
+                self.assertTrue(host.successful_receipt_consistent(
+                    {"selected_lane_ids": selected, "lane_specs": plan["lane_specs"][:len(selected)]}, no_tests))
+
     def test_host_shadow_binds_merge_tree_pin_run_and_receipts(self):
         import shutil
         with tempfile.TemporaryDirectory() as d:
