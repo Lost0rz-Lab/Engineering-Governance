@@ -246,3 +246,10 @@ jobs:
           path: dist/engineering-governance-web-preview-*.zip
           if-no-files-found: error
           retention-days: 7
+
+  self-shadow:
+    # Temporary CI06B comparison; the existing contracts job remains required.
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'feat/eg-ci06b-self-shadow-live-20261129'
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@4fc3f057bbc5613a24b4375907f8b9632debdb1e
+    with:
+      capabilities_path: scripts/self-shadow-capabilities.json
