@@ -160,6 +160,8 @@ def self_scope_obligations(v1, v2, identity):
     if (v1.get("contract") != "EG_CI_PLAN_V1"
             or v1.get("config_source") != "ACCEPTED_BASE"
             or v1.get("base") != identity["base"]
+            or v1.get("config_ref") != identity["base"]
+            or v1.get("worktree_included") is not False
             or v1.get("head") != identity["tested_merge"]
             or v1.get("stage") != "ready" or v1.get("source_trust") != "internal"
             or v1.get("review_required") is not False
@@ -175,7 +177,8 @@ def self_scope_obligations(v1, v2, identity):
             or any(not isinstance(x, str) for x in selected + actual)
             or len(set(selected)) != len(selected) or len(set(actual)) != len(actual)
             or not set(selected) <= suites | {"full-governance-suite"}
-            or v1.get("run_tests") is not bool(selected)):
+            or v1.get("run_tests") is not bool(selected)
+            or v1.get("coverage") != ("SELECTED_PENDING" if selected else "NO_TESTS_REQUIRED")):
         raise ShadowError("SELF_PREFLIGHT_SCOPE_INVALID")
     full = "full-governance-suite" in selected
     expected = suites if full else set(selected)
@@ -274,7 +277,7 @@ def run_shadow(env, project, governance):
         rc = 1
     return {"contract": "EG_CI_GITHUB_SHADOW_RECEIPT_V1", "host_context": identity,
             "plan_sha256": digest, "command_receipt": receipt,
-            "self_preflight": preflight,
+            **({"self_preflight": preflight} if preflight is not None else {}),
             "shadow_status": "SHADOW_FAILED_OR_INCONSISTENT" if rc else
             "SHADOW_COMMANDS_REPORTED" if selected else "SHADOW_NO_SELECTED_LANES",
             "host_context_origin": "WORKFLOW_DECLARED_AND_GIT_RECONCILED",
