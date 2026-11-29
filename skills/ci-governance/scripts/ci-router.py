@@ -29,6 +29,8 @@ RUNTIME_EVIDENCE_INPUT = "EG_CI_RUNTIME_EVIDENCE_INPUT_V1"
 RUNTIME_AUDIT_PREVIEW = "EG_CI_RUNTIME_AUDIT_PREVIEW_V1"
 LINE_EVIDENCE_INPUT = "EG_CI_LINE_EVIDENCE_INPUT_V1"
 LINE_AUDIT_PREVIEW = "EG_CI_LINE_AUDIT_PREVIEW_V1"
+REDUNDANCY_AUDIT_PREVIEW = "EG_CI_REDUNDANCY_AUDIT_PREVIEW_V1"
+REDUNDANCY_WORK_LIMIT = 2000000
 LINE_PATH_LIMIT = 64
 LINE_FILE_LIMIT = 10000
 LINE_TOTAL_LIMIT = 20000
@@ -2956,8 +2958,151 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
             "review_required": True, "full_suite_claim": False, "pruned_lane_ids": []}
 
 
+def redundancy_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
+    """Evaluate explicit supersedes edges as independent, non-executable reviews.
+
+    Recompute B2 from the same validated envelope. Do not substitute a union
+    of other lanes for the declared replacement, or mistake line hits for
+    semantic equivalence. Never modify the selected set.
+    """
+    line = line_audit_preview(audit, evidence, repo, inventory, nonregular_paths)
+    runtime = line["runtime_audit"]
+    selected = audit["selected_lane_ids"]
+    by_lane = {row["id"]: row for row in audit["lane_evidence"]}
+    sources = {row["path"]: row for row in line["source_inventory"]}
+    paths = {row["path"]: row for row in audit["path_audit"]}
+    obligations = {}
+    for row in line["line_obligations"]:
+        obligations.setdefault(row["path"], []).append(row)
+    coverage = {lane["id"]: {file["path"]: dict(file["lines"]) for file in lane["files"]}
+                for lane in evidence["lane_coverage"]}
+    repeated = {lid for group in runtime["repeated_report_lane_groups"] for lid in group}
+    eligible = {row["id"] for row in runtime["lane_reports"]
+                if row["status"] == "NONEMPTY_PASS_REPORTED" and row["id"] not in repeated}
+    eligible -= set(line["prerequisite_blocked_lane_ids"])
+    required = {dep for lane in by_lane.values() for dep in lane["requires"]}
+    work_units = 0
+    reviews = []
+    for edge in audit["supersedes_reviews"]:
+        lid, sub = edge["lane"], edge["supersedes"]
+        blockers = []
+        result = {"lane": lid, "supersedes": sub, "static_status": edge["status"],
+                  "same_declared_invocation": edge["same_declared_invocation"],
+                  "path_reviews": [], "reported_dominance": False,
+                  "review_candidate": False, "pruning_allowed": False}
+        reviews.append(result)
+        if edge["status"] != "SEMANTIC_EQUIVALENCE_UNVERIFIED":
+            blockers.append(edge["status"])
+        if sub in required and "REQUIRED_PREREQUISITE" not in blockers:
+            blockers.append("REQUIRED_PREREQUISITE")
+        if lid not in by_lane or sub not in by_lane:
+            if "NOT_BOTH_SELECTED" not in blockers:
+                blockers.append("NOT_BOTH_SELECTED")
+        if audit["audit_status"] != "DECLARATIONS_ONLY":
+            blockers.append("ROUTING_AUDIT_NOT_CLEAR")
+        if runtime["reported_execution_status"] != "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS":
+            blockers.append("SELECTED_RUNTIME_REPORTS_NOT_ALL_NONEMPTY_PASS")
+        if lid not in eligible or sub not in eligible:
+            blockers.append("PAIR_RUNTIME_REPORT_NOT_ELIGIBLE")
+        if blockers:
+            result.update(status="BLOCKED_REVIEW", blockers=blockers)
+            continue
+
+        matched = set(by_lane[sub]["matched_files"])
+        # A report from the subordinate on another changed path is evidence
+        # outside its own routing declaration; do not silently drop it.
+        extra = sorted(set(coverage.get(sub, {})) - matched)
+        if extra:
+            blockers.append("SUBORDINATE_REPORT_OUTSIDE_MATCHED_PATHS")
+            result["extra_report_paths"] = extra[:32]
+            result["extra_report_path_count"] = len(extra)
+        if not matched:
+            blockers.append("NO_MATCHED_SUBORDINATE_PATHS")
+        any_hits = False
+        for path in sorted(matched):
+            source = sources.get(path)
+            item = {"path": path, "status": "REVIEW_REQUIRED",
+                    "line_count": None, "missing_pair_line_count": None,
+                    "lost_reported_hit_count": None, "both_zero_count": None,
+                    "subordinate_hit_count": None, "replacement_hit_count": None}
+            result["path_reviews"].append(item)
+            if (not source or source["status"] != "CHANGED_HEAD_LINES"
+                    or path not in paths):
+                item["status"] = "SOURCE_SCOPE_REVIEW_REQUIRED"
+                blockers.append("SOURCE_SCOPE_REVIEW_REQUIRED")
+                continue
+            # Every obligation attributed to the subordinate must have been
+            # satisfied by the replacement on its own, at the same level.
+            sub_obligations = [o for o in paths[path]["obligations"] if sub in o["declared_lanes"]]
+            if not sub_obligations or any(lid not in o["declared_lanes"] for o in sub_obligations):
+                item["status"] = "PAIR_OBLIGATION_GAP"
+                blockers.append("PAIR_OBLIGATION_GAP")
+                continue
+            indexed = {(o["domain"], o["status"]): o for o in obligations.get(path, [])}
+            if any((o["domain"], o["status"]) not in indexed
+                   or not {lid, sub} <= set(indexed[o["domain"], o["status"]]["usable_report_lane_ids"])
+                   for o in sub_obligations):
+                item["status"] = "PAIR_LINE_EVIDENCE_UNAVAILABLE"
+                blockers.append("PAIR_LINE_EVIDENCE_UNAVAILABLE")
+                continue
+            lines = source["changed_head_lines"]
+            item["line_count"] = len(lines)
+            if work_units + len(lines) > REDUNDANCY_WORK_LIMIT:
+                item["status"] = "REDUNDANCY_BUDGET_EXCEEDED"
+                blockers.append("REDUNDANCY_BUDGET_EXCEEDED")
+                continue
+            work_units += len(lines)
+            sub_hits = coverage.get(sub, {}).get(path, {})
+            replacement_hits = coverage.get(lid, {}).get(path, {})
+            absent = [n for n in lines if n not in sub_hits or n not in replacement_hits]
+            lost = [n for n in lines if sub_hits.get(n, 0) > 0
+                    and n in replacement_hits and replacement_hits[n] == 0]
+            both_zero = [n for n in lines if n in sub_hits and n in replacement_hits
+                         and sub_hits[n] == replacement_hits[n] == 0]
+            sub_count = sum(sub_hits.get(n, 0) > 0 for n in lines)
+            replacement_count = sum(replacement_hits.get(n, 0) > 0 for n in lines)
+            any_hits |= sub_count > 0
+            item.update(missing_pair_line_count=len(absent), lost_reported_hit_count=len(lost),
+                        both_zero_count=len(both_zero), subordinate_hit_count=sub_count,
+                        replacement_hit_count=replacement_count,
+                        missing_pair_line_sample=absent[:32], lost_reported_hit_sample=lost[:32],
+                        both_zero_sample=both_zero[:32])
+            if absent:
+                blockers.append("PAIR_LINE_ENTRIES_MISSING")
+            if lost:
+                blockers.append("SUBORDINATE_REPORTED_HITS_NOT_PRESERVED")
+            if both_zero:
+                blockers.append("BOTH_LANES_REPORT_ZERO_HITS")
+            item["status"] = ("PAIR_LINE_GAP" if absent or lost or both_zero else
+                              "REPLACEMENT_REPORTED_HITS_DOMINATE")
+        if not any_hits:
+            blockers.append("NO_POSITIVE_SUBORDINATE_HITS")
+        result["blockers"] = sorted(set(blockers))
+        if not blockers:
+            result.update(status="REPORTED_CHANGED_LINE_DOMINANCE_REVIEW",
+                          reported_dominance=True, review_candidate=True)
+        else:
+            result["status"] = "BLOCKED_REVIEW"
+    return {"contract": REDUNDANCY_AUDIT_PREVIEW, "base": audit["base"], "head": audit["head"],
+            "config_sha256": audit["config_sha256"], "audit_sha256": line["audit_sha256"],
+            "supplied_line_envelope_sha256": line["supplied_line_envelope_sha256"],
+            "routing_audit_status": audit["audit_status"], "reported_execution_status": runtime["reported_execution_status"],
+            "duplicate_invocation_reviews": audit["duplicate_invocation_reviews"],
+            "supersedes_pair_reviews": reviews, "review_candidate_count": sum(r["review_candidate"] for r in reviews),
+            "selected_lane_ids": selected, "retained_lane_ids": list(selected), "pruned_lane_ids": [],
+            "work_units": work_units, "evidence_origin": "CALLER_SUPPLIED_UNVERIFIED",
+            "freshness_verified": False, "semantic_equivalence": "UNVERIFIED",
+            "additional_required_evidence": ["TRUSTED_HOST_PROVENANCE", "COMPLETE_TEST_IDENTITY_AND_ASSERTION_EQUIVALENCE",
+                                             "FULL_RELEVANT_BEHAVIOR_AND_BRANCH_COVERAGE", "ACCEPTED_PRUNING_POLICY"],
+            "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
+            "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
+            "execution_authority": "NONE", "execution_allowed": False,
+            "review_required": True, "full_suite_claim": False, "pruning_allowed": False}
+
+
 def run_classification_preview(args, *, domain_plan=False, lightweight_plan=False, lightweight_targets=False,
-                               coverage_audit=False, runtime_audit=False, line_audit=False):
+                               coverage_audit=False, runtime_audit=False, line_audit=False,
+                               redundancy_audit=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
     if (args.github_output or args.output or args.trusted_ref or args.focused
             or args.keep_going or args.jobs != 1):
@@ -2965,7 +3110,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
                                 or args.preview_lane or args.preview_domain):
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
-    coverage_audit = coverage_audit or runtime_audit or line_audit
+    coverage_audit = coverage_audit or runtime_audit or line_audit or redundancy_audit
     if coverage_audit and (args.worktree or args.config_source == "file"
                            or args.preview_scope or args.preview_domain or args.preview_lane
                            or args.require_complete_mapping):
@@ -3015,6 +3160,9 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
                 or args.config_source == "head") and audit["audit_status"] != "DEFERRED":
             audit["audit_status"] = "REVIEW_REQUIRED"
         audit["audit_sha256"] = _runtime_binding(audit)
+        if redundancy_audit:
+            return redundancy_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer), args.repo_root,
+                                            sorted(set(tracked) - set(special)), special)
         if line_audit:
             return line_audit_preview(audit, _read_runtime_evidence(sys.stdin.buffer), args.repo_root,
                                       sorted(set(tracked) - set(special)), special)
@@ -3683,7 +3831,7 @@ def _resolve_default_remote_ref(repo, default_branch=""):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -3715,13 +3863,14 @@ def main():
             result = discover(args.repo_root)
         elif args.mode == "scaffold":
             result = scaffold(args.repo_root)
-        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit"):
+        elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit"):
             result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
                                                 lightweight_plan=args.mode == "lightweight-plan",
                                                 lightweight_targets=args.mode == "lightweight-targets",
                                                 coverage_audit=args.mode == "coverage-audit",
                                                 runtime_audit=args.mode == "runtime-audit",
-                                                line_audit=args.mode == "line-audit")
+                                                line_audit=args.mode == "line-audit",
+                                                redundancy_audit=args.mode == "redundancy-audit")
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
