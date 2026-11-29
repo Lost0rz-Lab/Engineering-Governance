@@ -4965,5 +4965,85 @@ class SelfShadowBaselineTests(unittest.TestCase):
                 self.assertEqual(report.read_bytes(), old)
 
 
+
+class MigrationCrosswalkTests(unittest.TestCase):
+    def test_committed_crosswalk_reports_recipe_scope_and_nonregular_drift_without_execution(self):
+        script = ROOT / "scripts/ci-migration-crosswalk.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               stderr=subprocess.STDOUT, text=True).strip()
+            def write(path, value):
+                target = root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(value, encoding="utf-8")
+            def commit(message):
+                git("add", ".")
+                git("commit", "-qm", message)
+                return git("rev-parse", "HEAD")
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            lane = {"id": "unit", "tier": "V1", "paths": ["src/**"],
+                    "runner": ["ubuntu-latest"],
+                    "command": ["python3", "-c", "open('must-not-execute', 'w').close()"]}
+            legacy = {"contract": "EG_CI_CAPABILITIES_V1", "tests": [lane]}
+            candidate = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                         "adapter": "python-unittest", "tests": [dict(lane, scope="affected")]}
+            write(".github/ci-capabilities.json", json.dumps(legacy))
+            write(".github/v2.json", json.dumps(candidate))
+            write("src/code.py", "value = 1\n")
+            base = commit("base")
+            write("src/code.py", "value = 2\n")
+            head = commit("head")
+            def audit(ref, expected, *, tested=head):
+                result = subprocess.run([sys.executable, "-B", str(script), "--repo-root", str(root),
+                                         "--base", base, "--head", tested, "--candidate-ref", ref,
+                                         "--candidate-catalog", ".github/v2.json"],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+                self.assertFalse((root / "must-not-execute").exists())
+                report = json.loads(result.stdout)
+                self.assertFalse(report["execution_allowed"])
+                self.assertTrue(report["review_required"])
+                self.assertEqual(report["test_status"], "NOT_RUN")
+                return report
+            good = audit(base, 0)
+            self.assertEqual(good["legacy_selected_lane_ids"], ["unit"])
+            self.assertEqual(good["candidate_selected_lane_ids"], ["unit"])
+            candidate["tests"][0]["command"] = ["python3", "-m", "unittest"]
+            write(".github/v2.json", json.dumps(candidate))
+            drift = commit("changed recipe")
+            bad = audit(drift, 1)
+            self.assertEqual(bad["declarations"]["changed_lane_fields"],
+                             [{"id": "unit", "fields": ["command"]}])
+            candidate["tests"][0]["paths"] = ["other/**"]
+            write(".github/v2.json", json.dumps(candidate))
+            removed = commit("changed routing")
+            missing = audit(removed, 1)
+            self.assertEqual(missing["missing_selected_lane_ids"], ["unit"])
+            git("checkout", "-q", "--detach", head)
+            git("update-index", "--add", "--cacheinfo", "160000," + base + ",vendor/submodule")
+            git("commit", "-qm", "gitlink")
+            special = git("rev-parse", "HEAD")
+            report = audit(base, 1, tested=special)
+            self.assertEqual(report["nonregular_tracked_paths"], ["vendor/submodule"])
+            self.assertIn("CURRENT_ACCEPTED_RUN_REJECTS_NONREGULAR_TREE", report["diagnostics"])
+            result = subprocess.run([sys.executable, "-B", str(script), "--repo-root", str(root),
+                                     "--base", "main", "--head", head, "--candidate-ref", base,
+                                     "--candidate-catalog", ".github/v2.json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            tree = git("rev-parse", base + "^{tree}")
+            result = subprocess.run([sys.executable, "-B", str(script), "--repo-root", str(root),
+                                     "--base", base, "--head", head, "--candidate-ref", tree,
+                                     "--candidate-catalog", ".github/v2.json"],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("MIGRATION_REQUIRES_EXACT_COMMIT_SHA", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
