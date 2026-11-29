@@ -70,6 +70,8 @@ def main():
                 xml, policy, accepted_ref=base, lane_id="unit",
                 host_conditions={"runtime-unavailable": True}, command_exit_code=proc.returncode)
             require(result["status"] == expected_status, f"{name}: unexpected status {result}")
+            if name == "xpass-explicit-false":
+                require("EG_STRICT_PYTEST_XPASS_REJECTED" in proc.stderr, "explicit XPASS guard not observed")
             if name == "partial-skip":
                 denied = router.skip_policy_preview(
                     xml, policy, accepted_ref=base, lane_id="unit",
@@ -86,6 +88,32 @@ def main():
                 capture_output=True, text=True, timeout=60)
             require(proc.returncode != 0, f"{name}: bypass option admitted")
             print(f"{name}: refused")
+        # Exercise the separate dynamic entrypoint with real Git and pytest.
+        source.write_text(common + "@pytest.mark.xfail(strict=False)\ndef test_optional(): pass\n",
+                          encoding="utf-8")
+        (tests / "test_bridge.py").write_text("def test_bridge(): pass\n", encoding="utf-8")
+        (project / "examples").mkdir()
+        (project / "examples" / "sample.json").write_text("{}", encoding="utf-8")
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=project, text=True).strip()
+        git("init", "-q")
+        git("add", "tests", "examples")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "accepted inventory")
+        accepted = git("rev-parse", "HEAD")
+        report_dir = parent / "dynamic-xpass"
+        report_dir.mkdir()
+        report = report_dir / "junit.xml"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(ADAPTER), "pytest-groups", "--reject-xpass",
+             "--accepted-base", accepted, "--group", "test_*probe.py", "--group", "test_*bridge.py",
+             "--validate-json-examples"], cwd=project,
+            env=dict(env, EG_CI_JUNIT_PATH=str(report)), capture_output=True, text=True, timeout=60)
+        require(proc.returncode == 1, f"dynamic XPASS: unexpected exit {proc.returncode}\n{proc.stderr}")
+        require("EG_STRICT_PYTEST_XPASS_REJECTED" in proc.stderr, "dynamic XPASS guard not observed")
+        counts, _ = router._junit_counts(report.read_text(encoding="utf-8"))
+        require(counts["tests"] == 3 and counts["passed"] == 3, f"dynamic XML scope mismatch {counts}")
+        print("dynamic-xpass: 1 / 3 reported cases (exit overrides ordinary XML pass)")
     print(f"EG_REAL_PYTEST_PROBE_PASS pytest={pytest.__version__}")
     return 0
 
