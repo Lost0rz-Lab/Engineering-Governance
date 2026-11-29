@@ -1,0 +1,45 @@
+name: Governance macOS pilot (manual, non-Ready)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: governance-macos-pilot
+  cancel-in-progress: false
+
+jobs:
+  macos-pilot:
+    name: macOS real pytest pilot (non-Ready)
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, macOS, ARM64, macmini-shared]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout accepted Governance
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: governance
+      - name: Run real macOS host acceptance probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C governance rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          printf 'MACOS_PILOT_RUNNER=%s\n' "$RUNNER_NAME"
+          python_bin=python3
+          if command -v python3.12 >/dev/null 2>&1; then
+            python_bin=python3.12
+          fi
+          scratch="$(mktemp -d "$RUNNER_TEMP/eg-mac-host.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          "$python_bin" -m venv "$scratch/venv"
+          "$scratch/venv/bin/python" -m pip install --disable-pip-version-check --no-input "pytest==9.0.2"
+          "$scratch/venv/bin/python" -I -B governance/scripts/ci-pytest-junit-probe.py
+          "$scratch/venv/bin/python" -I -B governance/scripts/ci-macos-host-probe.py \
+            --runner-temp "$RUNNER_TEMP" --governance-sha "$GITHUB_SHA"
+          echo "MACOS_PILOT_REPORTED / MERGE_READINESS_UNVERIFIED"
