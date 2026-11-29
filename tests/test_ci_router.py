@@ -2704,5 +2704,227 @@ class FilterFusionAuditTests(unittest.TestCase):
         self.assertEqual(by["tests/test_worker.py"]["candidate_files"], [])
 
 
+
+class LightweightTargetPreviewTests(unittest.TestCase):
+    def test_python_static_declarations_and_precise_recipes(self):
+        recipe, argv, declarations = ci._python_target_recipe(
+            "python-pytest", "tests/test_worker.py", b"def test_worker(): pass\n",
+            {"tests/test_worker.py"}, ".")
+        self.assertEqual(recipe, "python-pytest-file")
+        self.assertEqual(argv, ["python3", "-m", "pytest", "--", "./tests/test_worker.py"])
+        self.assertEqual(declarations, ["test_worker"])
+        raw = b"import unittest as u\nclass WorkerTests(u.TestCase):\n def test_work(self): pass\n"
+        recipe, argv, declarations = ci._python_target_recipe(
+            "python-unittest", "tests/test_worker.py", raw, {"pkg/tests/test_worker.py"}, "pkg")
+        self.assertEqual(argv, ["python3", "-m", "unittest", "discover", "-s", "./tests",
+                                "-p", "test_worker.py", "-v"])
+        self.assertEqual(declarations, ["WorkerTests.test_work"])
+        for adapter, content, error in (
+            ("python-pytest", b"def helper(): pass", "PYTHON_TEST_DECLARATION_UNVERIFIED"),
+            ("python-pytest", b"class TestWorker:\n def __init__(self): pass\n def test_work(self): pass", "PYTHON_TEST_DECLARATION_UNVERIFIED"),
+            ("python-unittest", b"class Worker:\n def test_work(self): pass", "UNITTEST_TESTCASE_UNVERIFIED"),
+            ("python-unittest", raw + b"\ndef load_tests(a,b,c): pass", "UNITTEST_CUSTOM_LOADER_REQUIRES_REVIEW"),
+            ("python-pytest", b"def (", "PYTHON_TARGET_PARSE_FAILED"),
+        ):
+            with self.subTest(adapter=adapter, error=error):
+                with self.assertRaisesRegex(ci.RouteError, error):
+                    ci._python_target_recipe(adapter, "tests/test_worker.py", content, {"tests/test_worker.py"}, ".")
+        with self.assertRaisesRegex(ci.RouteError, "UNITTEST_DISCOVERY_BASENAME_AMBIGUOUS"):
+            ci._python_target_recipe("python-unittest", "tests/test_worker.py", raw,
+                                     {"tests/test_worker.py", "tests/nested/test_worker.py"}, ".")
+
+    def test_native_node_recipes_reject_arbitrary_scripts_and_hooks(self):
+        def manifest(script, **hooks):
+            return json.dumps({"scripts": {"test": script, **hooks}}).encode()
+        recipe, argv, declarations = ci._node_native_target_recipe(
+            "tests/worker.test.js", manifest("node --test --test-timeout=15000 tests/*.test.js"))
+        self.assertEqual(recipe, "node-native-test-file")
+        self.assertEqual(argv, ["node", "--test", "--test-timeout=15000", "./tests/worker.test.js"])
+        self.assertEqual(declarations, ["package.json:scripts.test"])
+        for script in ("npm run test", "vitest run", "node --test", "node --test tests/*.spec.js",
+                       "node --test tests/*.test.js; echo hi", "node --test --import=x tests/*.test.js",
+                       "node --test 'tests/*.test.js'", "node --test tests/**/*.test.js",
+                       "node --test --test-timeout=0 tests/*.test.js"):
+            with self.subTest(script=script):
+                with self.assertRaises(ci.RouteError):
+                    ci._node_native_target_recipe("tests/worker.test.js", manifest(script))
+        with self.assertRaisesRegex(ci.RouteError, "NODE_TEST_LIFECYCLE_REQUIRES_REVIEW"):
+            ci._node_native_target_recipe("tests/worker.test.js",
+                                          manifest("node --test tests/*.test.js", pretest="build"))
+        with self.assertRaisesRegex(ci.RouteError, "NODE_NATIVE_EXTENSION_UNVERIFIED"):
+            ci._node_native_target_recipe("tests/worker.test.ts", manifest("node --test tests/*.test.ts"))
+
+    def test_target_path_grammar(self):
+        self.assertEqual(ci._target_relative("pkg", "pkg/tests/test worker.py"), "tests/test worker.py")
+        for path in ("other/test.py", "pkg/../test.py", "pkg/tests/test*.py", "pkg/.hidden/test.py",
+                     "pkg/tests/test;bad.py"):
+            with self.subTest(path=path):
+                with self.assertRaises(ci.RouteError):
+                    ci._target_relative("pkg", path)
+
+    def test_target_cli_reads_committed_blobs_never_runs_and_preserves_preview(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src/worker.py").write_text("x = 1\n")
+            test = repo / "tests/test_worker.py"
+            test.write_text("open('EXECUTED','w').close()\ndef test_worker(): pass\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            (repo / "src/worker.py").write_text("x = 2\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            test.write_text("not valid python!")
+            def invoke(mode, *flags):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                                       "--base", base, "--head", head, *flags], capture_output=True, text=True)
+            proc = invoke("lightweight-targets")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            self.assertEqual(p["contract"], ci.LIGHTWEIGHT_TARGET_PREVIEW)
+            self.assertEqual(p["target_proposals"][0]["status"], "STATIC_RECIPE_PROPOSED")
+            proposal = p["target_proposals"][0]["proposal"]
+            self.assertEqual(proposal["head"], head)
+            self.assertEqual(proposal["execution_authority"], "NONE")
+            self.assertFalse(proposal["runtime_discovery_verified"])
+            self.assertFalse(p["execution_allowed"])
+            self.assertTrue(p["review_required"])
+            self.assertTrue(p["mapping_issues"])
+            self.assertNotIn("matrix", p)
+            self.assertFalse((repo / "EXECUTED").exists())
+            self.assertNotIn("target_proposals", json.loads(invoke("lightweight-plan").stdout))
+            for flags, state in ((["--stage", "draft"], "DEFERRED"), (["--source-trust", "fork"], "FORK_TARGET_REVIEW_REQUIRED")):
+                result = json.loads(invoke("lightweight-targets", *flags).stdout)
+                self.assertEqual(result["target_proposals"][0]["status"], state)
+                self.assertIsNone(result["target_proposals"][0]["proposal"])
+            for flags in (["--worktree"], ["--preview-scope", "full"], ["--output", str(repo / "out")],
+                          ["--github-output", str(repo / "out")]):
+                proc = invoke("lightweight-targets", *flags)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertFalse((repo / "out").exists())
+            self.assertFalse((repo / "EXECUTED").exists())
+
+
+    def test_target_head_binding_and_blob_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg()
+        paths = ["src/worker.py", "tests/test_worker.py"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        with self.assertRaisesRegex(ci.RouteError, "TARGET_PREVIEW_HEAD_MISMATCH"):
+            ci.lightweight_target_preview(cfg, cls, paths, Path("."), "c"*40)
+        with patch.object(ci, "_read_target_blob", return_value=b"def test_worker(): pass\n") as read:
+            p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(len(p["target_proposals"]), 2)
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+        self.assertEqual(p["target_proposals"][0]["proposal"], p["target_proposals"][1]["proposal"])
+        self.assertEqual(p["target_proposals"][0]["proposal"]["config_sha256"], "digest")
+
+    def test_node_nested_package_and_manifest_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg("node")
+        paths = ["src/worker.js", "tests/worker.test.js", "tests/other.test.js"]
+        inventory = paths + ["package.json"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        def read(repo, head, path, inventory):
+            if path == "package.json":
+                return b'{"scripts":{"test":"node --test tests/*.test.js"}}'
+            return b"// test file"
+        with patch.object(ci, "_read_target_blob", side_effect=read) as mocked:
+            p = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40)
+        self.assertEqual(mocked.call_count, 3)  # two tests and one manifest
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in p["target_proposals"]))
+        for nested_regular in (True, False):
+            with patch.object(ci, "_read_target_blob", side_effect=read):
+                p = ci.lightweight_target_preview(cfg, cls,
+                    inventory + (["tests/package.json"] if nested_regular else []),
+                    Path("."), "b"*40,
+                    nonregular_paths=[] if nested_regular else ["tests/package.json"])
+            self.assertTrue(all(x["status"] == "NODE_NESTED_PACKAGE_REQUIRES_ADAPTER_ROOT"
+                                and x["proposal"] is None for x in p["target_proposals"]))
+
+    def test_distinct_target_budget_and_failed_read_cache(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg()
+        paths = ["tests/test_a.py", "tests/test_b.py", "src/a.py"]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        with patch.object(ci, "TARGET_COUNT_LIMIT", 1), patch.object(
+                ci, "_read_target_blob", side_effect=ci.RouteError("TARGET_BLOB_TOO_LARGE")) as read:
+            p = ci.lightweight_target_preview(cfg, cls, paths, Path("."), "b"*40)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual([x["status"] for x in p["target_proposals"]],
+                         ["TARGET_BLOB_TOO_LARGE", "TARGET_BLOB_TOO_LARGE", "TARGET_PREVIEW_BUDGET_EXCEEDED"])
+
+
+    def test_native_node_cli_exact_head_and_nonregular_blob_evidence(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(LightweightFoundationTests.cfg("node")))
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            manifest = repo / "package.json"
+            manifest.write_text('{"scripts":{"test":"node --test --test-timeout=15000 tests/*.test.js"}}')
+            for name in ("worker", "large", "linked"):
+                (repo / f"src/{name}.js").write_text("export const x = 1;\n")
+            test = repo / "tests/worker.test.js"
+            test.write_text("import test from 'node:test';\ntest('worker', () => {});\n")
+            (repo / "tests/large.test.js").write_text("x" * (ci.TARGET_BLOB_LIMIT + 1))
+            (repo / "tests/linked.test.js").symlink_to("worker.test.js")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            for name in ("worker", "large", "linked"):
+                (repo / f"src/{name}.js").write_text("export const x = 2;\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            original = manifest.read_bytes()
+            manifest.write_text('{"scripts":{"test":"npm run arbitrary"}}')
+            proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                   "--repo-root", d, "--base", base, "--head", head],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            p = json.loads(proc.stdout)
+            by = {x["path"]: x for x in p["target_proposals"]}
+            self.assertEqual(by["src/worker.js"]["status"], "STATIC_RECIPE_PROPOSED")
+            self.assertEqual(by["src/worker.js"]["proposal"]["argv"],
+                             ["node", "--test", "--test-timeout=15000", "./tests/worker.test.js"])
+            import hashlib
+            self.assertEqual(by["src/worker.js"]["proposal"]["evidence_blobs"][1]["sha256"],
+                             hashlib.sha256(original).hexdigest())
+            self.assertEqual(by["src/large.js"]["status"], "TARGET_BLOB_TOO_LARGE")
+            self.assertEqual(by["src/linked.js"]["status"], "TEST_MAPPING_REQUIRED")
+            self.assertFalse(p["execution_allowed"])
+            self.assertEqual(p["test_status"], "NOT_RUN")
+
+    def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
+        for adapter, path, inventory, status in (
+            ("swift-package", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
+            ("swift-xcode", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
+            ("shell", "src/worker.sh", ["tests/test_worker.sh"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
+            ("python-pytest", "src/worker.py", ["tests/test_worker.py", "other/tests/test_worker.py"], "AMBIGUOUS_TEST_CANDIDATES"),
+        ):
+            cfg = LightweightFoundationTests.cfg(adapter)
+            cls = ci.classification_preview(cfg, [path], "a"*40, "b"*40, "digest")
+            p = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40)
+            self.assertEqual(p["target_proposals"][0]["status"], status)
+            self.assertIsNone(p["target_proposals"][0]["proposal"])
+
+
 if __name__ == "__main__":
     unittest.main()
