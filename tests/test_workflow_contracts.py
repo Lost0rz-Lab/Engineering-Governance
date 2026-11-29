@@ -133,7 +133,7 @@ class WorkflowContractTests(unittest.TestCase):
             for p in (ROOT / "skills/ci-governance/scripts").iterdir()
             if p.name not in ("__pycache__", ".DS_Store") and not p.name.endswith((".pyc", ".pyo"))
         )
-        self.assertEqual(scripts, ["ci-router.py"])
+        self.assertEqual(scripts, ["ci-host-shadow.py", "ci-router.py"])
 
     def test_no_self_granted_writer_permission(self):
         p = json.loads(
@@ -276,6 +276,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.skipTest("Ruby YAML parser is unavailable on this host")
         paths = (
             ROOT / ".github/workflows/ci-router-reusable.yml",
+            ROOT / ".github/workflows/ci-v2-shadow.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
             ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml",
         )
@@ -287,6 +288,25 @@ class WorkflowContractTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_v2_shadow_does_not_impersonate_required_ready_check(self):
+        workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_call:", workflow)
+        self.assertNotIn("workflow_dispatch:", workflow)
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertNotIn("EG Ready verification", workflow)
+        self.assertEqual(workflow.count("runs-on: ubuntu-latest"), 2)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("job.workflow_sha", workflow)
+        self.assertIn("job.workflow_repository", workflow)
+        self.assertIn("job.workflow_file_path", workflow)
+        self.assertIn("::stop-commands::", workflow)
+        self.assertIn("if-no-files-found: error", workflow)
+        self.assertIn("needs.shadow.result", workflow)
+        self.assertIn("NOT_READY_VERIFICATION / MERGE_READINESS_UNVERIFIED", workflow)
+        legacy = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
+        self.assertNotIn("ci-v2-shadow.yml", legacy)
+        self.assertIn("EG Ready verification", legacy)
 
     def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
         workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")

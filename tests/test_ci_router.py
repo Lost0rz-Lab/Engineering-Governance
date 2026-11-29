@@ -4466,6 +4466,8 @@ class AcceptedRunTests(unittest.TestCase):
                 elif lid == "unit" and behavior == "junit-conflict":
                     xml = '<testsuite><testcase name="fail"><failure/></testcase></testsuite>'
                 code = "import os; from pathlib import Path; p=Path(os.environ['EG_CI_JUNIT_PATH']); assert not p.exists(); "
+                if behavior == "junit-host":
+                    code += "assert all(k not in os.environ for k in ('GITHUB_ENV','GITHUB_OUTPUT','GH_TOKEN','ACTIONS_RUNTIME_TOKEN')); "
                 if lid == "unit" and behavior == "junit-missing":
                     code += "pass"
                 elif lid == "unit" and behavior == "junit-symlink":
@@ -4620,6 +4622,70 @@ class AcceptedRunTests(unittest.TestCase):
                     self.assertEqual(result["lane_receipts"][2]["status"], "NOT_RUN")
                 self.assertEqual(result["test_validity"], "UNVERIFIED")
                 self.assertTrue(result["review_required"])
+
+
+    def test_host_shadow_binds_merge_tree_pin_run_and_receipts(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            project = root / "project"
+            git, _, _, plan, _ = self.fixture(project, behavior="junit-host")
+            git("checkout", "--detach", plan["base"])
+            git("merge", "--no-ff", plan["head"], "-m", "synthetic merge")
+            tested = git("rev-parse", "HEAD")
+            governance = root / "governance"
+            scripts = governance / "skills/ci-governance/scripts"
+            scripts.mkdir(parents=True)
+            shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
+            host = scripts / "ci-host-shadow.py"
+            shutil.copyfile(SCRIPT.with_name(host.name), host)
+            def gov(*args):
+                return subprocess.check_output(["git", "-C", str(governance), *args], text=True).strip()
+            gov("init", "-q")
+            gov("config", "user.name", "test")
+            gov("config", "user.email", "test@example.invalid")
+            gov("add", "-A")
+            gov("commit", "-qm", "pinned router")
+            pin = gov("rev-parse", "HEAD")
+            workflow_repo = "Lost0rz-Lab/Engineering-Governance"
+            workflow_path = ".github/workflows/ci-v2-shadow.yml"
+            repo = "example/project"
+            env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=repo,
+                       EG_HEAD_REPO=repo, EG_BASE_REPO=repo, EG_BASE_REF="main",
+                       EG_DEFAULT_BRANCH="main", EG_PR_DRAFT="false", EG_BASE_SHA=plan["base"],
+                       EG_HEAD_SHA=plan["head"], GITHUB_SHA=tested, EG_ROUTER_SHA=pin,
+                       EG_WORKFLOW_REPO=workflow_repo, EG_WORKFLOW_PATH=workflow_path,
+                       EG_WORKFLOW_REF=workflow_repo+"/"+workflow_path+"@"+pin,
+                       GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
+                       GITHUB_ENV="not-forwarded", GITHUB_OUTPUT="not-forwarded",
+                       GH_TOKEN="not-forwarded", ACTIONS_RUNTIME_TOKEN="not-forwarded")
+            def invoke(**changes):
+                return subprocess.run([sys.executable, "-I", "-B", str(host),
+                                       "--project", str(project), "--governance", str(governance)],
+                                      env=dict(env, **changes), capture_output=True, text=True)
+            for changes in ({"EG_PR_DRAFT": "true"}, {"EG_HEAD_REPO": "fork/project"},
+                            {"EG_BASE_REF": "feature"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                            {"EG_WORKFLOW_REF": workflow_repo+"/"+workflow_path+"@main"},
+                            {"EG_ROUTER_SHA": "0"*40}, {"GITHUB_RUN_ATTEMPT": "0"},
+                            {"GITHUB_SHA": plan["head"]}, {"EG_HEAD_SHA": plan["base"]}):
+                p = invoke(**changes)
+                self.assertEqual(p.returncode, 2, (changes, p.stdout, p.stderr))
+            p = invoke()
+            self.assertEqual(p.returncode, 0, p.stderr)
+            result = json.loads(p.stdout)
+            self.assertEqual(result["contract"], "EG_CI_GITHUB_SHADOW_RECEIPT_V1")
+            self.assertEqual(result["host_context"]["tested_merge"], tested)
+            self.assertEqual(result["host_context"]["pr_head"], plan["head"])
+            self.assertEqual(result["host_context"]["governance_sha"], pin)
+            self.assertEqual(result["host_context"]["run_attempt"], "2")
+            self.assertEqual(result["command_receipt"]["head"], tested)
+            self.assertEqual(result["command_receipt"]["reported_test_status"], "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
+            self.assertEqual(result["shadow_status"], "SHADOW_COMMANDS_REPORTED")
+            self.assertFalse(result["independent_provenance_verified"])
+            self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+            self.assertTrue(result["review_required"])
+            git("update-ref", "refs/remotes/origin/main", plan["head"])
+            self.assertIn("SHADOW_MERGE_TREE_OR_ACCEPTED_REF_MISMATCH", invoke().stderr)
 
 
 if __name__ == "__main__":
