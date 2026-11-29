@@ -4419,6 +4419,11 @@ def run_accepted_v2(args):
             row["test_report"] = report
             if policy_lane is not None and lane["id"] == policy_lane["id"]:
                 row["policy_gate_status"] = _policy_report_gate(report, outcome["exit_code"])
+                try:
+                    _policy_adapter_bundle(root, args.skip_policy_adapter_digest)
+                except (RouteError, OSError):
+                    row["policy_gate_status"] = "POLICY_REVIEW_REQUIRED"
+                    row["policy_adapter_diagnostic"] = "SKIP_GATE_ADAPTER_POST_EXECUTION_CHECK_FAILED"
                 if row["policy_gate_status"] == "POLICY_REVIEW_REQUIRED":
                     stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
             elif report["status"] not in ("V0_NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
@@ -4466,7 +4471,9 @@ def run_accepted_v2(args):
             "authority": "EXPLICIT_LOCAL_OPT_IN", "host_context_verified": False,
             "merge_readiness": "UNVERIFIED",
         }
-        if not stopped and any(row.get("policy_gate_status") == "POLICY_PARTIAL_SKIP_ACCEPTED" for row in rows):
+        if not stopped:
+            # The policy-enabled execution contract is distinct even when all
+            # tests pass. Never let an old strict consumer mistake it for its run.
             result["reported_test_status"] = "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED"
     if skip_review is not None:
         policy = skip_review["policy"]
