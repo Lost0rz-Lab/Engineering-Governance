@@ -1716,6 +1716,259 @@ def _swift_package_target_recipe(relative, manifest_raw, options):
             ["Package.swift:testTarget:" + target, "default-path:Tests/" + target])
 
 
+def _parse_xcode_openstep(raw):
+    """Read a bounded OpenStep property list as data; no Xcode invocation.
+
+    Quoted escapes remain opaque: relevant path/identity fields must use
+    literal values. Duplicate keys and unsupported grammar fail closed.
+    """
+    try:
+        source = raw.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeError as exc:
+        raise RouteError("XCODE_PROJECT_PARSE_FAILED") from exc
+    if any((unicodedata.category(ch).startswith("C") or ch.isspace()) and ch not in " \t\n"
+           for ch in source):
+        raise RouteError("XCODE_PROJECT_PARSE_FAILED")
+    pattern = re.compile(r'\s+|//[^\r\n]*|/\*[\s\S]*?\*/|"(?:[^"\\]|\\[\s\S])*"|[{}()=;,]|(?:[^\s{}()=;,"/]|/(?![/*]))+')
+    tokens = []
+    offset = 0
+    while offset < len(source):
+        hit = pattern.match(source, offset)
+        if not hit:
+            raise RouteError("XCODE_PROJECT_PARSE_FAILED")
+        offset = hit.end()
+        token = hit.group()
+        if not token.isspace() and not token.startswith(("//", "/*")):
+            tokens.append(token)
+    index = 0
+
+    def fail():
+        raise RouteError("XCODE_PROJECT_PARSE_FAILED")
+
+    def peek():
+        return tokens[index] if index < len(tokens) else None
+
+    def take(expected=None):
+        nonlocal index
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            fail()
+        index += 1
+        return token
+
+    def scalar():
+        token = take()
+        if token in "{}()=;,":
+            fail()
+        return token[1:-1] if token.startswith('"') else token
+
+    def parse(depth=0):
+        if depth > 64:
+            fail()
+        if peek() == "{":
+            take("{")
+            result = {}
+            while peek() != "}":
+                key = scalar()
+                # Escaped keys could alias an otherwise literal graph field.
+                if key in result or "\\" in key:
+                    fail()
+                take("=")
+                result[key] = parse(depth + 1)
+                take(";")
+            take("}")
+            return result
+        if peek() == "(":
+            take("(")
+            result = []
+            while peek() != ")":
+                result.append(parse(depth + 1))
+                if peek() != ",":
+                    break
+                take(",")
+            take(")")
+            return result
+        return scalar()
+
+    parsed = parse()
+    if peek() is not None or not isinstance(parsed, dict):
+        fail()
+    return parsed
+
+
+def _xcode_adapter_identity(options):
+    project, scheme, target = (options.get(key, "") for key in ("project", "scheme", "test_target"))
+    if (not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]*\.xcodeproj", project)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_ -]*", scheme)
+            or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", target)):
+        raise RouteError("XCODE_EXPLICIT_PROJECT_SCHEME_TARGET_REQUIRED")
+    return project, scheme, target
+
+
+def _xcode_static_target(project_raw, scheme_raw, identity):
+    """Bind a shared Scheme's active testable to explicit PBX source membership.
+
+    Supports classic PBXGroup/PBXSourcesBuildPhase unit-test targets only.
+    This is a target-scoped proposal, not class discovery or build evidence.
+    """
+    import xml.etree.ElementTree as ET
+
+    project, scheme, target = identity
+    try:
+        xml = scheme_raw.decode("utf-8")
+        # No DTD, entity declarations, processing instructions beyond the
+        # optional XML header, or control characters in this narrow format.
+        if ("<!" in xml or "\x00" in xml or "\\" in xml
+                or "<?" in re.sub(r"\A<\?xml\s[^?]*\?>", "", xml, count=1)):
+            raise RouteError("XCODE_SCHEME_PARSE_FAILED")
+        root = ET.fromstring(xml)
+    except (UnicodeError, ET.ParseError) as exc:
+        raise RouteError("XCODE_SCHEME_PARSE_FAILED") from exc
+    actions = root.findall("TestAction")
+    if (root.tag != "Scheme" or len(actions) != 1
+            or any(node.tag in ("TestPlans", "TestPlanReference") for node in actions[0].iter())):
+        raise RouteError("XCODE_SCHEME_TEST_ACTION_UNVERIFIED")
+    action = actions[0]
+    groups = action.findall("Testables")
+    configuration = action.get("buildConfiguration", "")
+    if len(groups) != 1 or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_ .-]*", configuration):
+        raise RouteError("XCODE_SCHEME_TEST_ACTION_UNVERIFIED")
+    matching = []
+    for node in groups[0]:
+        refs = node.findall("BuildableReference")
+        if node.tag != "TestableReference" or len(refs) != 1:
+            raise RouteError("XCODE_SCHEME_TESTABLE_UNVERIFIED")
+        ref = refs[0]
+        if ref.get("BlueprintName", "").casefold() == target.casefold():
+            if (node.get("skipped") != "NO" or len(node) != 1 or len(ref)
+                    or ref.get("BlueprintName") != target
+                    or ref.get("ReferencedContainer") != "container:" + project
+                    or ref.get("BuildableIdentifier") != "primary"):
+                raise RouteError("XCODE_SCHEME_TESTABLE_UNVERIFIED")
+            matching.append(ref)
+    if len(matching) != 1:
+        raise RouteError("XCODE_SCHEME_TESTABLE_UNVERIFIED")
+    ref = matching[0]
+    target_id = ref.get("BlueprintIdentifier", "")
+
+    parsed = _parse_xcode_openstep(project_raw)
+    objects = parsed.get("objects")
+    if not isinstance(objects, dict) or not re.fullmatch(r"[A-Za-z0-9]{24}", target_id):
+        raise RouteError("XCODE_PROJECT_GRAPH_UNVERIFIED")
+
+    def obj(identifier, kind=None):
+        value = objects.get(identifier) if isinstance(identifier, str) else None
+        if not isinstance(value, dict) or (kind is not None and value.get("isa") != kind):
+            raise RouteError("XCODE_PROJECT_GRAPH_UNVERIFIED")
+        return value
+
+    def ids(value):
+        if (not isinstance(value, list) or any(not isinstance(item, str) for item in value)
+                or len(set(value)) != len(value)):
+            raise RouteError("XCODE_PROJECT_GRAPH_UNVERIFIED")
+        return value
+
+    owner = obj(parsed.get("rootObject"), "PBXProject")
+    if owner.get("projectDirPath", "") != "" or owner.get("projectRoot", "") != "":
+        raise RouteError("XCODE_PROJECT_ROOT_UNVERIFIED")
+    target_ids = ids(owner.get("targets"))
+    candidates = [identifier for identifier in target_ids
+                  if str(obj(identifier).get("name", "")).casefold() == target.casefold()]
+    if candidates != [target_id]:
+        raise RouteError("XCODE_PROJECT_TARGET_UNVERIFIED")
+    test_target = obj(target_id, "PBXNativeTarget")
+    if (test_target.get("name") != target
+            or test_target.get("productType") != "com.apple.product-type.bundle.unit-test"
+            or test_target.get("fileSystemSynchronizedGroups")):
+        raise RouteError("XCODE_PROJECT_TARGET_UNVERIFIED")
+    product = obj(test_target.get("productReference"), "PBXFileReference")
+    if (product.get("sourceTree") != "BUILT_PRODUCTS_DIR"
+            or not isinstance(product.get("path"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]*\.xctest", product["path"])
+            or ref.get("BuildableName") != product["path"]):
+        raise RouteError("XCODE_PROJECT_TARGET_UNVERIFIED")
+    for config_owner in (owner, test_target):
+        config_list = obj(config_owner.get("buildConfigurationList"), "XCConfigurationList")
+        configs = [obj(identifier, "XCBuildConfiguration")
+                   for identifier in ids(config_list.get("buildConfigurations"))]
+        matching_configs = [value for value in configs if value.get("name") == configuration]
+        if len(matching_configs) != 1:
+            raise RouteError("XCODE_PROJECT_CONFIGURATION_UNVERIFIED")
+        selected_config = matching_configs[0]
+        settings = selected_config.get("buildSettings", {})
+        if (selected_config.get("baseConfigurationReference") or selected_config.get("baseConfigurationReferenceAnchor")
+                or selected_config.get("baseConfigurationReferenceRelativePath")
+                or not isinstance(settings, dict)
+                or any(key.split("[", 1)[0] in ("EXCLUDED_SOURCE_FILE_NAMES", "INCLUDED_SOURCE_FILE_NAMES")
+                       for key in settings)):
+            raise RouteError("XCODE_PROJECT_SOURCE_SETTINGS_REQUIRE_REVIEW")
+    phases = [obj(identifier) for identifier in ids(test_target.get("buildPhases"))]
+    sources = [phase for phase in phases if phase.get("isa") == "PBXSourcesBuildPhase"]
+    if len(sources) != 1 or sources[0].get("runOnlyForDeploymentPostprocessing", "0") != "0":
+        raise RouteError("XCODE_PROJECT_SOURCE_PHASE_UNVERIFIED")
+
+    main = owner.get("mainGroup")
+    obj(main, "PBXGroup")
+    parents = {}
+    for identifier, value in objects.items():
+        if isinstance(value, dict) and value.get("isa") == "PBXGroup":
+            for child in ids(value.get("children")):
+                parents.setdefault(child, []).append(identifier)
+
+    def literal_path(value):
+        if not isinstance(value, str) or (value and not safe_path(value)) or "$" in value:
+            raise RouteError("XCODE_PROJECT_SOURCE_PATH_UNVERIFIED")
+        return value
+
+    def join(parent, path):
+        return "/".join(part for part in (parent, path) if part)
+
+    group_cache = {}
+
+    def group_path(identifier, trail=()):
+        if identifier in trail or len(trail) >= 64:
+            raise RouteError("XCODE_PROJECT_GROUP_AMBIGUOUS")
+        if identifier in group_cache:
+            return group_cache[identifier]
+        group = obj(identifier, "PBXGroup")
+        path = literal_path(group.get("path", ""))
+        if group.get("sourceTree") != "<group>":
+            raise RouteError("XCODE_PROJECT_SOURCE_PATH_UNVERIFIED")
+        if identifier == main:
+            if parents.get(identifier):
+                raise RouteError("XCODE_PROJECT_GROUP_AMBIGUOUS")
+            result = path
+        else:
+            owners = parents.get(identifier, [])
+            if len(owners) != 1:
+                raise RouteError("XCODE_PROJECT_GROUP_AMBIGUOUS")
+            result = join(group_path(owners[0], trail + (identifier,)), path)
+        group_cache[identifier] = result
+        return result
+
+    members = {}
+    for build_id in ids(sources[0].get("files")):
+        build = obj(build_id, "PBXBuildFile")
+        file_id = build.get("fileRef")
+        file = obj(file_id, "PBXFileReference")
+        path = file.get("path")
+        if not isinstance(path, str) or not path.endswith(".swift"):
+            continue
+        # No custom per-file platform filters or compilation conditions.
+        if (set(build) - {"isa", "fileRef"} or file.get("sourceTree") != "<group>"
+                or file.get("explicitFileType", file.get("lastKnownFileType")) != "sourcecode.swift"):
+            raise RouteError("XCODE_PROJECT_SOURCE_MEMBERSHIP_UNVERIFIED")
+        owners = parents.get(file_id, [])
+        if len(owners) != 1:
+            raise RouteError("XCODE_PROJECT_GROUP_AMBIGUOUS")
+        resolved = join(group_path(owners[0]), literal_path(path))
+        key = resolved.casefold()
+        if key in members:
+            raise RouteError("XCODE_PROJECT_SOURCE_MEMBERSHIP_AMBIGUOUS")
+        members[key] = resolved
+    return members, target_id, configuration
+
+
 def lightweight_target_preview(config, classification, inventory, repo, head, *,
                                nonregular_paths=(), stage="ready", source_trust="internal"):
     """Static target/argv proposals only; no test collection, no execution authority."""
@@ -1738,6 +1991,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
     blob_cache = {}
     deferred = stage in ("draft", "none")
     swift_manifest_paths = {}
+    xcode_context = {}
     if adapter == "swift-package":
         for entry in all_paths:
             parent, _, name = entry.rpartition("/")
@@ -1755,8 +2009,35 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             raise RouteError(error)
         return raw
 
+    def xcode_data():
+        if not xcode_context:
+            try:
+                identity = _xcode_adapter_identity(config.get("adapter_options", {}))
+                project, scheme, _ = identity
+                prefix = "" if root == "." else root + "/"
+                project_path = prefix + project + "/project.pbxproj"
+                scheme_path = prefix + project + "/xcshareddata/xcschemes/" + scheme + ".xcscheme"
+                for entry in all_paths:
+                    if (entry.casefold() == project_path.casefold() and entry != project_path
+                            or (entry.casefold().startswith((prefix + project + "/").casefold())
+                                and entry.rsplit("/", 1)[-1].casefold() == (scheme + ".xcscheme").casefold()
+                                and entry != scheme_path)):
+                        raise RouteError("XCODE_PROJECT_SCHEME_BOUNDARY_AMBIGUOUS")
+                project_raw, scheme_raw = read_blob(project_path), read_blob(scheme_path)
+                members, target_id, configuration = _xcode_static_target(project_raw, scheme_raw, identity)
+                xcode_context["data"] = (identity, members, target_id, configuration,
+                                         [{"path": p, "sha256": hashlib.sha256(raw).hexdigest()}
+                                          for p, raw in ((project_path, project_raw), (scheme_path, scheme_raw))])
+            except RouteError as exc:
+                xcode_context["error"] = str(exc)
+        if "error" in xcode_context:
+            raise RouteError(xcode_context["error"])
+        return xcode_context["data"]
+
     def build_proposal(path):
         relative = _target_relative(root, path)
+        if adapter == "swift-xcode":
+            _xcode_adapter_identity(config.get("adapter_options", {}))
         raw = read_blob(path)
         blobs = [{"path": path, "sha256": hashlib.sha256(raw).hexdigest()}]
         if adapter == "node":
@@ -1786,14 +2067,29 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
             recipe, argv, declarations = _swift_package_target_recipe(
                 relative, manifest_raw, config.get("adapter_options", {}))
             blobs.append({"path": manifest, "sha256": hashlib.sha256(manifest_raw).hexdigest()})
+        elif adapter == "swift-xcode":
+            identity, members, target_id, configuration, graph_blobs = xcode_data()
+            project, scheme, target = identity
+            if members.get(relative.casefold()) != relative:
+                raise RouteError("XCODE_CANDIDATE_NOT_IN_TARGET_SOURCES")
+            if any(other != path and other.casefold() == path.casefold() for other in all_paths):
+                raise RouteError("XCODE_CANDIDATE_PATH_AMBIGUOUS")
+            recipe = "xcode-unit-test-target"
+            argv = ["xcodebuild", "-project", "./" + project, "-scheme", scheme,
+                    "-configuration", configuration, "-only-testing:" + target, "test"]
+            declarations = ["shared-scheme:" + scheme, "PBXNativeTarget:" + target_id,
+                            "PBXSourcesBuildPhase:" + relative]
+            blobs.extend(graph_blobs)
         else:
             recipe, argv, declarations = _python_target_recipe(adapter, relative, raw, all_paths, root)
         proposal = {"recipe": recipe, "cwd": root, "argv": argv, "head": head,
                     "config_sha256": classification["config_sha256"], "evidence_blobs": blobs,
                     "declarations": declarations, "runtime_discovery_verified": False,
                     "execution_authority": "NONE", "coverage_proven": False}
-        if adapter == "swift-package":
+        if adapter in ("swift-package", "swift-xcode"):
             proposal["target_scope"] = "test-target"
+        if adapter == "swift-xcode":
+            proposal["runtime_parameters_required"] = ["destination", "runner", "build_settings"]
         return proposal
     for candidate in plan["test_candidates"]:
         record = {"path": candidate["path"], "candidate_files": candidate["candidate_files"],
@@ -1805,7 +2101,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
         if candidate["status"] not in ("CONVENTION_CANDIDATE", "CHANGED_TEST_CANDIDATE"):
             continue
         path = candidate["candidate_files"][0]
-        if adapter not in ("python-pytest", "python-unittest", "node", "swift-package"):
+        if adapter not in ("python-pytest", "python-unittest", "node", "swift-package", "swift-xcode"):
             record["status"] = "FRAMEWORK_TARGET_VALIDATION_REQUIRED"
             continue
         if path not in cache:

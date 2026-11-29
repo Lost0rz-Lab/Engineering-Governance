@@ -3052,9 +3052,184 @@ let package = Package(
                 self.assertEqual(row["status"], status)
                 self.assertIsNone(row["proposal"])
 
+    @staticmethod
+    def xcode_fixture():
+        project = b'''// !$*UTF8*$!
+{
+    objects = {
+        A00000000000000000000001 = {isa = PBXProject; mainGroup = G00000000000000000000001; targets = (T00000000000000000000001,); projectRoot = ""; projectDirPath = ""; buildConfigurationList = C00000000000000000000001;};
+        T00000000000000000000001 = {isa = PBXNativeTarget; name = WorkerTests; productType = "com.apple.product-type.bundle.unit-test"; productReference = F00000000000000000000002; buildPhases = (S00000000000000000000001,); buildConfigurationList = C00000000000000000000001;};
+        G00000000000000000000001 = {isa = PBXGroup; sourceTree = "<group>"; children = (G00000000000000000000002,);};
+        G00000000000000000000002 = {isa = PBXGroup; sourceTree = "<group>"; path = Tests; children = (F00000000000000000000001,);};
+        F00000000000000000000001 = {isa = PBXFileReference; sourceTree = "<group>"; path = WorkerTests.swift; lastKnownFileType = sourcecode.swift;};
+        F00000000000000000000002 = {isa = PBXFileReference; sourceTree = BUILT_PRODUCTS_DIR; path = WorkerTests.xctest;};
+        S00000000000000000000001 = {isa = PBXSourcesBuildPhase; runOnlyForDeploymentPostprocessing = 0; files = (B00000000000000000000001,);};
+        B00000000000000000000001 = {isa = PBXBuildFile; fileRef = F00000000000000000000001;};
+        C00000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (C00000000000000000000002,);};
+        C00000000000000000000002 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {OTHER = "opaque \\\\ content";};};
+    };
+    rootObject = A00000000000000000000001;
+}
+'''
+        scheme = b'''<?xml version="1.0" encoding="UTF-8"?>
+<Scheme><TestAction buildConfiguration="Debug"><Testables>
+<TestableReference skipped="NO"><BuildableReference BuildableIdentifier="primary"
+BlueprintIdentifier="T00000000000000000000001" BlueprintName="WorkerTests"
+BuildableName="WorkerTests.xctest" ReferencedContainer="container:Worker.xcodeproj"/>
+</TestableReference></Testables></TestAction></Scheme>'''
+        return project, scheme
+
+    def test_xcode_classic_target_membership(self):
+        project, scheme = self.xcode_fixture()
+        identity = ("Worker.xcodeproj", "Worker", "WorkerTests")
+        members, target_id, configuration = ci._xcode_static_target(project, scheme, identity)
+        self.assertEqual(members, {"tests/workertests.swift": "Tests/WorkerTests.swift"})
+        self.assertEqual(target_id, "T00000000000000000000001")
+        self.assertEqual(configuration, "Debug")
+        for modified in (
+            project.replace(b"projectRoot = \"\";", b"projectRoot = Other;"),
+            project.replace(b"bundle.unit-test", b"application"),
+            project.replace(b"fileRef = F000", b"platformFilter = ios; fileRef = F000"),
+            project.replace(b"name = WorkerTests;", b"name = WorkerTests; fileSystemSynchronizedGroups = (G00000000000000000000002,);"),
+            project.replace(b"path = Tests;", b"path = ../Tests;"),
+            project.replace(b"name = Debug;", b"name = Debug; name = Release;"),
+            project.replace(b"buildSettings = {", b"buildSettings = {EXCLUDED_SOURCE_FILE_NAMES = WorkerTests.swift;"),
+            project.replace(b"buildSettings = {", b"baseConfigurationReference = F00000000000000000000001; buildSettings = {"),
+            project.replace(b"isa = PBXProject;", b'isa = PBXProject; "i\\sa" = PBXProject;'),
+            project.replace(b"// !$*UTF8*$!\n", b"// !$*UTF8*$!\xe2\x80\xa8"),
+            project.replace(b"children = (F00000000000000000000001,);", b"children = (F00000000000000000000001,F00000000000000000000001,);"),
+            project.replace(b"sourceTree = \"<group>\";", b"sourceTree = SOURCE_ROOT;"),
+        ):
+            with self.subTest(project=modified):
+                with self.assertRaises(ci.RouteError):
+                    ci._xcode_static_target(modified, scheme, identity)
+        for modified in (
+            scheme.replace(b'skipped="NO"', b'skipped="YES"'),
+            scheme.replace(b'</TestableReference>', b'<SkippedTests/></TestableReference>'),
+            scheme.replace(b'</Testables>', b'</Testables><TestPlans/>'),
+            scheme.replace(b'container:Worker.xcodeproj', b'container:Other.xcodeproj'),
+            scheme.replace(b'buildConfiguration="Debug"', b'buildConfiguration="Release"'),
+            b'<!DOCTYPE Scheme [<!ENTITY foo "bar">]>' + scheme,
+            scheme.replace(b"<Scheme>", b"<?other instruction?><Scheme>"),
+            b'\xff',
+        ):
+            with self.subTest(scheme=modified):
+                with self.assertRaises(ci.RouteError):
+                    ci._xcode_static_target(project, modified, identity)
+        for options in ({}, {"project": "../Worker.xcodeproj", "scheme": "Worker", "test_target": "WorkerTests"},
+                        {"project": "Worker.xcodeproj", "scheme": "Worker", "test_target": "-bad"}):
+            with self.assertRaises(ci.RouteError):
+                ci._xcode_adapter_identity(options)
+
+    def test_xcode_preview_membership_and_committed_evidence(self):
+        from unittest.mock import patch
+        cfg = LightweightFoundationTests.cfg("swift-xcode")
+        cfg["adapter_options"] = {"root": "app", "project": "Worker.xcodeproj",
+                                  "scheme": "Worker", "test_target": "WorkerTests"}
+        project, scheme = self.xcode_fixture()
+        project_path = "app/Worker.xcodeproj/project.pbxproj"
+        scheme_path = "app/Worker.xcodeproj/xcshareddata/xcschemes/Worker.xcscheme"
+        paths = ["app/Sources/Worker.swift", "app/Tests/WorkerTests.swift"]
+        inventory = paths + [project_path, scheme_path]
+        cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "digest")
+        def read(repo, head, path, inventory):
+            if path not in inventory:
+                raise ci.RouteError("TARGET_NOT_REGULAR_HEAD_BLOB")
+            return {project_path: project, scheme_path: scheme}.get(path, b"import XCTest\n")
+        with patch.object(ci, "_read_target_blob", side_effect=read) as mocked:
+            report = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40)
+        self.assertEqual(mocked.call_count, 3)
+        self.assertTrue(all(x["status"] == "STATIC_RECIPE_PROPOSED" for x in report["target_proposals"]))
+        proposal = report["target_proposals"][0]["proposal"]
+        self.assertEqual(proposal["argv"], ["xcodebuild", "-project", "./Worker.xcodeproj", "-scheme",
+                                         "Worker", "-configuration", "Debug", "-only-testing:WorkerTests", "test"])
+        self.assertEqual(proposal["target_scope"], "test-target")
+        self.assertEqual(proposal["runtime_parameters_required"], ["destination", "runner", "build_settings"])
+        self.assertEqual([x["path"] for x in proposal["evidence_blobs"]], [paths[1], project_path, scheme_path])
+        self.assertFalse(proposal["runtime_discovery_verified"])
+        self.assertFalse(proposal["coverage_proven"])
+        self.assertEqual(proposal["execution_authority"], "NONE")
+        self.assertFalse(report["execution_allowed"])
+        for special in (False, True):
+            alias = "app/Worker.xcodeproj/xcuserdata/user.xcuserdatad/xcschemes/Worker.xcscheme"
+            with patch.object(ci, "_read_target_blob", side_effect=read):
+                report = ci.lightweight_target_preview(cfg, cls, inventory + ([] if special else [alias]),
+                    Path("."), "b"*40, nonregular_paths=[alias] if special else [])
+            self.assertTrue(all(x["status"] == "XCODE_PROJECT_SCHEME_BOUNDARY_AMBIGUOUS"
+                                for x in report["target_proposals"]))
+        for stage, trust, status in (("draft", "internal", "DEFERRED"), ("ready", "fork", "FORK_TARGET_REVIEW_REQUIRED")):
+            with patch.object(ci, "_read_target_blob") as mocked:
+                report = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40,
+                                                       stage=stage, source_trust=trust)
+            mocked.assert_not_called()
+            self.assertTrue(all(x["status"] == status and x["proposal"] is None for x in report["target_proposals"]))
+        with patch.object(ci, "_read_target_blob", side_effect=read):
+            report = ci.lightweight_target_preview(cfg, cls, inventory, Path("."), "b"*40,
+                                                   nonregular_paths=[scheme_path])
+        self.assertTrue(all(x["status"] == "TARGET_NOT_REGULAR_HEAD_BLOB" for x in report["target_proposals"]))
+        other = ["app/Sources/Worker.swift", "app/OtherTests/WorkerTests.swift"]
+        cls = ci.classification_preview(cfg, other, "a"*40, "b"*40, "digest")
+        with patch.object(ci, "_read_target_blob", side_effect=read):
+            report = ci.lightweight_target_preview(cfg, cls, other + [project_path, scheme_path], Path("."), "b"*40)
+        self.assertTrue(all(x["status"] == "XCODE_CANDIDATE_NOT_IN_TARGET_SOURCES" for x in report["target_proposals"]))
+
+    def test_xcode_cli_reads_only_committed_project_scheme_and_candidate(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            cfg = LightweightFoundationTests.cfg("swift-xcode")
+            cfg["adapter_options"] = {"project": "Worker.xcodeproj", "scheme": "Worker",
+                                      "test_target": "WorkerTests"}
+            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            source = repo / "Sources/Worker.swift"
+            candidate = repo / "Tests/WorkerTests.swift"
+            project_path = repo / "Worker.xcodeproj/project.pbxproj"
+            scheme_path = repo / "Worker.xcodeproj/xcshareddata/xcschemes/Worker.xcscheme"
+            for path in (source, candidate, project_path, scheme_path):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            project, scheme = self.xcode_fixture()
+            project_path.write_bytes(project)
+            scheme_path.write_bytes(scheme)
+            source.write_text("struct Worker {}\n")
+            candidate.write_text("import XCTest\nfinal class WorkerTests: XCTestCase {}\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            source.write_text("struct Worker { let x = 1 }\n")
+            git("commit", "-qam", "head")
+            head = git("rev-parse", "HEAD")
+            project_path.write_text("invalid local project")
+            scheme_path.write_text("invalid local scheme")
+            def invoke(*flags):
+                proc = subprocess.run([sys.executable, str(SCRIPT), "lightweight-targets",
+                                       "--repo-root", d, "--base", base, "--head", head, *flags],
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+            report = invoke()
+            proposal = report["target_proposals"][0]["proposal"]
+            self.assertEqual(report["target_proposals"][0]["status"], "STATIC_RECIPE_PROPOSED")
+            self.assertEqual(proposal["head"], head)
+            self.assertEqual(proposal["execution_authority"], "NONE")
+            import hashlib
+            self.assertEqual([item["sha256"] for item in proposal["evidence_blobs"][1:]],
+                             [hashlib.sha256(project).hexdigest(), hashlib.sha256(scheme).hexdigest()])
+            self.assertFalse(report["execution_allowed"])
+            self.assertEqual(report["test_status"], "NOT_RUN")
+            for flags, status in ((["--source-trust", "fork"], "FORK_TARGET_REVIEW_REQUIRED"),
+                                  (["--stage", "draft"], "DEFERRED")):
+                row = invoke(*flags)["target_proposals"][0]
+                self.assertEqual(row["status"], status)
+                self.assertIsNone(row["proposal"])
+
     def test_unverified_adapters_and_ambiguous_candidates_do_not_propose(self):
         for adapter, path, inventory, status in (
-            ("swift-xcode", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
+            ("swift-xcode", "Sources/Worker.swift", ["Tests/WorkerTests.swift"], "XCODE_EXPLICIT_PROJECT_SCHEME_TARGET_REQUIRED"),
             ("shell", "src/worker.sh", ["tests/test_worker.sh"], "FRAMEWORK_TARGET_VALIDATION_REQUIRED"),
             ("python-pytest", "src/worker.py", ["tests/test_worker.py", "other/tests/test_worker.py"], "AMBIGUOUS_TEST_CANDIDATES"),
         ):
