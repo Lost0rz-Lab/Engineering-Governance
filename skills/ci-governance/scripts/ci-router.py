@@ -3955,7 +3955,79 @@ def run_accepted_v2_plan(args):
     return accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
 
 
-def _verify_accepted_checkout(repo, plan):
+def _verify_inert_gitlinks(root, plan, allowed):
+    """Host opt-in for unchanged, uninitialized gitlinks only; never fetch them."""
+    if (len(allowed) > 16 or len(set(allowed)) != len(allowed)
+            or any(not safe_path(p) or any(c in p for c in "*?[]:") for p in allowed)):
+        raise RouteError("ACCEPTED_RUN_INVALID_INERT_GITLINK_ALLOWLIST")
+    expected = set(allowed)
+    # Compare exact Git tree and stage-zero index entries. A symlink is never
+    # treated as a gitlink; a changed pin or .gitmodules requires review.
+    def tree_entries(ref):
+        rows = {}
+        raw = git(root, "ls-tree", "-r", "-z", ref)
+        if raw and not raw.endswith(b"\0"):
+            raise RouteError("ACCEPTED_RUN_INVALID_GITLINK_TREE")
+        for record in (x for x in raw.split(b"\0") if x):
+            metadata, path = record.split(b"\t", 1)
+            name = path.decode("utf-8", "strict")
+            mode, kind, sha = metadata.decode("ascii").split(" ")
+            if mode not in ("100644", "100755") or name == ".gitmodules":
+                rows[name] = (mode, kind, sha)
+        return rows
+    try:
+        before, after = tree_entries(plan["base"]), tree_entries(plan["head"])
+        for entries in (before, after):
+            if set(entries) - {".gitmodules"} != expected:
+                raise RouteError("ACCEPTED_RUN_NONREGULAR_TREE")
+        modules = before.get(".gitmodules")
+        if (not modules or modules[0] != "100644" or modules[1] != "blob"
+                or modules != after.get(".gitmodules")):
+            raise RouteError("ACCEPTED_RUN_GITMODULES_CHANGED_OR_INVALID")
+        index = {}
+        raw = git(root, "ls-files", "--stage", "-z")
+        if raw and not raw.endswith(b"\0"):
+            raise RouteError("ACCEPTED_RUN_INVALID_GITLINK_INDEX")
+        for record in (x for x in raw.split(b"\0") if x):
+            metadata, path = record.split(b"\t", 1)
+            name = path.decode("utf-8", "strict")
+            if name in expected or name == ".gitmodules":
+                mode, sha, stage = metadata.decode("ascii").split(" ")
+                if stage != "0" or name in index:
+                    raise RouteError("ACCEPTED_RUN_INVALID_GITLINK_INDEX")
+                index[name] = (mode, sha)
+        if index.get(".gitmodules") != (modules[0], modules[2]):
+            raise RouteError("ACCEPTED_RUN_GITMODULES_CHANGED_OR_INVALID")
+        pins = {}
+        for path in sorted(expected):
+            entry = before[path]
+            if (entry[0:2] != ("160000", "commit") or not SHA.fullmatch(entry[2])
+                    or entry != after[path] or index.get(path) != (entry[0], entry[2])):
+                raise RouteError("ACCEPTED_RUN_GITLINK_PIN_CHANGED_OR_INVALID")
+            current = root
+            for part in path.split("/"):
+                current = current / part
+                try:
+                    info = current.lstat()
+                except FileNotFoundError:
+                    break
+                if not stat.S_ISDIR(info.st_mode):
+                    raise RouteError("ACCEPTED_RUN_GITLINK_PATH_NOT_DIRECTORY")
+            else:
+                # Git status can ignore files in uninitialized submodule paths.
+                # Even an initialized .git file, or an ignored file, is refused.
+                if any(current.iterdir()):
+                    raise RouteError("ACCEPTED_RUN_GITLINK_NOT_INERT")
+            pins[path] = entry[2]
+        return pins
+    except (UnicodeError, ValueError, OSError) as exc:
+        # RouteError may be a ValueError subclass; preserve explicit diagnostics.
+        if isinstance(exc, RouteError):
+            raise
+        raise RouteError("ACCEPTED_RUN_GITLINK_INSPECTION_FAILED") from exc
+
+
+def _verify_accepted_checkout(repo, plan, allowed_gitlinks=()):
     """Conservative Git boundary for the initial committed local executor.
 
     This is not a sandbox or cryptographic worktree attestation. The host
@@ -3973,7 +4045,9 @@ def _verify_accepted_checkout(repo, plan):
     if any(not entry.startswith(b"H ") for entry in flags.split(b"\0") if entry):
         raise RouteError("ACCEPTED_RUN_UNSUPPORTED_INDEX_FLAGS")
     _, special = tracked_entries(repo, plan["head"])
-    if special:
+    if allowed_gitlinks:
+        _verify_inert_gitlinks(root, plan, allowed_gitlinks)
+    elif special:
         raise RouteError("ACCEPTED_RUN_NONREGULAR_TREE")
     if git(repo, "-c", "core.fileMode=true", "status", "--porcelain=v1", "-z",
            "--untracked-files=all", "--ignored", "--ignore-submodules=none"):
@@ -4056,7 +4130,9 @@ def run_accepted_v2(args):
         raise RouteError("ACCEPTED_RUN_PLAN_DIGEST_MISMATCH")
     if plan["plan_status"] == "BLOCKED_REVIEW":
         raise RouteError("ACCEPTED_RUN_PLAN_BLOCKED")
-    root = _verify_accepted_checkout(args.repo_root, plan)
+    allowed_gitlinks = args.allow_inert_gitlink
+    root = _verify_accepted_checkout(args.repo_root, plan, allowed_gitlinks)
+    inert_pins = _verify_inert_gitlinks(root, plan, allowed_gitlinks) if allowed_gitlinks else {}
     lanes = plan["lane_specs"]
     for lane in lanes:
         if len(set(lane["runner"])) != len(lane["runner"]) or set(lane["runner"]) != set(labels):
@@ -4085,7 +4161,7 @@ def run_accepted_v2(args):
             row["diagnostic"] = "EARLIER_LANE_OR_CHECKOUT_FAILED"
             continue
         try:
-            _verify_accepted_checkout(root, plan)
+            _verify_accepted_checkout(root, plan, allowed_gitlinks)
         except RouteError as exc:
             stopped = str(exc)
             workspace_verified = False
@@ -4115,7 +4191,7 @@ def run_accepted_v2(args):
         if outcome["exit_code"]:
             stopped = "LANE_COMMAND_FAILED"
         try:
-            _verify_accepted_checkout(root, plan)
+            _verify_accepted_checkout(root, plan, allowed_gitlinks)
         except RouteError as exc:
             workspace_verified = False
             row["checkout_diagnostic"] = str(exc)
@@ -4145,6 +4221,9 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if allowed_gitlinks:
+        result["host_declared_inert_gitlinks"] = inert_pins
+        result["submodule_contents_verified"] = False
     return result, 1 if stopped else 0
 
 
@@ -4174,10 +4253,12 @@ def main():
     p.add_argument("--expect-plan-sha256", default="")
     p.add_argument("--runner-label", action="append", default=[])
     p.add_argument("--collect-junit", action="store_true")
+    p.add_argument("--allow-inert-gitlink", action="append", default=[],
+                   help="Host-only exact unchanged uninitialized Git submodule path (repeatable)")
     args = p.parse_args()
     exit_code = 0
     try:
-        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit):
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
             raise RouteError("INVALID_JOBS")

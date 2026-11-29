@@ -4428,7 +4428,7 @@ class AcceptedPlanTests(unittest.TestCase):
 
 
 class AcceptedRunTests(unittest.TestCase):
-    def fixture(self, root, mode="lightweight", behavior="pass"):
+    def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False):
         def git(*args):
             return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
         root.mkdir()
@@ -4483,10 +4483,19 @@ class AcceptedRunTests(unittest.TestCase):
             cfg["tests"][1]["command"] = [sys.executable, "-c", "from pathlib import Path; Path('src/worker.py').write_text('dirty')"]
         if behavior == "wrong-runner":
             cfg["tests"][2]["runner"] = ["macos-latest"]
+        if behavior == "gitlink-dirty":
+            cfg["tests"][1]["command"] = [sys.executable, "-c",
+                "from pathlib import Path; Path('vendor/dependency/hidden').write_text('dirty')"]
         (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
         (root / ".gitignore").write_text("ignored/\n")
         (root / "src/worker.py").write_text("x=1\n")
+        if gitlink:
+            (root / "vendor/dependency").mkdir(parents=True)
+            (root / ".gitmodules").write_text(
+                '[submodule "vendor/dependency"]\n\tpath = vendor/dependency\n\turl = https://example.invalid/dependency.git\n')
         git("add", "-A")
+        if gitlink:
+            git("update-index", "--add", "--cacheinfo", "160000," + "a"*40 + ",vendor/dependency")
         git("commit", "-qm", "base")
         base = git("rev-parse", "HEAD")
         git("update-ref", "refs/remotes/origin/main", base)
@@ -4546,6 +4555,83 @@ class AcceptedRunTests(unittest.TestCase):
                 else:
                     self.assertFalse(receipt["checkout_git_boundary_checks_passed"])
                     self.assertEqual(receipt["stop_reason"], "ACCEPTED_RUN_WORKTREE_NOT_CLEAN")
+
+    def test_inert_gitlink_opt_in_is_exact_and_default_remains_blocked(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"repo"
+            git, invoke, run, plan, record = self.fixture(root, gitlink=True)
+            allowed = ("--allow-inert-gitlink", "vendor/dependency")
+            self.assertIn("NONREGULAR_TREE", run().stderr)
+            for flags in (("--allow-inert-gitlink", "vendor/*"),
+                          ("--allow-inert-gitlink", "vendor/other"),
+                          (*allowed, *allowed),
+                          (*allowed, "--allow-inert-gitlink", "extra")):
+                self.assertEqual(run(*flags).returncode, 2)
+            self.assertEqual(invoke("accepted-plan", *allowed).returncode, 2)
+            self.assertFalse(record.exists())
+            path = root / "vendor/dependency"
+            (path / ".git").write_text("gitdir: ../../.git")
+            self.assertIn("GITLINK_NOT_INERT", run(*allowed).stderr)
+            (path / ".git").unlink()
+            (path / "hidden").write_text("dirty")
+            self.assertIn("GITLINK_NOT_INERT", run(*allowed).stderr)
+            (path / "hidden").unlink()
+            path.rmdir()
+            path.symlink_to(root / "src", target_is_directory=True)
+            self.assertIn("GITLINK_PATH_NOT_DIRECTORY", run(*allowed).stderr)
+            path.unlink()
+            path.mkdir()
+            git("update-index", "--cacheinfo", "160000," + "b"*40 + ",vendor/dependency")
+            self.assertIn("GITLINK_PIN_CHANGED_OR_INVALID", run(*allowed).stderr)
+            git("update-index", "--cacheinfo", "160000," + "a"*40 + ",vendor/dependency")
+            self.assertFalse(record.exists())
+            p = run(*allowed)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            receipt = json.loads(p.stdout)
+            self.assertEqual(receipt["host_declared_inert_gitlinks"], {"vendor/dependency": "a"*40})
+            self.assertFalse(receipt["submodule_contents_verified"])
+            self.assertTrue(receipt["checkout_git_boundary_checks_passed"])
+            self.assertEqual(record.read_text().splitlines(), ["setup", "lint", "unit", "integration"])
+
+    def test_inert_gitlink_contamination_stops_remaining_lanes(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"repo"
+            _, _, run, _, record = self.fixture(root, behavior="gitlink-dirty", gitlink=True)
+            p = run("--allow-inert-gitlink", "vendor/dependency")
+            self.assertEqual(p.returncode, 1, p.stderr)
+            receipt = json.loads(p.stdout)
+            self.assertFalse(receipt["checkout_git_boundary_checks_passed"])
+            self.assertEqual(receipt["stop_reason"], "ACCEPTED_RUN_GITLINK_NOT_INERT")
+            self.assertEqual(receipt["lane_receipts"][-1]["status"], "NOT_RUN")
+            self.assertNotIn("integration", record.read_text())
+
+    def test_inert_gitlink_rejects_changed_manifest_or_commit_and_symlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)/"repo"
+            git, _, _, plan, _ = self.fixture(root, gitlink=True)
+            allowed = ["vendor/dependency"]
+            self.assertEqual(ci._verify_inert_gitlinks(root, plan, allowed),
+                             {"vendor/dependency": "a"*40})
+            (root / ".gitmodules").write_text("changed")
+            git("add", ".gitmodules")
+            git("commit", "-qm", "change manifest")
+            changed = dict(plan, head=git("rev-parse", "HEAD"))
+            with self.assertRaisesRegex(ci.RouteError, "GITMODULES_CHANGED_OR_INVALID"):
+                ci._verify_inert_gitlinks(root, changed, allowed)
+            git("reset", "--hard", plan["head"])
+            git("update-index", "--cacheinfo", "160000," + "b"*40 + ",vendor/dependency")
+            git("commit", "-qm", "change pin")
+            changed = dict(plan, head=git("rev-parse", "HEAD"))
+            with self.assertRaisesRegex(ci.RouteError, "GITLINK_PIN_CHANGED_OR_INVALID"):
+                ci._verify_inert_gitlinks(root, changed, allowed)
+            git("reset", "--hard", plan["head"])
+            (root / "extra-link").symlink_to("src/worker.py")
+            git("add", "extra-link")
+            git("commit", "-qm", "extra symlink")
+            changed = dict(plan, head=git("rev-parse", "HEAD"))
+            with self.assertRaisesRegex(ci.RouteError, "NONREGULAR_TREE"):
+                ci._verify_inert_gitlinks(root, changed, allowed)
+
 
     def test_preflight_rejects_wrong_digest_runner_and_dirty_or_hidden_files(self):
         with tempfile.TemporaryDirectory() as d:
