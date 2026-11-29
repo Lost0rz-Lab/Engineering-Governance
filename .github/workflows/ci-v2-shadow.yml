@@ -85,7 +85,7 @@ jobs:
         with:
           name: eg-v2-shadow-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/eg-v2-shadow-receipt.json
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 7
 
   shadow-result:
