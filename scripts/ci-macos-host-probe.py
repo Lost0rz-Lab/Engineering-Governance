@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -53,13 +52,14 @@ def fixture(root, recipe):
     catalog = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
                "adapter": "python-pytest", "tests": [
                    {"id": "unit", "tier": "V1", "scope": "module",
-                    "paths": ["src/**", "tests/**", "scripts/**", "examples/**"],
+                    "paths": ["src/**", "tests/**", "scripts/**", "examples/**", "pytest.ini"],
                     "runner": list(LABELS), "command": command, "timeout_minutes": 5}]}
     policy = {"contract": "EG_SKIP_POLICY_V1", "lane_id": "unit",
               "rules": [{"classname": "tests.test_probe", "name": "test_optional",
                          "condition": "fixture-runtime-unavailable"}]}
     write(root, ".github/ci-capabilities.json", json.dumps(catalog))
     write(root, ".github/ci-skip-policy.json", json.dumps(policy))
+    write(root, "pytest.ini", "[pytest]\n")
     write(root, "src/worker.py", "VALUE = 1\n")
     write(root, "tests/test_probe.py", "import pytest\n\ndef test_pass(): pass\n"
           "\n@pytest.mark.skip(reason='synthetic optional runtime absent')\ndef test_optional(): pass\n")
