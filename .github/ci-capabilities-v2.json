@@ -66,7 +66,11 @@
       "scope": "affected",
       "paths": [
         "skills/ci-governance/scripts/**",
-        "scripts/ci-*.py",
+        "scripts/ci-macos-host-probe.py",
+        "scripts/ci-pytest-junit-probe.py",
+        "scripts/ci-pytest-strict.py",
+        "scripts/ci-python-junit.py",
+        "scripts/ci-unittest-junit.py",
         "tests/test_ci_router.py",
         ".github/ci-capabilities-v2.json"
       ],

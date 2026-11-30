@@ -164,6 +164,8 @@ class WorkflowContractTests(unittest.TestCase):
                 ("tests/test_ci_router.py", {"governance-router"}),
                 ("tests/test_workflow_contracts.py", {"governance-workflow"}),
                 ("scripts/package-plugin.py", {"governance-packaging"}),
+                ("scripts/ci-runner-trust.py", {"governance-workflow"}),
+                ("scripts/ci-v2-self-check.py", {"governance-workflow"}),
                 ("skills/architecture/SKILL.md", {"governance-workflow"}),
                 ("skills/ci-governance/scripts/ci-router.py", {"governance-router", "governance-workflow"}),
                 ("scripts/ci-unittest-junit.py", {"governance-router", "governance-workflow", "governance-packaging"}),
