@@ -3468,6 +3468,41 @@ class V2HostedExecutionTests(unittest.TestCase):
             self.assertFalse(proc.stdout)
             self.assertFalse((Path(d) / "proposed-ran").exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX Git index and executable mode fixture")
+    def test_hosted_governance_checkout_refuses_hidden_flags_and_mode_drift(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, governance, git = self.fixture(Path(d), "lightweight")
+            relative = "skills/ci-governance/scripts/ci-router.py"
+            router = governance / relative
+            original = router.read_bytes()
+            for flag, undo in (("--assume-unchanged", "--no-assume-unchanged"),
+                               ("--skip-worktree", "--no-skip-worktree")):
+                with self.subTest(flag=flag):
+                    git(governance, "update-index", flag, relative)
+                    # A hidden flag alone is unsupported even before byte drift.
+                    proc = invoke()
+                    self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                    self.assertIn("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH", proc.stderr)
+                    self.assertFalse(proc.stdout)
+                    router.write_bytes(original + b"\n# hidden change\n")
+                    proc = invoke()
+                    self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                    self.assertIn("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH", proc.stderr)
+                    self.assertFalse(proc.stdout)
+                    git(governance, "update-index", undo, relative)
+                    router.write_bytes(original)
+            git(governance, "config", "core.fileMode", "false")
+            old_mode = router.stat().st_mode
+            router.chmod(old_mode ^ 0o100)
+            proc = invoke()
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+            self.assertIn("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH", proc.stderr)
+            self.assertFalse(proc.stdout)
+            router.chmod(old_mode)
+            proc = invoke()
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertTrue(json.loads(proc.stdout)["governance_postcheck"])
+
     def test_hosted_v2_refuses_untrusted_context_and_dirty_governance(self):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, governance, _ = self.fixture(Path(d), "lightweight")
