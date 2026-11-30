@@ -4569,6 +4569,15 @@ class V2CatalogCheckTests(unittest.TestCase):
             proc = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 2)
             self.assertIn("V2_CATALOG_CHECK_REQUIRES_V2", proc.stderr)
+            for value in (None, [], "V2", 17, True):
+                with self.subTest(value=value):
+                    path.write_text(json.dumps(value))
+                    git("add", "--", str(path.relative_to(repo)))
+                    git("commit", "-qm", "non-object catalog")
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                    self.assertIn("V2_CATALOG_CHECK_REQUIRES_V2", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
             path.unlink()
             path.symlink_to("../outside.json")
             git("add", "-A")
