@@ -3683,6 +3683,111 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
     return result
 
 
+def _onboarding_evidence(value):
+    """Parse an administrator-reviewed evidence reference, not an attestation."""
+    fields = value.split(":") if isinstance(value, str) else []
+    if (len(fields) != 5 or not SHA.fullmatch(fields[0])
+            or any(not re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in fields[1:4])
+            or not re.fullmatch(r"[0-9a-f]{64}", fields[4])):
+        raise RouteError("V2_ONBOARDING_INVALID_EVIDENCE")
+    return dict(zip(("tested_tree", "run_id", "run_attempt", "artifact_id", "scope_sha256"), fields))
+
+
+def _onboarding_scope_digest(scope):
+    return hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
+
+
+def _reviewed_onboarding(repo, base, head, config, filters, cls, proposed, reviewed,
+                         result, stage, evidence):
+    """Review genuinely new paths without executing any proposed recipes."""
+    records = {row["path"]: row for row in cls["changes"]}
+    candidate_filters = _compile_preview_catalog(proposed)
+    candidate_cls = classification_preview(
+        proposed, list(records), base, head, reviewed,
+        nonregular_paths=[p for p, row in records.items() if row["nonregular"]],
+        removed_paths=[p for p, row in records.items() if row["removed"]],
+        executable_paths=[p for p, row in records.items() if row["executable"]],
+        change_events={p: row["change_events"] for p, row in records.items()},
+        _filters=candidate_filters)
+    candidate = _affected_plan_preview(proposed, candidate_cls, stage=stage,
+                                       scope="affected", source_trust="internal",
+                                       _filters=candidate_filters)
+    targets = {row["path"]: row for row in candidate["path_impacts"]}
+    candidate_records = {row["path"]: row for row in candidate_cls["changes"]}
+    old_impacts = {row["path"]: row for row in result["path_impacts"]}
+    candidate_bad = {issue.get("path") for issue in candidate["mapping_issues"]}
+    base_tracked, _ = tracked_entries(repo, base)
+    existing = set(base_tracked)
+    accepted_ids = {lane["id"] for lane in config["tests"]}
+    new_lanes = {lane["id"]: lane for lane in proposed["tests"] if lane["id"] not in accepted_ids}
+    gaps = {issue.get("path") for issue in result["mapping_issues"]}
+    rows = []
+    for p in sorted(set(records) & gaps):
+        old, new, target = records[p], candidate_records[p], targets[p]
+        # Never waive existing, renamed/copied, conflicting, nonregular,
+        # control/security, owned or explicitly routed-but-rejected paths.
+        if (p in existing or old["change_events"] != [{"status": "added", "git_status": "A"}]
+                or old["nonregular"] or old["removed"] or old["classification_conflict"]
+                or old["owner_candidates"] or old["contract_domains"] or old["declared_kinds"]
+                or old["reason"] in ("executable_descriptive_file", "semantic_document_requires_classification")
+                or p.startswith(".github/")
+                or {old["kind"], new["kind"], *old["impact_flags"], *new["impact_flags"]}
+                    & {"SECURITY", "DEPENDENCY", "CI_CONFIG", "GOVERNANCE_CONTRACT"}
+                or any(match(pattern, p) for lane in filters.values()
+                       for rule in lane["include"] for pattern in rule["patterns"])
+                or p in candidate_bad or target["unresolved"]):
+            continue
+        lanes = sorted(target.get("matched_lanes", []))
+        old_impact = old_impacts[p]
+        if target["documentation_candidate"]:
+            if old["executable"] or not descriptive_doc(p) or lanes or old_impact["matched_policy_levels"]:
+                continue
+        elif (not lanes or any(lid not in new_lanes for lid in lanes)
+              or any(new_lanes[lid].get("requires") for lid in lanes)
+              or target["minimum_level"] < old_impact["minimum_level"]
+              or not any(int(new_lanes[lid]["tier"][1]) >= int(target["minimum_level"][1])
+                         and not _is_command_only(new_lanes[lid]) for lid in lanes)):
+            continue
+        path_issues = {issue["code"] for issue in result["mapping_issues"] if issue.get("path") == p}
+        if not path_issues <= {"UNRESOLVED_CHANGE", "PATH_LEVEL_COVERAGE_MISSING",
+                               "ACCEPTED_PLAN_NO_MATCHED_LANE"}:
+            continue
+        rows.append({"path": p, "candidate_kind": new["kind"], "candidate_lane_ids": lanes,
+                     "documentation_candidate": target["documentation_candidate"]})
+    if not rows:
+        if evidence:
+            raise RouteError("V2_ONBOARDING_NO_ELIGIBLE_PATHS")
+        return result
+    tree = git(repo, "rev-parse", head + "^{tree}").decode().strip()
+    scope = {"base": base, "tested_tree": tree, "candidate_catalog_sha256": reviewed, "paths": rows}
+    scope_sha = _onboarding_scope_digest(scope)
+    result["catalog_onboarding"] = {"scope": scope, "scope_sha256": scope_sha,
+        "review_status": "EVIDENCE_REQUIRED", "candidate_recipes_executed": False,
+        "independent_provenance_verified": False, "merge_authority": "NONE"}
+    if not evidence:
+        return result
+    declared = _onboarding_evidence(evidence)
+    if declared["scope_sha256"] != scope_sha or declared["tested_tree"] != tree:
+        raise RouteError("V2_ONBOARDING_EVIDENCE_SCOPE_MISMATCH")
+    # Recompute rather than suppress arbitrary diagnostics. Existing lanes
+    # and their accepted command recipes must remain exactly selected.
+    reviewed_paths = {row["path"] for row in rows}
+    remaining = dict(cls, changes=[row for row in cls["changes"] if row["path"] not in reviewed_paths])
+    accepted = accepted_v2_plan(config, remaining, result["accepted_ref"], result["config_path"],
+                                stage=stage, _filters=filters)
+    if accepted["selected_lane_ids"] != result["selected_lane_ids"]:
+        raise RouteError("V2_ONBOARDING_ACCEPTED_SELECTION_CHANGED")
+    if accepted["mapping_issues"] or any(
+            issue.get("path") not in reviewed_paths for issue in result["mapping_issues"]):
+        raise RouteError("V2_ONBOARDING_OTHER_MAPPING_ISSUES")
+    accepted["changed_paths"] = result["changed_paths"]
+    accepted["path_impacts"] = result["path_impacts"]
+    accepted["catalog_onboarding"] = dict(result["catalog_onboarding"],
+        review_status="ADMIN_REVIEW_DECLARED", evidence=declared)
+    return accepted
+
+
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
     accepted_main = getattr(args, "accepted_main", False)
@@ -3743,7 +3848,10 @@ def run_accepted_v2_plan(args):
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
     changed, entries = _committed_name_status_snapshot(repo, base, head)
     reviewed = getattr(args, "reviewed_catalog_sha256", "")
+    onboarding = getattr(args, "reviewed_onboarding_evidence", "")
     catalog_change = not accepted_main and (head_digest != digest or args.config_path in changed)
+    if onboarding and (not catalog_change or not reviewed or args.source_trust != "internal" or args.stage != "ready"):
+        raise RouteError("V2_ONBOARDING_REQUIRES_REVIEWED_INTERNAL_READY_PR")
     if accepted_main and reviewed:
         raise RouteError("ACCEPTED_MAIN_REJECTS_PROPOSED_CATALOG_REVIEW")
     if args.source_trust == "fork" and reviewed:
@@ -3790,6 +3898,9 @@ def run_accepted_v2_plan(args):
                               source_trust=args.source_trust, _filters=filters,
                               accepted_main=accepted_main, config_ref=config_ref, focused_test=focused_test)
     if catalog_change:
+        if args.source_trust == "internal" and args.stage == "ready" and (result["mapping_issues"] or onboarding):
+            result = _reviewed_onboarding(repo, base, head, config, filters, cls, proposed,
+                                          reviewed, result, args.stage, onboarding)
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
@@ -4413,6 +4524,8 @@ def run_accepted_v2(args):
         result.update(accepted_main=True, scope=plan["scope"], focused_test=plan["focused_test"])
     if "catalog_change_review" in plan:
         result["catalog_change_review"] = plan["catalog_change_review"]
+    if "catalog_onboarding" in plan:
+        result["catalog_onboarding"] = plan["catalog_onboarding"]
     if policy_lane is not None:
         result["skip_policy_execution"] = {
             "lane_id": policy_lane["id"], "adapter_bundle_sha256": args.skip_policy_adapter_digest,
@@ -4581,7 +4694,7 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
 
 
 def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expected=None,
-                                 reviewed_catalog_sha256=None):
+                                 reviewed_catalog_sha256=None, reviewed_onboarding_evidence=None):
     """Verify V2 plan identity and successful local command evidence.
 
     This check does not attest the host, sandbox, test validity or merge authority.
@@ -4643,6 +4756,28 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                 or receipt.get("catalog_change_review") != plan["catalog_change_review"]):
             return False
     elif reviewed_catalog_sha256 is not None or "catalog_change_review" in receipt:
+        return False
+    if "catalog_onboarding" in plan:
+        if (main or "catalog_change_review" not in plan or not reviewed_onboarding_evidence
+                or receipt.get("catalog_onboarding") != plan["catalog_onboarding"]):
+            return False
+        review = plan["catalog_onboarding"]
+        try:
+            declared = _onboarding_evidence(reviewed_onboarding_evidence)
+            scope = review["scope"]
+            if (review != {"scope": scope, "scope_sha256": _onboarding_scope_digest(scope),
+                    "review_status": "ADMIN_REVIEW_DECLARED", "evidence": declared,
+                    "candidate_recipes_executed": False,
+                    "independent_provenance_verified": False, "merge_authority": "NONE"}
+                    or review["scope_sha256"] != declared["scope_sha256"]
+                    or scope["tested_tree"] != declared["tested_tree"]
+                    or scope["base"] != plan["base"]
+                    or scope["candidate_catalog_sha256"] != reviewed_catalog_sha256
+                    or not scope["paths"] or not {row["path"] for row in scope["paths"]} <= set(plan["changed_paths"])):
+                return False
+        except (RouteError, TypeError, ValueError, KeyError, AttributeError, RecursionError):
+            return False
+    elif reviewed_onboarding_evidence is not None or "catalog_onboarding" in receipt:
         return False
     if (not isinstance(runner_labels, list) or not 1 <= len(runner_labels) <= 8
             or any(not isinstance(x, str) or not re.fullmatch(r"[\w.:-]{1,90}", x)
@@ -4774,6 +4909,8 @@ def main():
     p.add_argument("--output", type=Path)
     p.add_argument("--reviewed-catalog-sha256", default="",
                    help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
+    p.add_argument("--reviewed-onboarding-evidence", default="",
+                   help="Admin-reviewed isolated CI tree:run:attempt:artifact:scope digest; no candidate commands")
     p.add_argument("--accepted-main", action="store_true",
                    help="Use current accepted default-branch commit, with independent affected comparison")
     p.add_argument("--focused-test", default="", help="Explicit accepted-main focused Lane ID")
@@ -4795,7 +4932,7 @@ def main():
     try:
         if (args.accepted_main or args.focused_test) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("ACCEPTED_MAIN_FLAGS_REQUIRE_ACCEPTED_PLAN_OR_RUN")
-        if args.reviewed_catalog_sha256 and args.mode not in ("accepted-plan", "accepted-run"):
+        if (args.reviewed_catalog_sha256 or args.reviewed_onboarding_evidence) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.allow_inert_gitlink and args.mode != "accepted-run" and not (
                 args.mode == "accepted-plan" and args.reviewed_catalog_sha256 and args.source_trust == "internal"):

@@ -4745,6 +4745,41 @@ class AcceptedRunTests(unittest.TestCase):
                             "--runner-label", "ubuntu-latest", "--collect-junit")
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse(outside.exists())
+            scope = plan["catalog_onboarding"]
+            self.assertEqual(scope["review_status"], "EVIDENCE_REQUIRED")
+            self.assertEqual([row["path"] for row in scope["scope"]["paths"]], ["nas/engine.py"])
+            tree = git("rev-parse", head + "^{tree}")
+            evidence = tree + ":123:1:456:" + scope["scope_sha256"]
+            for bad in ("invalid", "0"*40 + evidence[40:], evidence[:-64] + "0"*64):
+                proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed,
+                              "--reviewed-onboarding-evidence", bad)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            flags = ["--reviewed-catalog-sha256", reviewed, "--reviewed-onboarding-evidence", evidence]
+            proc = invoke("accepted-plan", *flags)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            reviewed_plan = json.loads(proc.stdout)
+            self.assertEqual(reviewed_plan["mapping_issues"], [])
+            self.assertEqual(reviewed_plan["selected_lane_ids"], ["unit"])
+            self.assertEqual(reviewed_plan["lane_specs"][0]["command"], accepted["tests"][0]["command"])
+            self.assertEqual(reviewed_plan["catalog_onboarding"]["review_status"], "ADMIN_REVIEW_DECLARED")
+            run_flags = ["--expect-plan-sha256", reviewed_plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit"]
+            run = invoke("accepted-run", *flags, *run_flags)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            receipt = json.loads(run.stdout)
+            self.assertFalse(outside.exists())
+            self.assertTrue(ci.validate_accepted_v2_receipt(reviewed_plan, receipt, ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed, reviewed_onboarding_evidence=evidence))
+            self.assertFalse(ci.validate_accepted_v2_receipt(reviewed_plan, receipt, ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed))
+            self.assertFalse(ci.validate_accepted_v2_receipt(reviewed_plan,
+                dict(receipt, catalog_onboarding={}), ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed, reviewed_onboarding_evidence=evidence))
+            (root / "nas" / "engine.py").write_text("VALUE = 2\n")
+            git("commit", "-qam", "changed candidate")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(invoke("accepted-plan", *flags).returncode, 2)
+            self.assertFalse(outside.exists())
 
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
