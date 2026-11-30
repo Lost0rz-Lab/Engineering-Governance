@@ -531,6 +531,9 @@ class WorkflowContractTests(unittest.TestCase):
         for required in ("github.event_name == 'pull_request'",
                          "github.event.pull_request.draft == false",
                          "github.repository_id == '1187867245'",
+                         "github.repository_id == '1252486184'",
+                         "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+                         "github.event_name == 'push'", "github.event_name == 'workflow_dispatch'",
                          "github.event.repository.private == true",
                          "github.event.pull_request.head.repo.id == github.event.repository.id",
                          "github.actor_id == '123608299'",
@@ -540,6 +543,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("labels: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
         self.assertIn("ci-host-v2.py", workflow)
+        self.assertIn("python-version: '3.12'", workflow)
+        for name in ("EG_STAGE", "EG_FOCUSED_TEST", "EG_COMPARISON_BASE", "EG_EVENT_BEFORE"):
+            self.assertIn(name + ":", workflow)
         self.assertIn('[[ "$EXECUTION_RESULT" == success ]]', workflow)
         for forbidden in ("workflow_dispatch:", "pull_request_target:", "secrets:", "continue-on-error:"):
             self.assertNotIn(forbidden, workflow)

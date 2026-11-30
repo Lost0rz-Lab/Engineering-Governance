@@ -4183,6 +4183,45 @@ class V2HostedExecutionTests(unittest.TestCase):
                     self.assertEqual(denied.returncode, 2, denied.stderr + denied.stdout)
                     self.assertFalse(denied.stdout)
 
+    def test_merloom_private_main_events_use_same_accepted_receipts(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, _, git = self.fixture(Path(d), "domain", private_mac=True)
+            head = git(project, "rev-parse", "HEAD")
+            base = git(project, "rev-parse", "HEAD^1")
+            git(project, "update-ref", "refs/remotes/origin/main", head)
+            repo = "Lost0rz-Lab/Merloom"
+            env = dict(GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="1252486184",
+                       EG_HEAD_REPO=repo, EG_HEAD_REPO_ID="1252486184", EG_BASE_REPO="",
+                       GITHUB_REF="refs/heads/main", EG_BASE_SHA="", EG_HEAD_SHA="",
+                       EG_EVENT_BEFORE=base)
+            for event, stage, extra, expected in (
+                ("push","auto",{},["lint","unit","integration"]),
+                ("workflow_dispatch","ready",{"EG_COMPARISON_BASE":base},["lint","unit","integration"]),
+                ("workflow_dispatch","focused",{"EG_FOCUSED_TEST":"unit"},["lint","unit"]),
+                ("workflow_dispatch","none",{},[]),
+            ):
+                proc = invoke(**dict(env, GITHUB_EVENT_NAME=event, EG_STAGE=stage, **extra))
+                self.assertEqual(proc.returncode,0,proc.stderr + proc.stdout)
+                result = json.loads(proc.stdout)
+                self.assertTrue(result["receipt_consistent"])
+                self.assertEqual(result["host_context"]["config_ref"],head)
+                self.assertEqual(result["command_receipt"]["selected_lane_ids"],expected)
+                self.assertTrue(result["command_receipt"]["accepted_main"])
+            for overrides in (
+                {"GITHUB_REF":"refs/heads/feature"},
+                {"EG_STAGE":"ready"},
+                {"EG_EVENT_BEFORE":"0"*40},
+                {"GITHUB_REPOSITORY":"Lost0rz-Lab/LibreTV", "GITHUB_REPOSITORY_ID":"1187867245",
+                 "EG_HEAD_REPO":"Lost0rz-Lab/LibreTV","EG_HEAD_REPO_ID":"1187867245"},
+                {"GITHUB_EVENT_NAME":"workflow_dispatch","EG_STAGE":"focused"},
+                {"GITHUB_EVENT_NAME":"workflow_dispatch","EG_STAGE":"none","EG_COMPARISON_BASE":base},
+            ):
+                proc=invoke(**dict(env,GITHUB_EVENT_NAME="push",EG_STAGE="auto") | overrides)
+                self.assertEqual(proc.returncode,2,proc.stderr+proc.stdout)
+            git(project,"update-ref","refs/remotes/origin/main",base)
+            proc=invoke(**dict(env,GITHUB_EVENT_NAME="push",EG_STAGE="auto"))
+            self.assertEqual(proc.returncode,2,proc.stderr+proc.stdout)
+
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
