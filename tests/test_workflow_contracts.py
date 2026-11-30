@@ -603,11 +603,25 @@ class WorkflowContractTests(unittest.TestCase):
         guard = manual.split("      - name: Validate explicit manual scope", 1)[1]
         guard = guard.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
         script = "\n".join(line[10:] for line in guard.splitlines())
-        for scope in ("focused", "affected", "full", "none", "", "invalid"):
+        for scope in ("focused", "affected", "full", "none", "hosted-xcode", "", "invalid"):
             proc = subprocess.run(["bash", "-c", script],
                                   env=dict(os.environ, MANUAL_SCOPE=scope),
                                   capture_output=True, text=True)
-            self.assertEqual(proc.returncode == 0, scope in ("focused", "affected", "full", "none"))
+            self.assertEqual(proc.returncode == 0, scope in ("focused", "affected", "full", "none", "hosted-xcode"))
+
+    def test_hosted_xcode_probe_is_explicit_manual_only(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        manual = workflow.split("\n  contracts:\n", 1)[1].split("\n  native-v2:\n", 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch'", manual)
+        self.assertIn("inputs.validation_scope == 'hosted-xcode' && 'macos-26' || 'ubuntu-latest'", manual)
+        self.assertEqual(manual.count("if: inputs.validation_scope == 'hosted-xcode'"), 2)
+        self.assertIn("ref: c3119d20865acd37c0e31bca9855960d86a6dc0a", manual)
+        self.assertIn("persist-credentials: false", manual)
+        self.assertIn("--only-testing FloatTabsTests/PanelMetricsTests", manual)
+        self.assertIn("--only-testing FloatTabsTests/ScreenPositioningTests", manual)
+        self.assertIn("counts, digest = router._junit_counts", manual)
+        self.assertIn("HOSTED_XCODE_PROBE_PASS / NOT_READY_AUTHORITY", manual)
+        self.assertNotIn("self-hosted", manual)
 
     def test_ci_draft_is_skipped_and_manual_scope_available(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       validation_scope:
-        description: "Manual checks: one suite, affected workflow/packaging contracts, full, or none"
+        description: "Manual checks: focused, affected, full, none, or hosted-xcode probe"
         type: choice
         required: true
         default: focused
@@ -16,6 +16,7 @@ on:
           - affected
           - full
           - none
+          - hosted-xcode
       focused_suite:
         description: "Focused suite when requested"
         type: choice
@@ -42,8 +43,8 @@ jobs:
   contracts:
     name: Python governance contracts
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    runs-on: ${{ inputs.validation_scope == 'hosted-xcode' && 'macos-26' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.validation_scope == 'hosted-xcode' && 45 || 10 }}
     steps:
       - name: Check out manual revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -62,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$MANUAL_SCOPE" in
-            focused|affected|full|none) ;;
+            focused|affected|full|none|hosted-xcode) ;;
             *) exit 2 ;;
           esac
       - name: Native V2 static checks
@@ -92,6 +93,46 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tests -p 'test_workflow_contracts.py' -v
           python3 -B -m unittest discover -s tests -p 'test_plugin_packaging.py' -v
+
+      - name: Checkout fixed public FloatTabs acceptance sample
+        if: inputs.validation_scope == 'hosted-xcode'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Lost0rz-Lab/FloatTabs
+          ref: c3119d20865acd37c0e31bca9855960d86a6dc0a
+          persist-credentials: false
+          path: xcode-probe-project
+
+      - name: Run native hosted Xcode report acceptance
+        if: inputs.validation_scope == 'hosted-xcode'
+        shell: bash
+        working-directory: xcode-probe-project
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = c3119d20865acd37c0e31bca9855960d86a6dc0a
+          xcodebuild -version
+          scratch="$(mktemp -d "$RUNNER_TEMP/eg-xcode.XXXXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          export EG_CI_JUNIT_PATH="$scratch/junit.xml"
+          python3 -I -B ../skills/ci-governance/scripts/ci-xcode-junit.py \
+            --project FloatTabs.xcodeproj --scheme FloatTabs \
+            --only-testing FloatTabsTests/PanelMetricsTests \
+            --only-testing FloatTabsTests/ScreenPositioningTests
+          python3 -I -B - "$EG_CI_JUNIT_PATH" <<'PY'
+          import importlib.util, json, sys
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("router", "../skills/ci-governance/scripts/ci-router.py")
+          router = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(router)
+          counts, digest = router._junit_counts(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert counts["tests"] > 0 and counts["passed"] == counts["tests"]
+          print("HOSTED_XCODE_JUNIT_COUNTS=" + json.dumps(counts, sort_keys=True))
+          print("HOSTED_XCODE_JUNIT_SHA256=" + digest)
+          print("HOSTED_XCODE_PROBE_PASS / NOT_READY_AUTHORITY")
+          PY
 
       - name: Report scope and intentionally skipped checks
         if: inputs.validation_scope != 'full'
