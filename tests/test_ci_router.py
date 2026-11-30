@@ -3429,6 +3429,88 @@ class NodeJUnitAdapterTests(unittest.TestCase):
             self.assertEqual(git("status", "--porcelain", "--ignored"), "")
 
 
+class XcodeBatchExecutionTests(unittest.TestCase):
+    @staticmethod
+    def lane(lid, *classes, **overrides):
+        command = [*ci.XCODE_RECIPE_PREFIX, "--project", "App.xcodeproj", "--scheme", "App"]
+        for klass in classes:
+            command.extend(["--only-testing", "AppTests/" + klass])
+        return dict({"id": lid, "tier": "V2", "scope": "affected",
+                     "cwd": ".", "setup": [], "requires": [], "runner": ["macos-26"],
+                     "command": command, "timeout_minutes": 20}, **overrides)
+
+    def test_only_compatible_adjacent_disjoint_recipes_batch(self):
+        a = self.lane("a", "First")
+        b = self.lane("b", "Second")
+        self.assertEqual(ci._xcode_batch_groups([a, b]), [[a, b]])
+        for other in (self.lane("b", "First"),
+                      dict(b, requires=["a"]), dict(b, setup=[["true"]]),
+                      dict(b, runner=["ubuntu-latest"]), dict(b, timeout_minutes=110),
+                      dict(b, command=b["command"][:8] + ["--full"]),
+                      dict(b, command=b["command"][:7] + ["Other"] + b["command"][8:])):
+            with self.subTest(other=other):
+                self.assertEqual(ci._xcode_batch_groups([a, other]), [])
+        self.assertEqual(ci._xcode_batch_groups([a, {"command": ["true"]}, b]), [])
+
+    def test_partition_preserves_cases_and_rejects_missing_or_foreign_targets(self):
+        a = self.lane("a", "First")
+        b = self.lane("b", "Second")
+        raw = '<testsuite tests="3"><testcase classname="AppTests/First" name="one"/><testcase classname="AppTests/Second" name="one"/><testcase classname="AppTests/Second" name="two"><skipped/></testcase></testsuite>'
+        reports, digest = ci._xcode_partition_reports(raw, [a, b])
+        self.assertEqual(reports["a"]["counts"]["passed"], 1)
+        self.assertEqual(reports["b"]["counts"]["tests"], 2)
+        self.assertEqual(reports["b"]["counts"]["skipped"], 1)
+        self.assertNotEqual(reports["a"]["report_sha256"], reports["b"]["report_sha256"])
+        self.assertEqual(digest, ci.hashlib.sha256(raw.encode()).hexdigest())
+        for invalid in (raw.replace("AppTests/Second", "AppTests/Foreign"),
+                        '<testsuite><testcase classname="AppTests/First" name="one"/></testsuite>',
+                        raw.replace('tests="3"', 'tests="9"')):
+            with self.assertRaises(ci.RouteError):
+                ci._xcode_partition_reports(invalid, [a, b])
+
+    def test_one_physical_invocation_produces_distinct_lane_receipts(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        a = self.lane("a", "First")
+        b = self.lane("b", "Second")
+        plan = {"plan_sha256": "a" * 64, "plan_status": "READY_FOR_HOST_REVIEW",
+                "lane_specs": [a, b], "base": "b" * 40, "head": "c" * 40,
+                "mode": "lightweight", "stage": "ready", "config_ref": "b" * 40,
+                "config_sha256": "d" * 64, "accepted_ref": "refs/remotes/origin/main",
+                "selected_lane_ids": ["a", "b"], "retained_lane_ids": ["a", "b"]}
+        args = SimpleNamespace(head=plan["head"], expect_plan_sha256=plan["plan_sha256"],
+                               runner_label=["macos-26"], source_trust="internal",
+                               allow_inert_gitlink=[], collect_junit=True,
+                               skip_policy_preview_digest="", skip_policy_condition=[],
+                               allow_policy_skips=False, skip_policy_adapter_digest="")
+        with tempfile.TemporaryDirectory() as d:
+            args.repo_root = Path(d)
+            calls = []
+            def execute(idx, total, lane, root, capture_output, io_lock, *, setup_env, command_env):
+                calls.append(lane["command"])
+                Path(command_env["EG_CI_JUNIT_PATH"]).write_text(
+                    '<testsuite><testcase classname="AppTests/First" name="one"/>'
+                    '<testcase classname="AppTests/Second" name="one"/></testsuite>')
+                return {"exit_code": 0, "outcome": "PASS", "duration_ms": 100}
+            with patch.object(ci, "run_accepted_v2_plan", return_value=plan), \
+                 patch.object(ci, "_verify_accepted_checkout", return_value=Path(d)), \
+                 patch.object(ci, "_xcode_adapter_matches", return_value=True), \
+                 patch.object(ci, "_run_single_lane", side_effect=execute):
+                receipt, rc = ci.run_accepted_v2(args)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][-4:], ["--only-testing", "AppTests/First",
+                                             "--only-testing", "AppTests/Second"])
+            self.assertTrue(ci.successful_receipt_consistent(plan, receipt))
+            rows = receipt["lane_receipts"]
+            self.assertEqual(rows[0]["execution_batch"], rows[1]["execution_batch"])
+            self.assertEqual(rows[0]["execution_batch"]["duration_ms"], 100)
+            self.assertNotEqual(rows[0]["test_report"]["report_sha256"],
+                                rows[1]["test_report"]["report_sha256"])
+            rows[1].pop("execution_batch")
+            self.assertFalse(ci.successful_receipt_consistent(plan, receipt))
+
+
 class XcodeJUnitAdapterTests(unittest.TestCase):
     def fixture(self):
         spec = importlib.util.spec_from_file_location(
