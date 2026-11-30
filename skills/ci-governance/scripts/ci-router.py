@@ -4022,8 +4022,28 @@ def run_accepted_v2_plan(args):
         raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
     changed = changes(repo, base, head)
-    if head_digest != digest or args.config_path in changed:
-        raise RouteError("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW")
+    reviewed = getattr(args, "reviewed_catalog_sha256", "")
+    catalog_change = head_digest != digest or args.config_path in changed
+    if catalog_change:
+        if not reviewed:
+            raise RouteError("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW")
+        if (args.config_path != ".github/ci-capabilities-v2.json"
+                or not re.fullmatch(r"[0-9a-f]{64}", reviewed)
+                or reviewed != head_digest or head_digest == digest):
+            raise RouteError("V2_CATALOG_REVIEW_DIGEST_OR_PATH_MISMATCH")
+        # The proposed catalog is data only. Its commands never enter this plan.
+        try:
+            proposed = json.loads(git(repo, "show", head + ":" + args.config_path),
+                                  object_pairs_hook=_unique_json_object)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise RouteError("V2_CATALOG_REVIEW_INVALID_JSON") from exc
+        if not isinstance(proposed, dict) or proposed.get("contract") != PREVIEW_CONTRACT:
+            raise RouteError("V2_CATALOG_REVIEW_REQUIRES_V2")
+        inventory, status = _check_v2_catalog_inventory(repo, head, args.config_path)
+        if status or inventory["config_sha256"] != reviewed:
+            raise RouteError("V2_CATALOG_REVIEW_INVENTORY_BLOCKED")
+    elif reviewed:
+        raise RouteError("V2_CATALOG_REVIEW_REQUIRES_CHANGED_CATALOG")
     cls = classification_preview(config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(repo, base, head),
         removed_paths=removed_paths(repo, base, head),
@@ -4031,7 +4051,16 @@ def run_accepted_v2_plan(args):
         change_events=preview_change_events(repo, base, head, changed))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
-    return accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
+    result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
+    if catalog_change:
+        result["catalog_change_review"] = {
+            "candidate_config_ref": head, "candidate_config_sha256": reviewed,
+            "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
+            "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
+        result.pop("plan_sha256")
+        result["plan_sha256"] = hashlib.sha256(json.dumps(
+            result, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+    return result
 
 
 def _verify_inert_gitlinks(root, plan, allowed):
@@ -4465,6 +4494,8 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if "catalog_change_review" in plan:
+        result["catalog_change_review"] = plan["catalog_change_review"]
     if policy_lane is not None:
         result["skip_policy_execution"] = {
             "lane_id": policy_lane["id"], "adapter_bundle_sha256": args.skip_policy_adapter_digest,
@@ -4615,7 +4646,8 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
             and receipt.get("test_report_collected") is bool(digests))
 
 
-def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expected=None):
+def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expected=None,
+                                 reviewed_catalog_sha256=None):
     """Verify V2 plan identity and successful local command evidence.
 
     This check does not attest the host, sandbox, test validity or merge authority.
@@ -4656,6 +4688,20 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
     if computed != digest or any(receipt.get(k) != plan.get(k) for k in
             ("catalog_contract", "mode", "stage", "base", "head", "config_ref",
              "config_sha256", "plan_sha256", "accepted_ref", "selected_lane_ids")):
+        return False
+    if "catalog_change_review" in plan:
+        if (not isinstance(reviewed_catalog_sha256, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", reviewed_catalog_sha256)
+                or reviewed_catalog_sha256 == plan["config_sha256"]
+                or plan["config_path"] != ".github/ci-capabilities-v2.json"
+                or plan["catalog_change_review"] != {
+                    "candidate_config_ref": plan["head"],
+                    "candidate_config_sha256": reviewed_catalog_sha256,
+                    "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
+                    "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
+                or receipt.get("catalog_change_review") != plan["catalog_change_review"]):
+            return False
+    elif reviewed_catalog_sha256 is not None or "catalog_change_review" in receipt:
         return False
     if (not isinstance(runner_labels, list) or not 1 <= len(runner_labels) <= 8
             or any(not isinstance(x, str) or not re.fullmatch(r"[\w.:-]{1,90}", x)
@@ -4712,10 +4758,15 @@ def check_v2_catalog(args):
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_COMMITTED_READY_INVENTORY")
     repo = args.repo_root
     ref = _resolve_commit_arg(repo, args.config_ref or "HEAD")
+    return _check_v2_catalog_inventory(repo, ref, args.config_path)
+
+
+def _check_v2_catalog_inventory(repo, ref, config_path):
+    """Read-only inventory verification for the exact committed catalog."""
     tracked, special = tracked_entries(repo, ref)
-    if args.config_path not in tracked or args.config_path in special:
+    if config_path not in tracked or config_path in special:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG")
-    config, digest = read_catalog(repo, ref, args.config_path, "base")
+    config, digest = read_catalog(repo, ref, config_path, "base")
     if not isinstance(config, dict) or config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_V2")
     validate_preview_catalog(config)
@@ -4741,7 +4792,7 @@ def check_v2_catalog(args):
                                           "rule": rule["rule"], "pattern": pattern})
     blocked = bool(issues or unmapped or special)
     result = {"contract": "EG_CI_CATALOG_CHECK_V2", "catalog_contract": PREVIEW_CONTRACT,
-              "mode": config["mode"], "config_ref": ref, "config_path": args.config_path,
+              "mode": config["mode"], "config_ref": ref, "config_path": config_path,
               "config_sha256": digest, "tracked_file_count": len(tracked),
               "lane_count": len(config.get("tests", [])),
               "inventory_probe": "SYNTHETIC_MODIFIED_PATHS",
@@ -4777,6 +4828,8 @@ def main():
     p.add_argument("--preview-lane", default="")
     p.add_argument("--output", type=Path)
     p.add_argument("--github-output", type=Path)
+    p.add_argument("--reviewed-catalog-sha256", default="",
+                   help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
     p.add_argument("--expect-plan-sha256", default="")
     p.add_argument("--runner-label", action="append", default=[])
     p.add_argument("--collect-junit", action="store_true")
@@ -4793,6 +4846,8 @@ def main():
     args = p.parse_args()
     exit_code = 0
     try:
+        if args.reviewed_catalog_sha256 and args.mode not in ("accepted-plan", "accepted-run"):
+            raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if not 1 <= args.jobs <= 16:
