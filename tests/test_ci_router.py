@@ -4495,6 +4495,89 @@ class AcceptedPlanTests(unittest.TestCase):
             self.assertFalse((repo / "EXECUTED").exists())
 
 
+class V2CatalogCheckTests(unittest.TestCase):
+    def test_committed_inventory_gate_in_both_modes(self):
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                repo = Path(d)
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+                git("init", "-q")
+                git("config", "user.name", "test")
+                git("config", "user.email", "test@example.invalid")
+                cfg = AcceptedPlanTests.cfg(mode)
+                cfg["tests"][0]["paths"].append(".github/**")
+                cfg["tests"][1]["command"] = ["python3", "-c", "open('EXECUTED','w').close()"]
+                (repo / ".github").mkdir()
+                (repo / "src").mkdir()
+                (repo / "docs").mkdir()
+                path = repo / ".github/ci-capabilities.json"
+                path.write_text(json.dumps(cfg))
+                (repo / "src/worker.py").write_text("x=1\n")
+                (repo / "docs/guide.md").write_text("guide\n")
+                git("add", "-A")
+                git("commit", "-qm", "catalog")
+                base = git("rev-parse", "HEAD")
+                def invoke(*flags):
+                    return subprocess.run([sys.executable, str(SCRIPT), "check-v2-catalog",
+                                           "--repo-root", d, *flags], capture_output=True, text=True)
+                path.write_text("dirty invalid JSON")
+                proc = invoke("--config-ref", base)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["contract"], "EG_CI_CATALOG_CHECK_V2")
+                self.assertEqual(report["status"], "VALID")
+                self.assertEqual(report["mode"], mode)
+                self.assertEqual(report["config_ref"], base)
+                self.assertEqual(report["tracked_file_count"], 3)
+                self.assertEqual(report["unmapped_tracked_paths"], [])
+                self.assertEqual(report["test_status"], "NOT_RUN")
+                self.assertEqual(report["merge_readiness"], "UNVERIFIED")
+                self.assertFalse(report["execution_allowed"])
+                self.assertFalse((repo / "EXECUTED").exists())
+                for flags in (["--worktree"], ["--config-source", "file"],
+                              ["--stage", "release"], ["--source-trust", "fork"],
+                              ["--output", d + "/out"]):
+                    self.assertEqual(invoke(*flags).returncode, 2, flags)
+                self.assertFalse((repo / "out").exists())
+                path.write_text(json.dumps(cfg))
+                (repo / "unknown.bin").write_bytes(b"opaque")
+                git("add", "-A")
+                git("commit", "-qm", "unmapped")
+                proc = invoke()
+                self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["status"], "REVIEW_REQUIRED")
+                self.assertIn("unknown.bin", report["unmapped_tracked_paths"])
+                self.assertFalse(report["execution_allowed"])
+                self.assertFalse((repo / "EXECUTED").exists())
+
+    def test_catalog_gate_rejects_legacy_and_nonregular_catalog(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            path = repo / ".github/ci-capabilities.json"
+            path.write_text(json.dumps(catalog()))
+            git("add", "-A")
+            git("commit", "-qm", "legacy")
+            cmd = [sys.executable, str(SCRIPT), "check-v2-catalog", "--repo-root", d]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("V2_CATALOG_CHECK_REQUIRES_V2", proc.stderr)
+            path.unlink()
+            path.symlink_to("../outside.json")
+            git("add", "-A")
+            git("commit", "-qm", "symlink")
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG", proc.stderr)
+
+
 class AcceptedRunTests(unittest.TestCase):
     def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False,
                 alternate_catalog=False):
