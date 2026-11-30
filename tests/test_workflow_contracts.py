@@ -528,7 +528,7 @@ class WorkflowContractTests(unittest.TestCase):
         native, result = workflow.split("\n  native-v2:\n", 1)[1].split("\n  ready-result:\n", 1)
         self.assertIn("if: github.event_name == 'workflow_dispatch'\n", manual)
         self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.draft == false", native)
-        self.assertIn("ci-v2-reusable.yml@2b683c75397e02d6b642eaf06cbf848cd89dbaf0", native)
+        self.assertIn("ci-v2-reusable.yml@f9aba208e7549c6a2da4e73889b20d28be5835ee", native)
         self.assertIn("needs: [native-v2, contracts]", result)
         self.assertIn("name: Governance Ready result", result)
         self.assertIn("if: always() && github.event_name == 'pull_request'", result)
