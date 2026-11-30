@@ -4028,7 +4028,7 @@ class XcodeJUnitAdapterTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest", private_mac=False):
+    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest", private_mac=False, vwl_gitlink=False):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -4074,7 +4074,15 @@ class V2HostedExecutionTests(unittest.TestCase):
                             paths=["src/**", ".github/**"], requires=[])]}
         catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
+        if vwl_gitlink:
+            (project / ".gitmodules").write_text('[submodule "third_party/voxcpm"]\n\tpath = third_party/voxcpm\n\turl = https://example.invalid/voxcpm.git\n')
         git(project, "add", "-A")
+        if vwl_gitlink:
+            git(project, "update-index", "--add", "--cacheinfo",
+                "160000,cce58a5b59303c9bd63d12f23afe6a49a4a80c59,third_party/voxcpm")
+            # An uninitialized checkout has an empty directory; without it,
+            # git commit -a would record a deletion instead of an inert gitlink.
+            (project / "third_party/voxcpm").mkdir(parents=True)
         git(project, "commit", "-qm", "accepted")
         base = git(project, "rev-parse", "HEAD")
         git(project, "update-ref", "refs/remotes/origin/main", base)
@@ -4223,6 +4231,35 @@ class V2HostedExecutionTests(unittest.TestCase):
             git(project,"update-ref","refs/remotes/origin/main",base)
             proc=invoke(**dict(env,GITHUB_EVENT_NAME="push",EG_STAGE="auto"))
             self.assertEqual(proc.returncode,2,proc.stderr+proc.stdout)
+
+    def test_vwl_private_profile_preserves_inert_gitlink_and_manual_scope(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, _, git = self.fixture(Path(d), "domain", private_mac=True, vwl_gitlink=True)
+            repo = "Lost0rz-Lab/VideoWorkflowLab"
+            env = dict(GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="1456302039",
+                       EG_HEAD_REPO=repo, EG_HEAD_REPO_ID="1456302039", EG_BASE_REPO=repo)
+            result = invoke(**env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            receipt = json.loads(result.stdout)
+            self.assertTrue(receipt["receipt_consistent"])
+            self.assertEqual(receipt["command_receipt"]["host_declared_inert_gitlinks"],
+                             {"third_party/voxcpm": "cce58a5b59303c9bd63d12f23afe6a49a4a80c59"})
+            tested = git(project, "rev-parse", "HEAD")
+            base = git(project, "rev-parse", "HEAD^1")
+            git(project, "update-ref", "refs/remotes/origin/main", tested)
+            main = dict(env, GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="workflow_dispatch",
+                        EG_STAGE="focused", EG_FOCUSED_TEST="unit")
+            result = invoke(**main)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(json.loads(result.stdout)["command_receipt"]["selected_lane_ids"], ["lint", "unit"])
+            push = invoke(**dict(env, GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="push",
+                                 EG_STAGE="auto", EG_EVENT_BEFORE=base))
+            self.assertEqual(push.returncode, 2, push.stderr + push.stdout)
+            checkout = project / "third_party/voxcpm"
+            checkout.mkdir(parents=True, exist_ok=True)
+            (checkout / "unexpected").write_text("not inert")
+            denied = invoke(**main)
+            self.assertNotEqual(denied.returncode, 0, denied.stderr + denied.stdout)
 
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:

@@ -15,7 +15,10 @@ import tempfile
 REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
 PRIVATE_WORKFLOW = ".github/workflows/ci-v2-private-macos.yml"
-PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV", "1252486184": "Lost0rz-Lab/Merloom"}
+PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV", "1252486184": "Lost0rz-Lab/Merloom",
+                 "1456302039": "Lost0rz-Lab/VideoWorkflowLab"}
+VWL_REPO = "Lost0rz-Lab/VideoWorkflowLab"
+VWL_INERT_PINS = {"third_party/voxcpm": "cce58a5b59303c9bd63d12f23afe6a49a4a80c59"}
 MAIN_EXECUTION_REPO = "Lost0rz-Lab/Merloom"
 PRIVATE_LABELS = ["self-hosted", "macOS", "ARM64", "macmini-shared"]
 CATALOG = ".github/ci-capabilities-v2.json"
@@ -97,9 +100,10 @@ def host_identity(env, project, governance, child):
     focused = env.get("EG_FOCUSED_TEST", "")
     comparison = env.get("EG_COMPARISON_BASE", "")
     if accepted_main:
-        # Only the private Merloom consumer uses main/manual entrypoints.
+        # Merloom preserves push/manual; VWL preserves its existing manual scopes.
         # A branch, tag, stale main run or fork may not become accepted main.
-        if (not private_mac or repo != MAIN_EXECUTION_REPO
+        if (not private_mac or not (repo == MAIN_EXECUTION_REPO
+                                     or (repo == VWL_REPO and event == "workflow_dispatch"))
                 or env.get("GITHUB_REF") != "refs/heads/" + branch or accepted != tested):
             raise HostedError("V2_HOST_ACCEPTED_MAIN_CONTEXT_DENIED")
         head_repo, head = repo, tested
@@ -254,6 +258,13 @@ def run_hosted(env, project, governance):
                    for lane in plan["lane_specs"])):
         raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
     flags = ["--expect-plan-sha256", digest, "--collect-junit"]
+    inert_pins = {}
+    if identity["execution_profile"] == "PRIVATE_MAC" and identity["repository"] == VWL_REPO:
+        inert_pins = router._verify_inert_gitlinks(project, plan, list(VWL_INERT_PINS))
+        if inert_pins != VWL_INERT_PINS:
+            raise HostedError("V2_HOST_VWL_INERT_GITLINK_PIN_MISMATCH")
+        for path in inert_pins:
+            flags.extend(["--allow-inert-gitlink", path])
     for label in labels:
         flags.extend(["--runner-label", label])
     # One disposable environment root for the selected execution, never a cross-run cache.
@@ -266,6 +277,8 @@ def run_hosted(env, project, governance):
         rc, receipt = command_json(entry + ["accepted-run"] + common + flags, run_env)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
         plan, receipt, labels, reviewed_catalog_sha256=reviewed)
+    if inert_pins:
+        consistent = consistent and receipt.get("host_declared_inert_gitlinks") == inert_pins
     try:
         governance_check(governance, identity["governance_sha"], child)
         postcheck = True

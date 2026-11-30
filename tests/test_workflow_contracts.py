@@ -532,6 +532,7 @@ class WorkflowContractTests(unittest.TestCase):
                          "github.event.pull_request.draft == false",
                          "github.repository_id == '1187867245'",
                          "github.repository_id == '1252486184'",
+                         "github.repository_id == '1456302039'",
                          "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
                          "github.event_name == 'push'", "github.event_name == 'workflow_dispatch'",
                          "github.event.repository.private == true",
@@ -540,6 +541,11 @@ class WorkflowContractTests(unittest.TestCase):
                          "github.triggering_actor == 'Lost0rz'"):
             self.assertIn(required, guard)
         self.assertIn("group: CI-Trusted", workflow)
+        self.assertIn("github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch'", guard)
+        self.assertIn('mkdir -m 700 "$VWL_CI_TMPDIR"', workflow)
+        self.assertIn('rm -rf -- "$VWL_CI_TMPDIR"', workflow)
+        self.assertNotIn('rm -rf -- "$RUNNER_TEMP/vwl-ci-venv"', workflow)
+        self.assertIn('if: always() && github.repository == \'Lost0rz-Lab/VideoWorkflowLab\'', workflow)
         self.assertIn("labels: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
         self.assertIn("ci-host-v2.py", workflow)
