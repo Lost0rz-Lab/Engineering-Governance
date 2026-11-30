@@ -4072,6 +4072,8 @@ class V2HostedExecutionTests(unittest.TestCase):
                    "adapter": "python-unittest", "tests": [
                        dict(cfg["tests"][1], id="unit", tier="V3", scope="affected",
                             paths=["src/**", ".github/**"] + ([".gitmodules", "third_party/voxcpm"] if vwl_gitlink else []), requires=[])]}
+            if vwl_gitlink:
+                cfg["classification"] = {"DEPENDENCY": [".gitmodules"]}
         catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
         if vwl_gitlink:
