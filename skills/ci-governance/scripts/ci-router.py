@@ -138,11 +138,12 @@ def _diff_name_status_entries(repo, base, head, include_worktree=False):
     return entries
 
 
-def changes(repo, base, head, include_worktree=False):
+def changes(repo, base, head, include_worktree=False, *, entries=None):
     """Include actual local edits only when explicitly requested by the host."""
     paths = [
         name
-        for _, names in _diff_name_status_entries(repo, base, head, include_worktree=include_worktree)
+        for _, names in (entries if entries is not None else
+                         _diff_name_status_entries(repo, base, head, include_worktree=include_worktree))
         for name in names
     ]
     if include_worktree:
@@ -157,10 +158,11 @@ def changes(repo, base, head, include_worktree=False):
     return sorted(set(paths))
 
 
-def removed_paths(repo, base, head, include_worktree=False):
+def removed_paths(repo, base, head, include_worktree=False, *, entries=None):
     """Return paths deleted (or moved away via rename) that no longer exist at target."""
     candidates = []
-    for status, names in _diff_name_status_entries(repo, base, head, include_worktree=include_worktree):
+    for status, names in (entries if entries is not None else
+                          _diff_name_status_entries(repo, base, head, include_worktree=include_worktree)):
         if status == "D" or status.startswith("R"):
             candidates.append(names[0])
     if not candidates:
@@ -709,7 +711,7 @@ def preview_filter_match(record, patterns, excludes=(), statuses=()):
     return any(hit["matched"] for hit in preview_filter_evidence(record, filters))
 
 
-def preview_change_events(repo, base, head, changed, include_worktree=False):
+def preview_change_events(repo, base, head, changed, include_worktree=False, *, entries=None):
     """Keep Git status and rename/copy endpoints, including local-only additions."""
     events = {}
     def add(path, status, raw, peer=None):
@@ -718,7 +720,8 @@ def preview_change_events(repo, base, head, changed, include_worktree=False):
             item["peer"] = peer
         if item not in events.setdefault(path, []):
             events[path].append(item)
-    for raw, names in _diff_name_status_entries(repo, base, head, include_worktree):
+    for raw, names in (entries if entries is not None else
+                       _diff_name_status_entries(repo, base, head, include_worktree)):
         code = raw[0]
         if code in ("R", "C"):
             add(names[0], "deleted" if code == "R" else "copied_from", raw, names[1])
@@ -739,6 +742,13 @@ def preview_change_events(repo, base, head, changed, include_worktree=False):
     if set(events) != set(changed):
         raise RouteError("PREVIEW_CHANGESET_MISMATCH")
     return events
+
+
+def _committed_name_status_snapshot(repo, base, head):
+    """One validated immutable-commit diff; no process cache or worktree reuse."""
+    entries = _diff_name_status_entries(repo, base, head)
+    changed = changes(repo, base, head, entries=entries)
+    return changed, entries
 
 
 def validate_preview_catalog(config):
@@ -3211,13 +3221,16 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         if args.config_path not in config_paths or args.config_path in config_special:
             raise RouteError("COVERAGE_AUDIT_REQUIRES_REGULAR_COMMITTED_CATALOG")
     config, digest = read_catalog(args.repo_root, config_ref, args.config_path, args.config_source)
-    changed = changes(args.repo_root, base, head, args.worktree)
+    if args.worktree:
+        changed, entries = changes(args.repo_root, base, head, True), None
+    else:
+        changed, entries = _committed_name_status_snapshot(args.repo_root, base, head)
     result = classification_preview(
         config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
-        removed_paths=removed_paths(args.repo_root, base, head, args.worktree),
+        removed_paths=removed_paths(args.repo_root, base, head, args.worktree, entries=entries),
         executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree),
-        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree))
+        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries))
     result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
@@ -4029,7 +4042,7 @@ def run_accepted_v2_plan(args):
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
-    changed = changes(repo, base, head)
+    changed, entries = _committed_name_status_snapshot(repo, base, head)
     reviewed = getattr(args, "reviewed_catalog_sha256", "")
     catalog_change = head_digest != digest or args.config_path in changed
     if args.source_trust == "fork" and reviewed:
@@ -4056,9 +4069,9 @@ def run_accepted_v2_plan(args):
         raise RouteError("V2_CATALOG_REVIEW_REQUIRES_CHANGED_CATALOG")
     cls = classification_preview(config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(repo, base, head),
-        removed_paths=removed_paths(repo, base, head),
+        removed_paths=removed_paths(repo, base, head, entries=entries),
         executable_paths=preview_executable_paths(repo, base, head, changed),
-        change_events=preview_change_events(repo, base, head, changed))
+        change_events=preview_change_events(repo, base, head, changed, entries=entries))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
