@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from functools import lru_cache
 from pathlib import Path
 
 PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
@@ -347,11 +348,12 @@ def python_import_only_paths(repo, base, head, include_worktree=False):
     return eligible_paths
 
 
-def match(pattern, path):
+@lru_cache(maxsize=4096)
+def _compile_glob(pattern):
+    # Pure bounded cache: only validated pattern syntax, never path decisions,
+    # candidate authority, catalog state or execution receipts.
     if not safe_path(pattern) or "[" in pattern or "]" in pattern:
         raise RouteError("UNSUPPORTED_GLOB")
-    if pattern == "**":
-        return True
     i, parts = 0, ["^"]
     while i < len(pattern):
         if pattern.startswith("**/", i):
@@ -369,7 +371,15 @@ def match(pattern, path):
         else:
             parts.append(re.escape(pattern[i]))
             i += 1
-    return bool(re.match("".join(parts) + "$", path))
+    return re.compile("".join(parts) + "$")
+
+
+def match(pattern, path):
+    if not isinstance(pattern, str):
+        raise RouteError("UNSUPPORTED_GLOB")
+    if pattern == "**":
+        return True
+    return bool(_compile_glob(pattern).match(path))
 
 
 def arguments(seq):
@@ -1077,6 +1087,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     evidence = []
     matched = {}
     filter_hits = {}
+    filter_matched_lanes = set()
     filter_rejections = {}
     filter_rejection_counts = {}
     integration_matches = {}
@@ -1163,6 +1174,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                         rejected.append({"path": path, "events": hits_for_status})
                 continue
             filter_hits[lid, path] = hits_for_status
+            filter_matched_lanes.add(lid)
             if lane["scope"] == "integration" and len(members) > 1:
                 if not doc_candidate and members & impacted:
                     contract_edge = any(owner in members and consumer in members
@@ -1291,6 +1303,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
         lid = min(ready, key=lambda key: (int(lanes[key]["tier"][1]), key))
         remaining.remove(lid)
         ordered.append(lid)
+    matched_files = {lid: sorted({why["path"] for why in reasons[lid] if "path" in why})
+                     for lid in ordered}
     result = dict(classification)
     result.update(contract=DOMAIN_PLAN_PREVIEW if is_domain else LIGHTWEIGHT_PLAN_PREVIEW, scope=scope, stage=stage,
                   source_trust=source_trust, path_impacts=evidence, mapping_issues=issues,
@@ -1299,10 +1313,10 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                              "requires": lanes[lid].get("requires", []),
                              "integration_trigger": (lanes[lid].get("integration_trigger", "all_affected")
                                                      if lanes[lid]["scope"] == "integration" and len(lanes[lid].get("domains", [])) > 1 else None),
-                             "matched_files": sorted({why["path"] for why in reasons[lid] if "path" in why}),
-                             "matched_count": len({why["path"] for why in reasons[lid] if "path" in why}),
+                             "matched_files": matched_files[lid],
+                             "matched_count": len(matched_files[lid]),
                              "filter_evidence": [{"path": path, "events": filter_hits[lid, path]}
-                                                 for path in sorted({why["path"] for why in reasons[lid] if "path" in why})],
+                                                 for path in matched_files[lid]],
                              "reasons": reasons[lid]} for lid in ordered],
                   excluded=[{"id": lid, "reason": blocked.get(lid,
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
@@ -1310,7 +1324,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                               else "FULL_SCOPE_NOT_REQUESTED" if lanes[lid]["scope"] == "full" and scope != "full"
                               else "LANE_STAGE_INELIGIBLE" if lid not in stage_eligible
                               else "FILTER_REJECTED" if lid in filter_rejections
-                                   and not any(key[0] == lid for key in filter_hits)
+                                   and lid not in filter_matched_lanes
                               else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT"),
                              "filter_rejections": filter_rejections.get(lid, []),
                              "filter_rejection_count": filter_rejection_counts.get(lid, 0),
