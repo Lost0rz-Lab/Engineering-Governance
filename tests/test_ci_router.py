@@ -2130,6 +2130,24 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertEqual(self.ids(p), ["rfq-domain", "rfq-publication"])
         self.assertNotIn("full", self.ids(p))
 
+    def test_v2_validation_does_not_call_legacy_catalog_entry(self):
+        from unittest.mock import patch
+        cfg = self.cfg()
+        with patch.object(ci, "validate", side_effect=AssertionError("legacy validation called")):
+            self.assertEqual(ci.validate_preview_catalog(cfg), cfg)
+            self.assertEqual(self.ids(self.plan(["api/rfq.json"], cfg)),
+                             ["rfq-domain", "rfq-publication"])
+            invalid = self.cfg()
+            lane = next(x for x in invalid["tests"] if x["id"] == "rfq-domain")
+            lane["runner"] = ["self-hosted"]
+            with self.assertRaisesRegex(ci.RouteError, "FORK_SAFE_REQUIRES_GITHUB_HOSTED_RUNNER"):
+                ci.validate_preview_catalog(invalid)
+            invalid = self.cfg()
+            lane = next(x for x in invalid["tests"] if x["id"] == "ci-static")
+            lane["requires"] = ["rfq-unit"]
+            with self.assertRaisesRegex(ci.RouteError, "V2_TIER_ORDER"):
+                ci.validate_preview_catalog(invalid)
+
     def test_contract_edges_are_matched_once_per_path_across_integration_lanes(self):
         from unittest.mock import patch
         cfg = self.cfg()
