@@ -667,14 +667,6 @@ def preview_filter_evidence(record, filters):
 
 
 
-def preview_filter_match(record, patterns, excludes=(), statuses=()):
-    """Compatibility helper for the simple positive/final-exclusion predicate."""
-    filters = {"include": [{"rule": "paths/path_groups", "patterns": patterns, "statuses": []}],
-               "exclude": [{"rule": "exclude_paths", "patterns": excludes, "statuses": []}],
-               "statuses": statuses}
-    return any(hit["matched"] for hit in preview_filter_evidence(record, filters))
-
-
 def preview_change_events(repo, base, head, changed, include_worktree=False, *, entries=None):
     """Keep Git status and rename/copy endpoints, including local-only additions."""
     events = {}

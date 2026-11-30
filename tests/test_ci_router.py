@@ -1059,12 +1059,31 @@ class LightweightFoundationTests(unittest.TestCase):
 
     def test_filter_exclusion_order_and_unknown_status(self):
         record = {"path": ".github/workflows/ci.yml", "statuses": ["modified"]}
-        self.assertTrue(ci.preview_filter_match(record, [".github/**"], statuses=["modified"]))
-        self.assertFalse(ci.preview_filter_match(record, ["**/*.yml", ".github/**"], [".github/**"]))
-        self.assertFalse(ci.preview_filter_match(record, [], [".github/**"]))
-        self.assertFalse(ci.preview_filter_match(record, [".github/**"], statuses=["added"]))
-        self.assertFalse(ci.preview_filter_match({"path": record["path"]}, [".github/**"],
-                                                 statuses=["modified"]))
+        cfg = self.cfg()
+        for row, patterns, excludes, statuses, matched, reason in (
+            (record, [".github/**"], [], ["modified"], True, "MATCHED"),
+            (record, ["**/*.yml", ".github/**"], [".github/**"], [], False, "EXCLUDED"),
+            (record, [], [".github/**"], [], False, "EXCLUDED"),
+            (record, [".github/**"], [], ["added"], False, "LANE_STATUS_NOT_MATCHED"),
+            ({"path": record["path"]}, [".github/**"], [], ["modified"], False, "LANE_STATUS_NOT_MATCHED"),
+        ):
+            with self.subTest(patterns=patterns, excludes=excludes, statuses=statuses, row=row):
+                lane = {"scope": "affected", "paths": patterns, "exclude_paths": excludes,
+                        "change_statuses": statuses}
+                if patterns:
+                    filters = ci.preview_lane_filters(cfg, lane)
+                else:
+                    with self.assertRaisesRegex(ci.RouteError, "MISSING_V2_POSITIVE_FILTER"):
+                        ci.preview_lane_filters(cfg, lane)
+                    filters = {"include": [], "exclude": [
+                        {"rule": "exclude_paths", "patterns": excludes, "statuses": []}],
+                        "statuses": statuses}
+                hits = ci.preview_filter_evidence(row, filters)
+                self.assertEqual(len(hits), 1)
+                self.assertIs(hits[0]["matched"], matched)
+                self.assertEqual(hits[0]["reason"], reason)
+                self.assertEqual(hits[0]["status"], row.get("statuses", ["unknown"])[0])
+        self.assertFalse(hasattr(ci, "preview_filter_match"))
 
     def test_cli_status_rename_and_lightweight_preview(self):
         with tempfile.TemporaryDirectory() as d:
