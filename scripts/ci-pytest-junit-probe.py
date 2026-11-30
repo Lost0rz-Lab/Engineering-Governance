@@ -78,6 +78,40 @@ def main():
                     host_conditions={"runtime-unavailable": False}, command_exit_code=proc.returncode)
                 require(denied["status"] == "SKIP_POLICY_REVIEW_REQUIRED", "false condition admitted skip")
             print(f"{name}: {proc.returncode} / {result['status']}")
+        # pytest 9 native unittest subtests inflate the suite total without
+        # emitting corresponding testcase nodes. Exercise both adapters on
+        # real outcomes; do not weaken the independent router parser.
+        if importlib.util.find_spec("_pytest.subtests") is not None:
+            for strict in (False, True):
+                for variant, body, expected_rc in (
+                    ("pass", "self.assertGreaterEqual(i, 0)", 0),
+                    ("failure", "self.assertEqual(i, 0)", 1),
+                    ("skip", "self.skipTest('subtest unavailable')", 1),
+                ):
+                    source.write_text(
+                        "import unittest\nclass TestSub(unittest.TestCase):\n"
+                        "    def test_parent(self):\n        for i in range(3):\n"
+                        "            with self.subTest(i=i):\n                " + body + "\n",
+                        encoding="utf-8")
+                    report_dir = parent / f"native-subtest-{strict}-{variant}"
+                    report_dir.mkdir()
+                    report = report_dir / "junit.xml"
+                    command = [sys.executable, "-B", str(ADAPTER), "pytest"]
+                    if strict:
+                        command.append("--reject-xpass")
+                    proc = subprocess.run(command + ["tests/test_probe.py"], cwd=project,
+                        env=dict(env, EG_CI_JUNIT_PATH=str(report)), capture_output=True,
+                        text=True, timeout=60)
+                    require(proc.returncode == expected_rc,
+                            f"native subtest {strict}/{variant}: {proc.returncode}\n{proc.stderr}")
+                    if variant == "pass":
+                        counts, _ = router._junit_counts(report.read_text(encoding="utf-8"))
+                        require(counts["tests"] == counts["passed"] == 1,
+                                f"native subtest parent count mismatch {counts}")
+                    else:
+                        require("EG_NATIVE_PYTEST_SUBTESTS_RECONCILED" not in proc.stderr,
+                                "nonpassing subtest report was reconciled")
+                    print(f"native-subtest {strict}/{variant}: {proc.returncode}")
         for name, flag in (("runxfail", "--runxfail"), ("no-skipping", "-p no:skipping")):
             source.write_text(common, encoding="utf-8")
             report_dir = parent / name

@@ -155,8 +155,9 @@ def run_pytest(files, report, root, *, reject_xpass=False):
     # fresh temporary report, then publish it with exclusive creation.
     with tempfile.TemporaryDirectory(prefix="pytest-", dir=report.parent) as directory:
         temporary = Path(directory) / "report.xml"
-        entry = ([sys.executable, "-I", "-B", str(Path(__file__).resolve().with_name("ci-pytest-strict.py"))]
-                 if reject_xpass else [sys.executable, "-m", "pytest"])
+        wrapper = str(Path(__file__).resolve().with_name("ci-pytest-strict.py"))
+        entry = ([sys.executable, "-I", "-B", wrapper] if reject_xpass else
+                 [sys.executable, "-B", wrapper, "--eg-junit-compat-only"])
         proc = subprocess.run(
             entry + ["-q", "-p", "no:cacheprovider",
                      "--junitxml", str(temporary), "--", *files], cwd=root, env=env,
