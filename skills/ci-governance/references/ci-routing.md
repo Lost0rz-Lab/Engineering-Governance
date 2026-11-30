@@ -4,10 +4,166 @@ This is the current operational reference. Historical design decisions, migratio
 
 ## Adoption and trust boundary
 
-1. Inspect actual tracked manifests with `python3 <SKILL_DIR>/scripts/ci-router.py discover --repo-root PROJECT`. Review project test commands, runner labels, dependencies and path declarations. Use the [V2 catalog example](../assets/examples/ci-capabilities.example.json) as a starter, not an executable promise; supply the project-owned scripts it references.
-2. Accept a reviewed `.github/ci-capabilities-v2.json` on the default branch first. Run `check-v2-catalog --repo-root PROJECT --config-ref COMMIT` against the exact committed inventory. Exit 0 means declared inventory coverage; exit 2 means review or invalid input. Synthetic modified-path inventory is not evidence of actual change selection or test validity.
-3. Only after accepting the catalog, use the [SHA-pinned V2 caller](../assets/examples/ci-caller.example.yml). Retain required check protection and review test/workflow changes. Central Hosted runs only accepted recipes on internal non-draft default-branch PRs, with `ubuntu-latest` as default and optional fixed `macos-26` (ARM64) via `with: hosted_runner: macos-26` in a SHA-pinned caller after this capability is accepted. Every selected lane must match the single chosen hosted platform. Mixed runner plans, arbitrary labels and self-hosted execution are not admitted by this entry; external forks receive read-only plan evidence and cannot grant Ready. The separately authorized self-hosted Mac pilot remains non-Ready.
-4. Catalog changes require independent review of the candidate bytes. Commands come from the accepted baseline, never the proposed catalog. Do not infer test validity or merge authority from a plan or receipt.
+Use one accepted catalog and one ordinary CI execution owner per repository. Keep product tests, report adapters, release jobs and actual runtime obligations project-owned. Do not copy Merloom's number of lanes or its private runner profile into every consumer.
+
+1. Inventory actual tracked paths, workflows, resolved test targets, prerequisites, test reports, push/manual/release obligations and runner constraints. `python3 <SKILL_DIR>/scripts/ci-router.py discover --repo-root PROJECT` supplies manifest hints; it is not execution evidence.
+2. Choose [Lightweight](../assets/examples/ci-capabilities.example.json) for a simple single application/tool or Domain (see the starter below) when genuine independent ownership and contract consumers justify it. Both are starter declarations, not drop-in executable projects: supply the named project-owned scripts, paths and native report adapters. Use only the lanes and minimum depth justified by actual obligations. Path overlap alone does not justify merging or deleting tests.
+3. Accept the reviewed `.github/ci-capabilities-v2.json` on the default branch first. Run `check-v2-catalog --repo-root PROJECT --config-ref COMMIT` against the exact committed inventory. Compare old/new affected selections at Ready/milestone and explicit scopes where applicable, including additions/deletions, shared contracts and test infrastructure. Verify real native reports for affected commands, not just plan parity. Synthetic path inventory is not actual runtime coverage.
+4. Choose the execution profile. The [SHA-pinned Hosted caller](../assets/examples/ci-caller.example.yml) supports internal default-branch Ready PRs with one fixed runner platform (Linux by default or reviewed `with: hosted_runner: macos-26`); external forks are plan-only. It does not implement existing push/manual/release obligations. For private macOS consumers, use the separately reviewed private profile below; repository identity, runner-group admission and supported events must be established before cutover. Do not silently substitute a different platform or broaden runner permissions.
+5. Switch the ordinary CI caller and retire the superseded executor/catalog/Shadow in one reviewed cutover after the V2 catalog is accepted. Keep independent provider, cross-repository, platform acceptance and publish/release jobs where they protect distinct obligations. Preserve existing required checks where available; when not available, apply the established reviewed CI-before-merge process. Verify actual Ready execution and the preserved main/manual paths. Remove migration-only jobs after their evidence is recorded. Never use green plan-only/collection-only results as proof of executed tests.
+
+Catalog changes require independent review of candidate bytes; commands come from the accepted baseline. An immutable workflow source pin is not a packaged plugin release. Onboarding does not create a second CI router, permanent Shadow, new recurring approval, or additional routine audit jobs.
+
+### Domain catalog starter
+
+Copy the JSON below to the project's `.github/ci-capabilities-v2.json` and replace example paths and commands with the real project contract. It is a routing fixture, not a drop-in runnable project. The existing Lightweight JSON starter remains the default for single applications and template projects.
+
+<!-- DOMAIN_CATALOG_START -->
+```json
+{
+  "contract": "EG_CI_CAPABILITIES_V2",
+  "mode": "domain",
+  "documentation_paths": [
+    "docs/**",
+    "README.md"
+  ],
+  "classification": {
+    "GOVERNANCE_CONTRACT": [
+      "scripts/**"
+    ],
+    "PUBLIC_CONTRACT": [
+      "src/catalog/contracts.py"
+    ]
+  },
+  "domains": [
+    {
+      "id": "repository",
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "public_contracts": [
+        "scripts/ci-unittest-junit.py"
+      ],
+      "contract_consumers": {
+        "catalog": [
+          "scripts/ci-unittest-junit.py"
+        ],
+        "orders": [
+          "scripts/ci-unittest-junit.py"
+        ]
+      }
+    },
+    {
+      "id": "catalog",
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py"
+      ],
+      "public_contracts": [
+        "src/catalog/contracts.py"
+      ],
+      "contract_consumers": {
+        "orders": [
+          "src/catalog/contracts.py"
+        ]
+      }
+    },
+    {
+      "id": "orders",
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "id": "repo-contracts",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "repository"
+      ],
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_ci_*.py"
+      ],
+      "timeout_minutes": 10
+    },
+    {
+      "id": "catalog-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "catalog"
+      ],
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_catalog_*.py"
+      ],
+      "timeout_minutes": 15
+    },
+    {
+      "id": "orders-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "orders"
+      ],
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py",
+        "src/catalog/contracts.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_orders_*.py"
+      ],
+      "timeout_minutes": 15
+    }
+  ]
+}
+```
+<!-- DOMAIN_CATALOG_END -->
+
+### Redundancy retirement checklist
+
+- Retire old ordinary CI catalog, duplicate push matrix/result and legacy installation fallback only when the accepted V2 caller owns the same obligations.
+- Treat crosswalk, Shadow, pilot and comparison jobs as migration evidence, not permanent ordinary CI. Keep a truly independent environment probe only if an active diagnostic obligation remains.
+- Compare normalized command/cwd/setup/runner, exact test targets, stage and prerequisites before eliminating duplicate tests. Preserve distinct assertion contexts and real cross-repo/provider checks.
+- Keep `V0`–`V3` verification depths and versioned evidence contract names; these are not V1 executors. Historical immutable pins, archive records and deletion-path coverage are not active duplicate code.
+- Record old/new pin, actual selected lanes and native receipts, removed entrypoints, retained exceptions and main smoke result in the consumer PR. Do not remove shared compatibility assets while any active consumer still references them.
 
 ## Catalog and selection
 
@@ -61,13 +217,13 @@ Reference design reviewed: [paths-filter filter.ts](https://github.com/dorny/pat
 
 - The `swift-package` adapter can propose a target-scoped `swift test --filter '^Target\.'` recipe for a committed convention candidate under `Tests/Target/**`. It is not a file-scoped recipe. A complete, deliberately narrow literal `Package.swift` grammar must declare the same `.testTarget(name: "Target")`; optional literal platforms, library/executable products, empty external dependencies and simple target dependencies are accepted. No evaluation of the Swift manifest or test source occurs.
 - Custom target paths, source/exclude settings, dynamic declarations, version-specific manifests, nested package boundaries, nonregular manifests, ambiguous target names and mismatched explicit target options require review. Test and manifest evidence are bound to HEAD and hashed. SwiftPM proposals add `target_scope: test-target` without changing existing Python/Node report fields; runtime discovery, coverage and execution authority remain false/NONE. A target-scoped proposal may encompass other tests in that target and still build dependencies; it is never evidence of actual collection. Unsupported encodings and line separators are rejected.
-- Xcode, Shell, Jest/Vitest, complex SwiftPM manifests and runtime validation remain deferred. Accepted V1 routing and workflows are unchanged.
+- Xcode, Shell, Jest/Vitest, complex SwiftPM manifests and runtime validation remain deferred. These proposals do not change accepted execution.
 
 ## EG-CI03C2 Xcode classic test-target preview
 
 - The `swift-xcode` adapter requires explicit `adapter_options.project` (a direct child .xcodeproj of the adapter root), `scheme` (committed shared scheme) and `test_target` (literal unit-test target name). The preview reads the exact committed project.pbxproj and shared xcscheme as bounded data; no Xcode, plist conversion, shell, source imports or build scripts run. The Scheme must enable the exact target and bind it to the same project, product and configuration. Test plans, skipped/selected tests and ambiguous scheme overrides require review.
 - Classic PBXProject → PBXNativeTarget → PBXSourcesBuildPhase → PBXBuildFile → PBXFileReference and PBXGroup parent chains must establish the candidate's literal source membership; synchronized target groups, custom source trees, conditional per-file build flags, source inclusion/exclusion settings, external build configurations, duplicate or escaped keys, cycles, and ambiguous paths fail closed. Evidence records committed test, project and scheme blob hashes and graph identifiers.
-- The proposal is target-scoped (`xcodebuild -project ./Worker.xcodeproj -scheme Worker -configuration Debug -only-testing:WorkerTests test`), not a class-level discovery result or runnable guarantee. Destination, Runner and build settings are explicitly required at runtime; builds may still build dependencies and run other tests in the target. Existing Python/Node/SwiftPM and V1 execution contracts remain unchanged. No runtime authority or coverage proof; class-level selection, test plans and newer synchronized project layouts need further verified support.
+- The proposal is target-scoped (`xcodebuild -project ./Worker.xcodeproj -scheme Worker -configuration Debug -only-testing:WorkerTests test`), not a class-level discovery result or runnable guarantee. Destination, Runner and build settings are explicitly required at runtime; builds may still build dependencies and run other tests in the target. Existing Python/Node/SwiftPM proposal contracts remain unchanged. No runtime authority or coverage proof; class-level selection, test plans and newer synchronized project layouts need further verified support.
 
 ## EG-CI03C3 Jest / Vitest default-discovery preview
 
@@ -79,7 +235,7 @@ Reference design reviewed: [paths-filter filter.ts](https://github.com/dorny/pat
 
 - Shell is intentionally not auto-executable from filename or content. A convention candidate must have one selected V2 non-V0 focused/module/affected lane whose command is exactly `bash ./test_file.sh`, `sh ./test_file.sh`, or `bats ./test_file.bats` (a relative path containing a directory component is normalized; a bare basename is refused). Only the root adapter option is supported. The lane cwd must match adapter root, with no setup or prerequisites; the change must be matched by that same lane. No wrapper, flags, arbitrary script arguments, directory runner or fallback.
 - Shell .sh candidates retain `test_*` / `*_test` naming. Bats .bats candidates under test/tests/selftests support the same names plus bare source-matched stems. A committed regular blob must have a matching literal interpreter shebang. No shell parse, script execution, Bats discovery, installation, source imports or assertion verification occurs. Missing/multiple lanes, mismatched shebang and ambiguous paths remain diagnostic. Committed file and catalog evidence bind the proposal; interpreter, runner and environment must be validated later.
-- Proposal scope is test-file, with `declared_lane_id`; runtime discovery, coverage, and execution authority remain false/NONE. V1 routing and actual test commands are unchanged. Other shell frameworks (including shUnit2 without an explicit supported single-file runner), custom wrappers and setup-dependent lanes need further mappings.
+- Proposal scope is test-file, with `declared_lane_id`; runtime discovery, coverage, and execution authority remain false/NONE. These proposals do not change actual test commands. Other shell frameworks (including shUnit2 without an explicit supported single-file runner), custom wrappers and setup-dependent lanes need further mappings.
 
 ## EG-CI04A affected coverage audit (read-only)
 
@@ -109,7 +265,7 @@ First run `coverage-audit --repo-root PROJECT --base BASE --head HEAD --stage re
 
 - Requires an internal, nondeferred affected preview, base-sourced catalog at the comparison base, identical catalog bytes at HEAD, and no changed catalog in the diff. A new HEAD, changed selection, wrong stage or changed audit digest invalidates the envelope. Synthetic PR merge-tree identity and independently accepted config refs are deferred until the trusted host integration. Caller-supplied run ID and attempt are labels, not verified run provenance or freshness; an old report can be relabeled by an untrusted caller. No CI readiness or runtime coverage claim may rely on this audit alone.
 - Each selected Lane may supply one report with a claimed command exit code; absent Lane/report, unselected/duplicate Lane IDs, zero tests, entirely skipped, partly skipped, failures/errors, nonzero command exit and exit/report contradictions are distinguished. Identical report bytes supplied for multiple Lanes require review. Flat JUnit `testsuite` or `testsuites` containing flat suites are supported; counts are recalculated from testcase outcomes and supplied summaries must agree. Duplicate case identities, unsupported outcome attributes, nested suites, custom rerun elements, ambiguous outcomes, XML declarations/structures outside the narrow dialect, DTD/entities and excessive report sizes are rejected or diagnosed. JSON envelope is limited to 2 MB, each XML report to 512 KB and each Lane to 10,000 cases. No testcase names, assertion text or stdout/stderr content is included in output. This intentionally does not prove that a passing case made meaningful assertions.
-- Output `EG_CI_RUNTIME_AUDIT_PREVIEW_V1` records per-Lane reported counts/status/digest and the routing audit status. Even `ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS` means only consistent supplied reports. Evidence origin remains CALLER_SUPPLIED_UNVERIFIED, freshness_verified false, runtime_coverage/test_validity UNVERIFIED, test_status NOT_RUN, execution_authority NONE, execution_allowed false, review_required true, full_suite_claim false and pruned_lane_ids empty. Static or build-only lanes without a JUnit report require separate evidence rather than being treated as successful tests. CI04B2 will address source/line coverage evidence; trusted report collection and execution authority remain separate integration work. V1 execution stays unchanged.
+- Output `EG_CI_RUNTIME_AUDIT_PREVIEW_V1` records per-Lane reported counts/status/digest and the routing audit status. Even `ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS` means only consistent supplied reports. Evidence origin remains CALLER_SUPPLIED_UNVERIFIED, freshness_verified false, runtime_coverage/test_validity UNVERIFIED, test_status NOT_RUN, execution_authority NONE, execution_allowed false, review_required true, full_suite_claim false and pruned_lane_ids empty. Static or build-only lanes without a JUnit report require separate evidence rather than being treated as successful tests. CI04B2 will address source/line coverage evidence; trusted report collection and execution authority remain separate integration work. Accepted execution is outside this read-only audit.
 
 ## EG-CI04B2 reported changed-line coverage audit (read-only)
 
@@ -133,7 +289,7 @@ Run `line-audit` with the same committed arguments as `coverage-audit` and a nor
 
 - Reuse B1 binding and runtime report validation. Source inventory is recomputed from the exact HEAD and unique Git merge base; zero-context Git hunks use literal pathspecs, no external diff/textconv, no rename pairing and explicit algorithm/options. Added/deleted hunk bodies must match the committed blobs. Paths with ambiguous/unresolved classification, nonregular or unsupported text, removed files, no new-side lines, or exceeded budgets are reported separately, never deemed covered. Rename destinations use the conservative new-path diff (typically whole destination); deleted paths cannot be proved by new-side line hits. Source scope is implementation/public contract/shared runtime/security. The physical changed-line denominator includes comments and blanks; an absent report line is unknown, not automatically non-executable or uncovered. No branch or semantic assertion coverage is inferred.
 - The normalized `lines` pairs are one-based physical HEAD line numbers and nonnegative hit counts; input paths and source hashes must match the committed changed source inventory. Duplicate paths/lanes/line numbers, out-of-range lines, stale hashes, unsupported source and unrelated file reports are rejected. The caller must normalize native coverage formats and filter to the changed-source inventory; format adapters and trusted collection are not introduced here. Limits: 64 attempted source paths, 10,000 lines/file, 20,000 changed lines and 20,000 supplied entries overall, existing 256 KB blob and 2 MB envelope limits. Obligation analysis is limited to 2 million path-line × declared-lane work units; over-budget obligations report null counts and require review. The canonical supplied envelope SHA256 is recorded for identity, not authenticity. Empty `lane_coverage` can inspect the source inventory without claiming any hits.
-- Only declared lanes meeting the particular path/Domain/Git-status obligation, reporting nonempty all-pass JUnit, with non-reused JUnit bytes and eligible prerequisites contribute. Reported positive hits, explicit zero hits and missing line entries are separate counts. Overlap and per-lane unique-hit counts concern these reported changed-line sets only, never whole-suite equivalence. Failed, skipped, missing and dependency-blocked evidence cannot fill a gap. Even an all-hit report leaves runtime_coverage and test_validity UNVERIFIED, with origin CALLER_SUPPLIED_UNVERIFIED and freshness_verified false. No execution, readiness authority or pruning. The input's run ID and source digest can be fabricated; trusted host acquisition, exact tested merge-tree identity, framework-specific normalization and assertion quality are separate work. V1 execution is unchanged.
+- Only declared lanes meeting the particular path/Domain/Git-status obligation, reporting nonempty all-pass JUnit, with non-reused JUnit bytes and eligible prerequisites contribute. Reported positive hits, explicit zero hits and missing line entries are separate counts. Overlap and per-lane unique-hit counts concern these reported changed-line sets only, never whole-suite equivalence. Failed, skipped, missing and dependency-blocked evidence cannot fill a gap. Even an all-hit report leaves runtime_coverage and test_validity UNVERIFIED, with origin CALLER_SUPPLIED_UNVERIFIED and freshness_verified false. No execution, readiness authority or pruning. The input's run ID and source digest can be fabricated; trusted host acquisition, exact tested merge-tree identity, framework-specific normalization and assertion quality are separate work. Accepted execution is outside this read-only audit.
 
 ## EG-CI04C explicit redundancy review (read-only)
 
@@ -229,9 +385,13 @@ The central catalog uses one V0 static lane and three disjoint unittest suites: 
 
 Native acceptance: use the existing manual `Governance Contract Checks` workflow with `validation_scope=hosted-xcode` and packaging disabled. This selects a fixed public FloatTabs source revision, two XCTest classes on GitHub-hosted ARM64 macOS, and the same JUnit recount used by V2. It is a targeted runtime probe, not proof of every product lane or full hosted Ready execution. No Mac mini, product publishing or routine PR job is involved.
 
-## Private Mac runner adoption (initial profile)
+## Private Mac runner adoption
 
-The separate `ci-v2-private-macos.yml` candidate uses the same accepted-plan/run/receipt engine. The initial private profile is limited to LibreTV (repository ID 1187867245), owner-originated internal Ready PRs and the fixed `CI-Trusted` / `macmini-shared` pool; it does not change the public Hosted entry or manual pilot. No arbitrary caller commands, runner labels or inherited secrets. Before enabling any caller, verify organization runner-group policy is restricted to selected repositories and selected reviewed workflows (the exact immutable reusable workflow pin), only the existing public Governance main-only pilot is allowed where public-repository access is required (do not grant public consumer access), and the group has the intended native ARM64 runner. Preserve the existing pilot repository and workflow entries; add the private consumer repository and exact reviewed reusable workflow only after the consumer catalog is accepted. The observed group is selected-repository/selected-workflow restricted and currently authorizes only the Governance pilot. Keep release runner access unchanged. Same-user persistent execution is not a sandbox; project maintainers and their reviewed PR code must be trusted. Preserve existing CI until the accepted V2 consumer catalog, Node report/clean dependency handling and actual private execution are independently verified. No additional approval is required per ordinary owner PR once the fixed profile and group are admitted; changes to the profile or external group policy require review. This source change alone grants no runner access or Ready claim.
+The private reusable workflow uses the same accepted-plan/run/receipt engine. At the accepted source revision `dd351010916238e381e76e38432da8415f6f5b4f`, the reviewed profile admits owner-originated internal default-branch Ready PRs for Merloom and LibreTV, and main push/manual only for Merloom. Other repositories require a reviewed supported profile before admission; a generic private caller is not authorized by this template. The fixed execution pool is `CI-Trusted` / `macmini-shared` on ARM64. Merloom's preinstalled Homebrew Python 3.12 is checked without sudo or CI installation. Do not grant arbitrary labels, caller commands or inherited secrets.
+
+The [accepted Merloom caller](https://github.com/Lost0rz-Lab/Merloom/blob/14b5f70a6f15024bc244572a54403db96680b490/.github/workflows/ci.yml) is a real private Domain migration reference, not a generic drop-in caller. Its [Ready run](https://github.com/Lost0rz-Lab/Merloom/actions/runs/46401531935) executed six affected lanes on the actual shared Mac, including 670 passing native tests and a separate 3,697-test collection. The [post-merge main Push run](https://github.com/Lost0rz-Lab/Merloom/actions/runs/46402992460) independently executed the same six affected lanes, with 670 native cases passing and a separate 3,697-test collection. This evidence does not certify other consumers, release scope or manual event execution.
+
+Before enabling a new consumer, verify the organization group allows the exact selected private repository and immutable reviewed reusable workflow pin, plus the intended native runner. Preserve existing authorized entries and independent release-runner access. Same-user persistent execution is not a sandbox. After the catalog and native execution are verified, no extra approval is needed for ordinary admitted owner PRs. Review changes to the profile or group policy separately; never infer admission from a source change.
 
 ## Native Node.js test report adapter
 
@@ -250,8 +410,8 @@ The native host provides an external disposable `EG_CI_DEPENDENCY_ROOT` and exac
 For a reviewed Node 22/npm lockfile workspace, `ci-node-env.py -- <explicit command and arguments>` prepares one disposable exact-commit `npm ci --prefer-offline --no-audit --no-fund` template per native execution and Node/npm version. Each selected lane runs its own copy of that installed workspace, preserving relative workspace links without sharing mutable node_modules files or build outputs. Non-relocatable links, tracked source changes, failed install or command failures prevent acceptance. The command retains its original exit code and must generate its own native test report if required; this wrapper is not a report synthesizer or another router. It does not change the existing native node:test report adapter, authorize skip policies, combine builds, share browser state, or provide a sandbox. Real consumer testing must establish relocatability, report compatibility and whether copying is actually faster than repeated npm ci before cutover.
 
 
-### Accepted main execution (migration candidate)
+### Accepted main execution
 
-The accepted router supports an explicit `--accepted-main` request for a committed current origin default-branch revision. Unlike a Ready PR, the accepted catalog commit is the tested main tip, and the affected comparison ancestor is independent. Ready/milestone requests require an explicit ancestor SHA. A manual focused request names one accepted lane and its prerequisites; release selects every release-eligible lane (a separate full lane is not required); none selects zero. Explicit scopes reject a comparison SHA, and a proposed catalog review is not applicable to an already accepted main revision. Plan and receipt bind scope, focused target, comparison base, accepted catalog commit and digest. The existing PR default remains unchanged; fork execution and uncommitted scopes remain unavailable. This is the central router contract only, not private-runner admission or production workflow activation.
+The accepted router supports an explicit `--accepted-main` request for a committed current origin default-branch revision. Unlike a Ready PR, the accepted catalog commit is the tested main tip, and the affected comparison ancestor is independent. Ready/milestone requests require an explicit ancestor SHA. A manual focused request names one accepted lane and its prerequisites; release selects every release-eligible lane (a separate full lane is not required); none selects zero. Explicit scopes reject a comparison SHA, and a proposed catalog review is not applicable to an already accepted main revision. Plan and receipt bind scope, focused target, comparison base, accepted catalog commit and digest. The existing PR default remains unchanged; fork execution and uncommitted scopes remain unavailable. This describes the router contract; actual consumer main/manual execution must be verified separately.
 
-The private reusable host maps Merloom Ready PR, default-branch push and manual scopes to this central router; LibreTV stays Ready-only. Merloom uses the existing CI-Trusted shared Mac profile and preinstalled ARM64 Homebrew Python 3.12 at `/opt/homebrew/opt/python@3.12/bin/python3.12`, with a longer job timeout to accommodate a deliberate release run. Provision the interpreter on the Runner outside CI; the workflow verifies version, architecture and SQLite autocommit, adds its versioned and unversioned binary paths for the job, and never requests sudo or installs a system Python package. Repository/Runner Group authorization is external and must be verified before the consumer uses this workflow. Do not silently fall back to a different runner or full-suite execution. The existing caller retains authority until the cutover PR.
+The private reusable host maps Merloom Ready PR, default-branch push and manual scopes to this central router; LibreTV stays Ready-only. Merloom uses the existing CI-Trusted shared Mac profile and preinstalled ARM64 Homebrew Python 3.12 at `/opt/homebrew/opt/python@3.12/bin/python3.12`, with a longer job timeout to accommodate a deliberate release run. Provision the interpreter on the Runner outside CI; the workflow verifies version, architecture and SQLite autocommit, adds its versioned and unversioned binary paths for the job, and never requests sudo or installs a system Python package. Repository/Runner Group authorization is external and must be verified before the consumer uses this workflow. Do not silently fall back to a different runner or full-suite execution. An existing consumer caller retains authority until its cutover PR is merged.

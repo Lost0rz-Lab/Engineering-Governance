@@ -690,6 +690,26 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(example["mode"], "lightweight")
         self.assertNotIn("fallback_tests", example)
 
+    def test_standard_domain_example_routes_only_actual_consumers(self):
+        example = json.loads((ROOT / "skills/ci-governance/references/ci-routing.md").read_text(encoding="utf-8").split("<!-- DOMAIN_CATALOG_START -->", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
+        self.assertEqual(ci.validate_preview_catalog(example), example)
+        self.assertEqual(example["mode"], "domain")
+        for path, expected in (
+            ("src/catalog/item.py", {"catalog-unit"}),
+            ("src/orders/order.py", {"orders-unit"}),
+            ("src/catalog/contracts.py", {"catalog-unit", "orders-unit"}),
+            ("scripts/ci-unittest-junit.py", {"repo-contracts", "catalog-unit", "orders-unit"}),
+        ):
+            for stage in ("ready", "milestone"):
+                with self.subTest(path=path, stage=stage):
+                    classification = ci.classification_preview(
+                        example, [path], "a"*40, "b"*40, "digest",
+                        change_events={path: [{"status": "modified", "git_status": "M"}]})
+                    plan = ci.accepted_v2_plan(example, classification, "refs/remotes/origin/main",
+                                               ".github/ci-capabilities-v2.json", stage=stage)
+                    self.assertEqual(plan["mapping_issues"], [])
+                    self.assertEqual(set(plan["selected_lane_ids"]), expected)
+
     def test_proportional_verification_keeps_local_ci_and_audit_roles_distinct(self):
         ci_skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")
         route_ref = (ROOT / "skills/ci-governance/references/ci-routing.md").read_text(encoding="utf-8")

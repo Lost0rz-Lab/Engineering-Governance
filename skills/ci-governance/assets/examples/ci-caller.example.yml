@@ -1,10 +1,13 @@
 # Install only after reviewing and accepting .github/ci-capabilities-v2.json.
 # This example uses an immutable accepted V2 revision. Re-pin only after review.
+# Hosted Ready profile only. Do not use it to replace an existing push/manual/release obligation.
 # Fork PRs are read-only review evidence, not automatic Ready authorization.
 name: Project CI (Governance native V2)
 
 on:
   pull_request:
+    # Change main only if the consumer has a different default branch.
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
@@ -17,4 +20,4 @@ concurrency:
 jobs:
   governed:
     if: github.event.pull_request.draft == false
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@f9aba208e7549c6a2da4e73889b20d28be5835ee
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@dd351010916238e381e76e38432da8415f6f5b4f
