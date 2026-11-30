@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Central V2 hosted execution entry. No legacy router or comparison dependency."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
+WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
+CATALOG = ".github/ci-capabilities-v2.json"
+LABELS = ["ubuntu-latest"]
+SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"[0-9a-f]{64}")
+MAX_RECEIPT_BYTES = 2_000_000
+
+
+class HostedError(ValueError):
+    pass
+
+
+def git(root, *args, env=None):
+    return subprocess.check_output(["git", "-C", str(root), *args], env=env,
+                                   stderr=subprocess.PIPE, text=True).strip()
+
+
+def isolated_environment(env):
+    allowed = ("PATH", "HOME", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ")
+    child = {k: env[k] for k in allowed if k in env}
+    child.update(CI="true", GIT_TERMINAL_PROMPT="0", PYTHONDONTWRITEBYTECODE="1")
+    return child
+
+
+def host_identity(env, project, governance, child):
+    """Bind GitHub-declared facts to exact checked-out commits; not attestation."""
+    if (env.get("GITHUB_EVENT_NAME") != "pull_request"
+            or env.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or env.get("RUNNER_OS") != "Linux"
+            or env.get("EG_PR_DRAFT") != "false"):
+        raise HostedError("V2_HOST_REQUIRES_HOSTED_INTERNAL_READY_PR")
+    repo = env.get("GITHUB_REPOSITORY", "")
+    branch = env.get("EG_DEFAULT_BRANCH", "")
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+            or env.get("EG_HEAD_REPO") != repo or env.get("EG_BASE_REPO") != repo
+            or not branch or env.get("EG_BASE_REF") != branch):
+        raise HostedError("V2_HOST_REPOSITORY_OR_BRANCH_MISMATCH")
+    base, head, tested, pin = (env.get(k, "") for k in
+        ("EG_BASE_SHA", "EG_HEAD_SHA", "GITHUB_SHA", "EG_ROUTER_SHA"))
+    if not all(SHA.fullmatch(v) for v in (base, head, tested, pin)):
+        raise HostedError("V2_HOST_INVALID_COMMIT_IDENTITY")
+    if (env.get("EG_WORKFLOW_REPO") != REPOSITORY
+            or env.get("EG_WORKFLOW_PATH") != WORKFLOW
+            or env.get("EG_WORKFLOW_REF") != REPOSITORY + "/" + WORKFLOW + "@" + pin):
+        raise HostedError("V2_HOST_REQUIRES_PINNED_WORKFLOW")
+    run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
+    if not all(re.fullmatch(r"[1-9][0-9]{0,19}", v) for v in (run_id, attempt)):
+        raise HostedError("V2_HOST_INVALID_RUN_IDENTITY")
+    ref = "refs/remotes/origin/" + branch
+    git(project, "check-ref-format", ref, env=child)
+    if (git(project, "rev-parse", "HEAD", env=child) != tested
+            or git(project, "rev-list", "--parents", "-n", "1", tested, env=child).split() != [tested, base, head]
+            or git(project, "rev-parse", "--verify", ref + "^{commit}", env=child) != base):
+        raise HostedError("V2_HOST_TESTED_COMMIT_MISMATCH")
+    governance_check(governance, pin, child)
+    return {"repository": repo, "default_branch": branch, "base": base, "pr_head": head,
+            "tested_merge": tested, "governance_sha": pin, "run_id": run_id,
+            "run_attempt": attempt, "runner_labels": list(LABELS), "catalog_path": CATALOG}
+
+
+def governance_check(governance, pin, child):
+    if (git(governance, "rev-parse", "HEAD", env=child) != pin
+            or git(governance, "status", "--porcelain=v1", "--untracked-files=all",
+                   "--ignored", env=child)):
+        raise HostedError("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH")
+
+
+def command_json(argv, child):
+    proc = subprocess.run(argv, env=child, stdout=subprocess.PIPE, check=False)
+    if len(proc.stdout) > MAX_RECEIPT_BYTES:
+        raise HostedError("V2_HOST_RECEIPT_TOO_LARGE")
+    try:
+        value = json.loads(proc.stdout)
+    except (ValueError, UnicodeError) as exc:
+        raise HostedError("V2_HOST_RECEIPT_UNAVAILABLE") from exc
+    if not isinstance(value, dict):
+        raise HostedError("V2_HOST_RECEIPT_INVALID")
+    return proc.returncode, value
+
+
+def run_hosted(env, project, governance):
+    if (project == governance or project.is_relative_to(governance)
+            or governance.is_relative_to(project)):
+        raise HostedError("V2_HOST_REQUIRES_SEPARATE_CHECKOUTS")
+    child = isolated_environment(env)
+    identity = host_identity(env, project, governance, child)
+    path = governance / "skills/ci-governance/scripts/ci-router.py"
+    if not path.is_file() or path.is_symlink():
+        raise HostedError("V2_HOST_ROUTER_UNAVAILABLE")
+    spec = importlib.util.spec_from_file_location("eg_v2_hosted_router", path)
+    router = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(router)
+    entry = [sys.executable, "-I", "-B", str(path)]
+    common = ["--repo-root", str(project), "--trusted-ref", "auto",
+              "--default-branch", identity["default_branch"], "--base", identity["base"],
+              "--head", identity["tested_merge"], "--stage", "ready", "--config-path", CATALOG]
+    rc, plan = command_json(entry + ["accepted-plan"] + common, child)
+    digest = plan.get("plan_sha256")
+    if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
+            or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
+            or plan.get("config_ref") != identity["base"] or plan.get("config_path") != CATALOG
+            or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
+            or plan.get("stage") != "ready" or plan.get("mapping_issues") != []
+            or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
+            or digest != hashlib.sha256(json.dumps(
+                {k: v for k, v in plan.items() if k != "plan_sha256"},
+                sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+            or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
+            or not isinstance(plan.get("lane_specs"), list)
+            or any(not isinstance(lane, dict) or lane.get("runner") != LABELS
+                   for lane in plan["lane_specs"])):
+        raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
+    rc, receipt = command_json(entry + ["accepted-run"] + common + [
+        "--expect-plan-sha256", digest, "--runner-label", LABELS[0], "--collect-junit"], child)
+    consistent = rc == 0 and router.validate_accepted_v2_receipt(plan, receipt, LABELS)
+    try:
+        governance_check(governance, identity["governance_sha"], child)
+        postcheck = True
+    except (HostedError, OSError, subprocess.CalledProcessError):
+        postcheck = False
+    result = {"contract": "EG_CI_HOSTED_EXECUTION_V2", "host_context": identity,
+              "plan_sha256": digest, "command_receipt": receipt,
+              "command_exit_code": rc, "receipt_consistent": consistent,
+              "governance_postcheck": postcheck,
+              "execution_status": ("COMMANDS_REPORTED" if plan["selected_lane_ids"] else "NO_SELECTED_LANES")
+                  if consistent and postcheck else "FAILED_OR_INCONSISTENT",
+              "host_context_origin": "WORKFLOW_DECLARED_AND_GIT_RECONCILED",
+              "independent_provenance_verified": False, "sandbox_provided": False,
+              "merge_readiness": "UNVERIFIED", "review_required": True}
+    return result, 0 if consistent and postcheck else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", type=Path, required=True)
+    parser.add_argument("--governance", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if not sys.flags.isolated or not sys.dont_write_bytecode:
+            raise HostedError("V2_HOST_REQUIRES_ISOLATED_PYTHON_NO_BYTECODE")
+        project, governance = args.project.resolve(strict=True), args.governance.resolve(strict=True)
+        if governance != Path(__file__).resolve().parents[3]:
+            raise HostedError("V2_HOST_REQUIRES_OWN_GOVERNANCE_CHECKOUT")
+        result, rc = run_hosted(os.environ, project, governance)
+        print(json.dumps(result, sort_keys=True))
+        return rc
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print("EG_V2_HOSTED_EXECUTION_FAILED: " + str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
