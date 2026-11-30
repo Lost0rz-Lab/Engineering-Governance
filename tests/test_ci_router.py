@@ -3055,6 +3055,25 @@ class AcceptedPlanTests(unittest.TestCase):
         return ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main",
                                    ".github/ci-capabilities-v2.json", stage=stage)
 
+    def test_explicit_command_evidence_preserves_depth_and_selection(self):
+        for mode in ("domain", "lightweight"):
+            cfg = self.cfg(mode)
+            old = self.plan(cfg, ["src/worker.py"])
+            cfg["tests"][2]["evidence_kind"] = "command"
+            plan = self.plan(cfg, ["src/worker.py"])
+            self.assertEqual(old["selected_lane_ids"], plan["selected_lane_ids"])
+            self.assertEqual(plan["lane_specs"][2]["tier"], "V2")
+            self.assertEqual(plan["lane_specs"][2]["evidence_kind"], "command")
+            self.assertNotIn("evidence_kind", plan["lane_specs"][1])
+            for value in ("junit", "anything", None, True):
+                cfg["tests"][2]["evidence_kind"] = value
+                with self.assertRaisesRegex(ci.RouteError, "INVALID_V2_EVIDENCE_KIND"):
+                    ci.validate_preview_catalog(cfg)
+            cfg["tests"][2]["evidence_kind"] = "command"
+            cfg["tests"][0]["evidence_kind"] = "command"
+            with self.assertRaisesRegex(ci.RouteError, "INVALID_V2_EVIDENCE_KIND"):
+                ci.validate_preview_catalog(cfg)
+
     def test_committed_v2_routes_read_name_status_once_and_preserve_evidence(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -4078,6 +4097,11 @@ class AcceptedRunTests(unittest.TestCase):
                 else:
                     code += "p.write_text("+repr(xml)+")"
                 lane["command"] = [sys.executable, "-c", code]
+        if behavior in ("junit-command", "junit-command-fail"):
+            cfg["tests"][2]["evidence_kind"] = "command"
+            cfg["tests"][2]["command"] = [sys.executable, "-c",
+                "import os; assert 'EG_CI_JUNIT_PATH' not in os.environ; "
+                + ("raise SystemExit(7)" if behavior.endswith("-fail") else "pass")]
         if behavior == "dirty":
             cfg["tests"][1]["command"] = [sys.executable, "-c", "from pathlib import Path; Path('src/worker.py').write_text('dirty')"]
         if behavior == "wrong-runner":
@@ -4483,6 +4507,32 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertNotEqual(reports[1]["report_sha256"], reports[2]["report_sha256"])
                 self.assertNotIn("junit.xml", p.stdout)
                 self.assertNotIn("testcase", p.stdout)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX report collection")
+    def test_command_only_depth_does_not_fabricate_test_pass(self):
+        import copy
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                _, _, run, plan, _ = self.fixture(Path(d)/"repo", mode, "junit-command")
+                p = run("--collect-junit")
+                self.assertEqual(p.returncode, 0, p.stderr)
+                receipt = json.loads(p.stdout)
+                row = receipt["lane_receipts"][2]
+                self.assertEqual(row["tier"], "V2")
+                self.assertEqual(row["test_report"], {"status": "NONTEST_COMMAND",
+                    "counts": None, "report_sha256": None})
+                self.assertTrue(ci.validate_accepted_v2_receipt(plan, receipt, ["ubuntu-latest"]))
+                bad = copy.deepcopy(receipt)
+                bad["lane_receipts"][2]["test_report"] = bad["lane_receipts"][1]["test_report"]
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, bad, ["ubuntu-latest"]))
+                self.assertEqual(receipt["lane_receipts"][1]["test_report"]["counts"]["passed"], 1)
+            with tempfile.TemporaryDirectory() as d:
+                _, _, run, _, _ = self.fixture(Path(d)/"repo", mode, "junit-command-fail")
+                p = run("--collect-junit")
+                self.assertEqual(p.returncode, 1, p.stderr)
+                receipt = json.loads(p.stdout)
+                self.assertEqual(receipt["stop_reason"], "LANE_COMMAND_FAILED")
+                self.assertEqual(receipt["lane_receipts"][2]["command_exit_code"], 7)
 
     @unittest.skipUnless(os.name == "posix", "POSIX report collection")
     def test_missing_zero_skip_invalid_and_reused_reports_block(self):

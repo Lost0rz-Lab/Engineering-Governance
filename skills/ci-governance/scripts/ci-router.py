@@ -796,13 +796,15 @@ def _compile_preview_catalog(config):
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
                     "stages", "exclude_paths", "include_docs", "integration_trigger",
-                    "path_groups", "change_statuses", "include_rules", "exclude_rules"}
+                    "path_groups", "change_statuses", "include_rules", "exclude_rules", "evidence_kind"}
     for lane in tests:
         if not isinstance(lane, dict) or set(lane) - allowed_lane:
             raise RouteError("INVALID_V2_TEST_ENTRY")
         scope, tier = lane.get("scope"), lane.get("tier")
         if scope not in PREVIEW_SCOPES or tier not in ("V0", "V1", "V2", "V3"):
             raise RouteError("INVALID_V2_SCOPE_OR_TIER")
+        if "evidence_kind" in lane and (lane["evidence_kind"] != "command" or tier == "V0"):
+            raise RouteError("INVALID_V2_EVIDENCE_KIND")
         members = lane.get("domains", [])
         if (not isinstance(members, list) or any(not isinstance(n, str) for n in members)
                 or len(set(members)) != len(members) or set(members) - domain_ids):
@@ -1023,6 +1025,11 @@ def classification_preview(config, changed, base, head, digest, *, nonregular_pa
             "execution_allowed": False, "review_required": True,
             "full_suite_claim": False}
 
+
+
+def _is_command_only(lane):
+    """Report type is independent of depth; old V0 and test defaults stay intact."""
+    return lane["tier"] == "V0" or lane.get("evidence_kind") == "command"
 
 
 def _domain_preview_stages(lane):
@@ -2413,7 +2420,8 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
                            "cwd": lane.get("cwd", "."), "runner": lane["runner"],
                            "timeout_minutes": lane.get("timeout_minutes", 20),
                            "fork_safe": lane.get("fork_safe", False),
-                           "requires": lane.get("requires", [])},
+                           "requires": lane.get("requires", []),
+                           "command_only": _is_command_only(lane)},
                           sort_keys=True, separators=(",", ":"))
 
     fingerprints = {lid: invocation(lane) for lid, lane in declared.items()}
@@ -2461,6 +2469,7 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
                              "NO_CHANGED_PATHS" if not path_rows else "DECLARATIONS_ONLY"),
             "mapping_issues": plan["mapping_issues"], "selected_lane_ids": list(selected),
             "lane_evidence": [{"id": lid, "tier": lane["tier"], "scope": lane["scope"],
+                               **({"evidence_kind": "command"} if declared[lid].get("evidence_kind") == "command" else {}),
                                "requires": lane["requires"], "matched_files": lane["matched_files"],
                                "matched_unit_count": len(matched_units[lid]),
                                "sufficient_obligation_count": len(obligations[lid])}
@@ -2730,6 +2739,8 @@ def runtime_audit_preview(audit, evidence):
         if lane["junit_xml"] is not None and not isinstance(lane["junit_xml"], str):
             raise RouteError("JUNIT_REPORT_INVALID")
         supplied[lid] = lane
+    command_lanes = {lane["id"] for lane in audit.get("lane_evidence", [])
+                     if lane.get("evidence_kind") == "command"}
     rows = []
     for lid in selected:
         row = {"id": lid, "status": "NO_LANE_REPORT", "exit_code": None,
@@ -2738,7 +2749,10 @@ def runtime_audit_preview(audit, evidence):
         if lane is not None:
             code, report = lane["exit_code"], lane["junit_xml"]
             row["exit_code"] = code
-            if report is None:
+            if lid in command_lanes:
+                row["status"] = ("UNEXPECTED_TEST_REPORT" if report is not None else
+                                 "COMMAND_FAILED_REPORTED" if code else "NONTEST_COMMAND")
+            elif report is None:
                 row["status"] = "COMMAND_FAILED_REPORTED" if code else "TEST_REPORT_MISSING"
             else:
                 try:
@@ -3524,7 +3538,8 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
                       "requires": lane.get("requires", []),
                       "timeout_minutes": lane.get("timeout_minutes", 20),
                       "fork_safe": lane.get("fork_safe", False),
-                      "command_source": "ACCEPTED_CATALOG_DECLARATION"})
+                      "command_source": "ACCEPTED_CATALOG_DECLARATION",
+                      **({"evidence_kind": "command"} if lane.get("evidence_kind") == "command" else {})})
     issues = list(plan["mapping_issues"])
     if source_trust == "fork":
         for lane in lanes:
@@ -3772,7 +3787,7 @@ def _load_skip_policy_review(root, plan, expected_digest, condition_flags):
     if not isinstance(stored, dict) or set(stored) != {"contract", "lane_id", "rules"}:
         raise RouteError("SKIP_POLICY_FILE_INVALID")
     lane_id = stored["lane_id"]
-    if not any(lane["id"] == lane_id and lane["tier"] != "V0" for lane in plan["lane_specs"]):
+    if not any(lane["id"] == lane_id and not _is_command_only(lane) for lane in plan["lane_specs"]):
         raise RouteError("SKIP_POLICY_LANE_NOT_SELECTED_TEST")
     conditions = {}
     if len(condition_flags) > 128:
@@ -3919,10 +3934,11 @@ def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root, *, skip_r
     """Give only the test command a fresh external report destination."""
     setup_env = dict(os.environ)
     setup_env.pop("EG_CI_JUNIT_PATH", None)
-    if lane["tier"] == "V0":
+    if _is_command_only(lane):
         outcome = _run_single_lane(idx, total, lane, root, capture_output=False, io_lock=io_lock,
                                    setup_env=setup_env, command_env=setup_env)
-        return outcome, {"status": "V0_NONTEST_COMMAND", "counts": None, "report_sha256": None}
+        status = "V0_NONTEST_COMMAND" if lane["tier"] == "V0" else "NONTEST_COMMAND"
+        return outcome, {"status": status, "counts": None, "report_sha256": None}
     with tempfile.TemporaryDirectory(prefix="lane-", dir=report_root) as directory:
         directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -3948,7 +3964,8 @@ def _xcode_recipe(lane):
     """Only equivalent explicit focused recipes; no arbitrary shell merging."""
     cmd = lane.get("command")
     if (not isinstance(cmd, list) or not all(isinstance(arg, str) for arg in cmd)
-            or lane.get("tier") not in ("V1", "V2", "V3") or lane.get("cwd") != "." or lane.get("setup") != []
+            or lane.get("tier") not in ("V1", "V2", "V3") or lane.get("evidence_kind") == "command"
+            or lane.get("cwd") != "." or lane.get("setup") != []
             or lane.get("requires") != [] or lane.get("runner") != ["macos-26"]
             or type(lane.get("timeout_minutes")) is not int or not 1 <= lane["timeout_minutes"] <= 120
             or cmd[:4] != XCODE_RECIPE_PREFIX or len(cmd) < 10
@@ -4219,7 +4236,7 @@ def run_accepted_v2(args):
                     row["policy_adapter_diagnostic"] = "SKIP_GATE_ADAPTER_POST_EXECUTION_CHECK_FAILED"
                 if row["policy_gate_status"] == "POLICY_REVIEW_REQUIRED":
                     stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
-            elif report["status"] not in ("V0_NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
+            elif report["status"] not in ("V0_NONTEST_COMMAND", "NONTEST_COMMAND", "NONEMPTY_PASS_REPORTED"):
                 stopped = "LANE_TEST_REPORT_REVIEW_REQUIRED"
         else:
             outcome = _run_single_lane(idx, len(lanes), lane, root, capture_output=False, io_lock=io_lock)
@@ -4250,10 +4267,10 @@ def run_accepted_v2(args):
               "report_collection_requested": args.collect_junit,
               "report_provenance": "COMMAND_GENERATED_UNVERIFIED" if args.collect_junit else "NOT_COLLECTED",
               "reported_test_status": ("NOT_REQUESTED" if not args.collect_junit else
-                  "NO_TEST_LANES_SELECTED" if not any(lane["tier"] != "V0" for lane in lanes) else
+                  "NO_TEST_LANES_SELECTED" if not any(not _is_command_only(lane) for lane in lanes) else
                   "ALL_TEST_LANES_REPORT_NONEMPTY_PASS" if not stopped and all(
                       row.get("test_report", {}).get("status") == "NONEMPTY_PASS_REPORTED"
-                      for row in rows if row["tier"] != "V0") else "REVIEW_REQUIRED"),
+                      for lane, row in zip(lanes, rows) if not _is_command_only(lane)) else "REVIEW_REQUIRED"),
               "runtime_coverage": "UNVERIFIED",
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
@@ -4369,8 +4386,11 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
             return False
         if row["id"] != policy_lane and "policy_gate_status" in row:
             return False
-        if tier == "V0":
-            if (row["id"] == policy_lane or report.get("status") != "V0_NONTEST_COMMAND"
+        if "evidence_kind" in spec and (spec["evidence_kind"] != "command" or tier == "V0"):
+            return False
+        if _is_command_only(spec):
+            expected_status = "V0_NONTEST_COMMAND" if tier == "V0" else "NONTEST_COMMAND"
+            if (row["id"] == policy_lane or report.get("status") != expected_status
                     or "counts" not in report or report["counts"] is not None
                     or "report_sha256" not in report or report["report_sha256"] is not None):
                 return False
