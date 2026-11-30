@@ -4372,6 +4372,62 @@ class AcceptedPlanTests(unittest.TestCase):
         return ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main",
                                    ".github/ci-capabilities.json", stage=stage)
 
+    def test_committed_v2_routes_read_name_status_once_and_preserve_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*argv):
+                return subprocess.check_output(["git", "-C", d, *argv], text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / "src").mkdir()
+            path = ".github/ci-capabilities-v2.json"
+            (repo / path).write_text(json.dumps(self.cfg()))
+            (repo / "src/old.py").write_text("rename_me = 1\n")
+            (repo / "src/delete.py").write_text("delete_me = 2\n")
+            (repo / "src/mode.py").write_text("mode = 3\n")
+            git("add", "-A")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            git("mv", "src/old.py", "src/new.py")
+            git("rm", "src/delete.py")
+            git("update-index", "--chmod=+x", "src/mode.py")
+            git("commit", "-qm", "candidate")
+            head = git("rev-parse", "HEAD")
+            expected = ci.changes(repo, base, head)
+            removed = ci.removed_paths(repo, base, head)
+            events = ci.preview_change_events(repo, base, head, expected)
+            cfg, digest = ci.read_catalog(repo, base, path, "base")
+            classification = ci.classification_preview(cfg, expected, base, head, digest,
+                nonregular_paths=ci.nonregular_changes(repo, base, head),
+                removed_paths=removed,
+                executable_paths=ci.preview_executable_paths(repo, base, head, expected),
+                change_events=events)
+            args = SimpleNamespace(repo_root=repo, base=base, head=head, config_path=path,
+                config_source="base", config_ref="", trusted_ref="auto", default_branch="main",
+                worktree=False, output=None, github_output=None, focused="", keep_going=False,
+                jobs=1, preview_scope=None, preview_domain="", preview_lane="",
+                require_complete_mapping=False, source_trust="internal", stage="ready")
+            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read:
+                plan = ci.run_accepted_v2_plan(args)
+                self.assertEqual(read.call_count, 1)
+            self.assertEqual(plan, ci.accepted_v2_plan(cfg, classification,
+                "refs/remotes/origin/main", path))
+            args.trusted_ref = ""
+            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read:
+                preview = ci.run_classification_preview(args)
+                self.assertEqual(read.call_count, 1)
+            self.assertEqual(preview["changes"], classification["changes"])
+            self.assertIn("src/old.py", removed)
+            self.assertIn("src/delete.py", removed)
+            self.assertEqual(events["src/new.py"][0]["peer"], "src/old.py")
+            self.assertIn("src/mode.py", ci.preview_executable_paths(repo, base, head, expected))
+
     def test_both_modes_materialize_only_accepted_declared_lanes(self):
         import hashlib
         for mode in ("domain", "lightweight"):
