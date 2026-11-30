@@ -42,7 +42,7 @@ concurrency:
 jobs:
   select-engine:
     name: Select opt-in V2 engine
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && vars.EG_SELF_READY_ENGINE != '' && vars.EG_SELF_READY_ENGINE != 'v1'
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && vars.EG_SELF_READY_ENGINE != '' && vars.EG_SELF_READY_ENGINE != 'v1' && vars.EG_SELF_READY_ENGINE != 'v2-native'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -322,16 +322,15 @@ jobs:
     with:
       capabilities_path: scripts/self-shadow-capabilities.json
 
-  native-v2-acceptance:
-    name: Native V2 execution acceptance
-    # One real execution of the already accepted formal V2 catalog. No
-    # legacy-plan comparison or test-selection crosswalk.
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'ci/v2-native-execution-acceptance-20261130' && github.event.pull_request.base.ref == github.event.repository.default_branch
+  native-v2:
+    name: Native V2 verification
+    # Explicit repository-level activation; no branch-specific probe or fallback.
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && vars.EG_SELF_READY_ENGINE == 'v2-native'
     uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@90578e82cb3f54b89765115b8d2da838d0a77538
 
   ready-result:
     name: Governance Ready result
-    needs: [select-engine, contracts, v2-candidate]
+    needs: [select-engine, contracts, v2-candidate, native-v2]
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -344,8 +343,15 @@ jobs:
           ENGINE: ${{ needs.select-engine.outputs.engine }}
           V1_RESULT: ${{ needs.contracts.result }}
           V2_RESULT: ${{ needs.v2-candidate.result }}
+          NATIVE_RESULT: ${{ needs.native-v2.result }}
         run: |
           set -euo pipefail
+          if [[ "$REQUESTED" == v2-native ]]; then
+            [[ "$SELECT_RESULT" == skipped && -z "$ENGINE" && "$V1_RESULT" == skipped && "$V2_RESULT" == skipped && "$NATIVE_RESULT" == success ]]
+            echo "READY_ENGINE_V2_NATIVE"
+            exit 0
+          fi
+          [[ "$NATIVE_RESULT" == skipped ]]
           if [[ "$REQUESTED" == "" || "$REQUESTED" == v1 ]]; then
             [[ "$SELECT_RESULT" == skipped && -z "$ENGINE" && "$V1_RESULT" == success && "$V2_RESULT" == skipped ]]
             echo "READY_ENGINE_V1"
