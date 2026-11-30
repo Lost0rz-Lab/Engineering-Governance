@@ -361,3 +361,7 @@ T05B will introduce a separate Ubuntu-hosted-only VWL manual preflight that chec
 
 Policy administration: observed GitHub runner-group PATCH behavior cleared omitted selected_workflows and, with a subsequent full group PATCH, selected repositories. Keep the full exact workflow list on any group update, restore repository selection through the dedicated repository endpoint if required, and re-read group, repository selection, runner membership and branch protection before dispatch. Do not grant broad access to work around a failed check.
 
+
+## V2 committed Catalog validation
+
+Run `python3 <SKILL_DIR>/scripts/ci-router.py check-v2-catalog --repo-root PROJECT --config-ref COMMIT --config-path .github/ci-capabilities.json` against a reviewed V2 declaration. Omit `--config-ref` to inspect the committed HEAD, not the worktree. Both Domain and Lightweight use the same V2 schema and routing engine. Exit 0 (`VALID`) means the committed inventory probe found no Ready mapping or nonregular-file blockers; exit 2 means review is required or the declaration is invalid. The probe models all tracked paths as modified together; it is not an actual changeset and cannot establish coverage of isolated multi-domain events, additions, removals, test execution, or merge readiness. Unmatched patterns are diagnostic only, since rules can intentionally target future files. No lane command is run and no execution authority is granted. Use `accepted-plan` and `accepted-run` for actual committed affected execution under their separate host trust requirements.
