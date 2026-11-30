@@ -217,7 +217,7 @@ jobs:
           from pathlib import Path
           root = Path(".")
           workflows = sorted(p.name for p in (root / ".github/workflows").glob("*.yml"))
-          assert workflows == ["ci-macos-pilot.yml", "ci-router-reusable.yml", "ci-v2-shadow.yml", "governance-contract-checks.yml"], workflows
+          assert workflows == ["ci-macos-pilot.yml", "ci-router-reusable.yml", "ci-v2-reusable.yml", "ci-v2-shadow.yml", "governance-contract-checks.yml"], workflows
           pkg = json.loads((root / "plugin.json").read_text(encoding="utf-8"))
           assert pkg["name"] == "engineering-governance"
           json.loads((root / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
