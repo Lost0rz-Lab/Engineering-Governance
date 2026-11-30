@@ -153,6 +153,22 @@ class ImportOnlyRoutingTests(unittest.TestCase):
 
 
 class SharedRouterPrimitivesTests(unittest.TestCase):
+    def test_glob_reuses_compilation_without_caching_path_decisions(self):
+        ci._compile_glob.cache_clear()
+        try:
+            self.assertTrue(ci.match("src/**/a?.py", "src/a1.py"))
+            self.assertTrue(ci.match("src/**/a?.py", "src/deep/a2.py"))
+            self.assertFalse(ci.match("src/**/a?.py", "other/a3.py"))
+            self.assertFalse(ci.match("src/**/a?.py", "src/abc.py"))
+            info = ci._compile_glob.cache_info()
+            self.assertEqual((info.misses, info.hits, info.currsize), (1, 3, 1))
+            self.assertEqual(info.maxsize, 4096)
+            for pattern in ("../src/**", "src/[ab].py", [], None):
+                with self.assertRaisesRegex(ci.RouteError, "UNSUPPORTED_GLOB"):
+                    ci.match(pattern, "src/a1.py")
+        finally:
+            ci._compile_glob.cache_clear()
+
     def test_glob_is_anchored_and_not_cross_directory_single_star(self):
         self.assertTrue(ci.match("apps/web/**", "apps/web/src/index.ts"))
         self.assertFalse(ci.match("apps/web/*.ts", "apps/web/src/index.ts"))
@@ -1198,6 +1214,7 @@ class FilterFusionTests(unittest.TestCase):
             self.assertEqual(len(p["selected"]), 1)
             lane = p["selected"][0]
             self.assertEqual(lane["matched_files"], ["src/rfq/current.py", "src/rfq/legacy.py", "src/rfq/new.py"])
+            self.assertEqual(lane["matched_count"], 3)
             by = {item["path"]: item["events"] for item in lane["filter_evidence"]}
             self.assertEqual(by["src/rfq/current.py"][0]["includes"],
                              [{"rule": "include_rules[0]", "patterns": ["src/rfq/**"]}])
