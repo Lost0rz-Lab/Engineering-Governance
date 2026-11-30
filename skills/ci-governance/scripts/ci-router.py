@@ -616,12 +616,6 @@ def preview_lane_filters(config, lane):
     return {"include": include, "exclude": exclude, "statuses": sorted(statuses)}
 
 
-def preview_lane_patterns(config, lane):
-    """Return all positive patterns for lane declaration validation, not routing."""
-    filters = preview_lane_filters(config, lane)
-    return sorted({p for rule in filters["include"] for p in rule["patterns"]})
-
-
 def preview_filter_evidence(record, filters):
     """Evaluate each distinct status independently, with final exclusion.
 
@@ -707,8 +701,8 @@ def _committed_name_status_snapshot(repo, base, head):
     return changed, entries
 
 
-def validate_preview_catalog(config):
-    """Validate native V2 declarations strictly as data."""
+def _compile_preview_catalog(config):
+    """Validate native V2 declarations and compile each lane filter once."""
     if not isinstance(config, dict):
         raise RouteError("INVALID_CAPABILITIES_CONTRACT")
     if config.get("contract") != PREVIEW_CONTRACT:
@@ -787,6 +781,7 @@ def validate_preview_catalog(config):
     if not isinstance(tests, list) or len(tests) > 48 or (mode == "domain" and not tests):
         raise RouteError("INVALID_V2_TEST_CATALOG")
     declarations = []
+    filters = {}
     tiers = {}
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
@@ -809,7 +804,8 @@ def validate_preview_catalog(config):
         if "integration_trigger" in lane and (mode != "domain" or scope != "integration"
                 or len(members) < 2 or lane["integration_trigger"] not in INTEGRATION_TRIGGERS):
             raise RouteError("INVALID_V2_INTEGRATION_TRIGGER")
-        patterns = preview_lane_patterns(config, lane)
+        compiled = preview_lane_filters(config, lane)
+        patterns = sorted({p for rule in compiled["include"] for p in rule["patterns"]})
         # Normalize only the effective path declaration; native V0 remains V0.
         declaration = {**lane, "paths": patterns}
         if scope == "full" and not declaration.get("paths"):
@@ -819,6 +815,7 @@ def validate_preview_catalog(config):
         if not isinstance(name, str) or not ID.fullmatch(name) or name in tiers:
             raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
         tiers[name] = int(tier[1])
+        filters[name] = compiled
     if declarations:
         _validate_lane_declarations(declarations, [])
         full_ids = {lane["id"] for lane in tests if lane["scope"] == "full"}
@@ -831,6 +828,11 @@ def validate_preview_catalog(config):
             for key in ("requires", "supersedes"):
                 if any(tiers[dep] > tiers[lane["id"]] for dep in lane.get(key, [])):
                     raise RouteError("V2_TIER_ORDER")
+    return filters
+
+
+def validate_preview_catalog(config):
+    _compile_preview_catalog(config)
     return config
 
 
@@ -992,8 +994,9 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
 
 
 def classification_preview(config, changed, base, head, digest, *, nonregular_paths=(),
-                           removed_paths=(), executable_paths=(), change_events=None):
-    validate_preview_catalog(config)
+                           removed_paths=(), executable_paths=(), change_events=None, _filters=None):
+    if _filters is None:
+        _compile_preview_catalog(config)
     nonregular, removed, executable = set(nonregular_paths), set(removed_paths), set(executable_paths)
     records = [classify_preview_path(config, path, nonregular=path in nonregular,
                                      removed=path in removed, executable=path in executable)
@@ -1019,11 +1022,11 @@ def _domain_preview_stages(lane):
 
 
 def domain_plan_preview(config, classification, *, stage="ready", scope="affected",
-                        domain="", focused="", source_trust="internal"):
+                        domain="", focused="", source_trust="internal", _filters=None):
     if not isinstance(config, dict) or config.get("mode") != "domain":
         raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
     return _affected_plan_preview(config, classification, stage=stage, scope=scope,
-                                  domain=domain, focused=focused, source_trust=source_trust)
+                                  domain=domain, focused=focused, source_trust=source_trust, _filters=_filters)
 
 
 def _propagate_blocked_prerequisites(lanes, reasons, blocked):
@@ -1041,13 +1044,14 @@ def _propagate_blocked_prerequisites(lanes, reasons, blocked):
 
 
 def _affected_plan_preview(config, classification, *, stage="ready", scope="affected",
-                           domain="", focused="", source_trust="internal"):
+                           domain="", focused="", source_trust="internal", _filters=None):
     """Shared read-only V2 routing; never returns a command, matrix or readiness PASS.
 
     Affected paths are matched individually. Consumers are one-hop contract
     declarations, not a recursive expansion of every test in those Domains.
     """
-    validate_preview_catalog(config)
+    if _filters is None:
+        _filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("PLAN_PREVIEW_REQUIRES_V2")
     is_domain = config["mode"] == "domain"
@@ -1058,7 +1062,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
         raise RouteError("INVALID_DOMAIN_PREVIEW_REQUEST")
     domains = {item["id"]: item for item in config.get("domains", [])}
     lanes = {item["id"]: item for item in config.get("tests", [])}
-    lane_filters = {lid: preview_lane_filters(config, lane) for lid, lane in lanes.items()}
+    lane_filters = _filters
     if (scope == "domain" and domain not in domains
             or scope != "domain" and domain
             or scope == "focused" and focused not in lanes
@@ -1424,12 +1428,13 @@ def lightweight_test_candidates(config, classification, inventory):
 
 
 def lightweight_plan_preview(config, classification, inventory, *, stage="ready",
-                             scope="affected", focused="", source_trust="internal"):
-    validate_preview_catalog(config)
+                             scope="affected", focused="", source_trust="internal", _filters=None):
+    if _filters is None:
+        _filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT or config.get("mode") != "lightweight":
         raise RouteError("LIGHTWEIGHT_PLAN_REQUIRES_V2_LIGHTWEIGHT")
     result = _affected_plan_preview(config, classification, stage=stage, scope=scope,
-                                    focused=focused, source_trust=source_trust)
+                                    focused=focused, source_trust=source_trust, _filters=_filters)
     result["adapter"] = config["adapter"]
     result["candidate_inventory"] = "TESTED_HEAD_REGULAR_PATHS"
     result["test_candidates"] = lightweight_test_candidates(config, classification, inventory)
@@ -2108,9 +2113,10 @@ def _shell_target_recipe(relative, raw, config, selected, all_paths, root):
 
 
 def lightweight_target_preview(config, classification, inventory, repo, head, *,
-                               nonregular_paths=(), stage="ready", source_trust="internal"):
+                               nonregular_paths=(), stage="ready", source_trust="internal", _filters=None):
     """Static target/argv proposals only; no test collection, no execution authority."""
-    validate_preview_catalog(config)
+    if _filters is None:
+        _filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT or config.get("mode") != "lightweight":
         raise RouteError("LIGHTWEIGHT_PLAN_REQUIRES_V2_LIGHTWEIGHT")
     if classification.get("worktree_included"):
@@ -2120,7 +2126,7 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
     special = set(nonregular_paths)
     inventory = set(inventory) - special
     plan = lightweight_plan_preview(config, classification, inventory, stage=stage,
-                                    source_trust=source_trust)
+                                    source_trust=source_trust, _filters=_filters)
     all_paths = inventory | special
     root = config.get("adapter_options", {}).get("root", ".")
     adapter = config["adapter"]
@@ -2282,13 +2288,14 @@ def lightweight_target_preview(config, classification, inventory, repo, head, *,
 
 
 def coverage_audit_preview(config, classification, inventory, repo, head, *,
-                           nonregular_paths=(), stage="ready", source_trust="internal"):
+                           nonregular_paths=(), stage="ready", source_trust="internal", _filters=None):
     """Inspect affected routing obligations, never infer executed test coverage.
 
     Reuse the current planner and its per-path/status evidence. Keep route
     coverage, candidate recipes and runtime evidence distinct. No pruning.
     """
-    validate_preview_catalog(config)
+    if _filters is None:
+        _filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("COVERAGE_AUDIT_REQUIRES_V2")
     if classification.get("worktree_included") or classification.get("head") != head:
@@ -2302,11 +2309,11 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
     if not SHA.fullmatch(head) or not SHA.fullmatch(classification.get("base", "")):
         raise RouteError("INVALID_REF")
     if config["mode"] == "domain":
-        plan = domain_plan_preview(config, classification, stage=stage, source_trust=source_trust)
+        plan = domain_plan_preview(config, classification, stage=stage, source_trust=source_trust, _filters=_filters)
     else:
         plan = lightweight_target_preview(config, classification, inventory, repo, head,
                                           nonregular_paths=nonregular_paths,
-                                          stage=stage, source_trust=source_trust)
+                                          stage=stage, source_trust=source_trust, _filters=_filters)
     selected = {lane["id"]: lane for lane in plan["selected"]}
     declared = {lane["id"]: lane for lane in config.get("tests", [])}
     deferred = stage in ("draft", "none")
@@ -3178,6 +3185,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         if args.config_path not in config_paths or args.config_path in config_special:
             raise RouteError("COVERAGE_AUDIT_REQUIRES_REGULAR_COMMITTED_CATALOG")
     config, digest = read_catalog(args.repo_root, config_ref, args.config_path, args.config_source)
+    filters = _compile_preview_catalog(config)
     if args.worktree:
         changed, entries = changes(args.repo_root, base, head, True), None
     else:
@@ -3187,7 +3195,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
         removed_paths=removed_paths(args.repo_root, base, head, args.worktree, entries=entries),
         executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree),
-        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries))
+        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries), _filters=filters)
     result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
@@ -3196,7 +3204,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         tracked, special = tracked_entries(args.repo_root, head)
         audit = coverage_audit_preview(config, result, sorted(set(tracked) - set(special)),
                                        args.repo_root, head, nonregular_paths=special,
-                                       stage=args.stage, source_trust=args.source_trust)
+                                       stage=args.stage, source_trust=args.source_trust, _filters=filters)
         # Record catalog drift independently of comparison-base changes.
         # The proposed catalog is not trusted or executed.
         audit["catalog_changed_in_diff"] = args.config_path in changed
@@ -3230,15 +3238,15 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         if lightweight_targets:
             return lightweight_target_preview(config, result, inventory, args.repo_root, head,
                                               nonregular_paths=special, stage=args.stage,
-                                              source_trust=args.source_trust)
+                                              source_trust=args.source_trust, _filters=filters)
         return lightweight_plan_preview(config, result, inventory,
                                         stage=args.stage, scope=args.preview_scope or "affected",
-                                        focused=args.preview_lane, source_trust=args.source_trust)
+                                        focused=args.preview_lane, source_trust=args.source_trust, _filters=filters)
     if domain_plan:
         return domain_plan_preview(config, result, stage=args.stage,
                                    scope=args.preview_scope or "affected",
                                    domain=args.preview_domain, focused=args.preview_lane,
-                                   source_trust=args.source_trust)
+                                   source_trust=args.source_trust, _filters=filters)
     return result
 
 
@@ -3462,13 +3470,14 @@ def accepted_plan_digest_valid(plan):
 
 
 def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
-                     source_trust="internal"):
+                     source_trust="internal", _filters=None):
     """Materialize only accepted, explicitly declared lane recipes.
 
     This is a host-review plan, not an execution token. Recompute selection
     rather than accepting caller-supplied lane IDs or a preview report.
     """
-    validate_preview_catalog(config)
+    if _filters is None:
+        _filters = _compile_preview_catalog(config)
     if (config.get("contract") != PREVIEW_CONTRACT
             or classification.get("contract") != PREVIEW_REPORT
             or classification.get("catalog_contract") != PREVIEW_CONTRACT
@@ -3481,7 +3490,7 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
             or (source_trust == "fork" and config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
     plan = _affected_plan_preview(config, classification, stage=stage, scope="affected",
-                                  source_trust=source_trust)
+                                  source_trust=source_trust, _filters=_filters)
     selected = [row["id"] for row in plan["selected"]]
     by_id = {lane["id"]: lane for lane in config.get("tests", [])}
     seen = set()
@@ -3569,7 +3578,7 @@ def run_accepted_v2_plan(args):
         if args.config_path not in tracked or args.config_path in special:
             raise RouteError("ACCEPTED_PLAN_REQUIRES_REGULAR_CATALOG")
     config, digest = read_catalog(repo, base, args.config_path, "base")
-    validate_preview_catalog(config)
+    filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
@@ -3602,11 +3611,11 @@ def run_accepted_v2_plan(args):
         nonregular_paths=nonregular_changes(repo, base, head),
         removed_paths=removed_paths(repo, base, head, entries=entries, tree_reads=tree_reads),
         executable_paths=preview_executable_paths(repo, base, head, changed, tree_reads=tree_reads),
-        change_events=preview_change_events(repo, base, head, changed, entries=entries))
+        change_events=preview_change_events(repo, base, head, changed, entries=entries), _filters=filters)
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
-                              source_trust=args.source_trust)
+                              source_trust=args.source_trust, _filters=filters)
     if catalog_change:
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
@@ -4317,17 +4326,16 @@ def _check_v2_catalog_inventory(repo, ref, config_path):
     config, digest = read_catalog(repo, ref, config_path, "base")
     if not isinstance(config, dict) or config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_V2")
-    validate_preview_catalog(config)
+    filters = _compile_preview_catalog(config)
     executable = preview_executable_paths(repo, ref, ref, tracked)
     classification = classification_preview(
         config, tracked, ref, ref, digest, nonregular_paths=special,
         executable_paths=executable,
-        change_events={path: [{"status": "modified", "git_status": "M"}] for path in tracked})
-    plan = _affected_plan_preview(config, classification, stage="ready", scope="affected")
+        change_events={path: [{"status": "modified", "git_status": "M"}] for path in tracked}, _filters=filters)
+    plan = _affected_plan_preview(config, classification, stage="ready", scope="affected", _filters=filters)
     unmapped = sorted(row["path"] for row in plan["path_impacts"]
                       if not row["documentation_candidate"] and not row.get("matched_lanes"))
     issues = list(plan["mapping_issues"])
-    filters = {lane["id"]: preview_lane_filters(config, lane) for lane in config.get("tests", [])}
     # Report unused path patterns separately. Future additions/deletions may
     # deliberately reference a currently absent path; do not infer dead code.
     unmatched = []
