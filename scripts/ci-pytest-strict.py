@@ -8,6 +8,13 @@ from collections import Counter
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+# Non-strict callers formerly used python -m pytest: preserve the project
+# import context, rather than putting the Governance script directory first.
+# Strict callers retain isolated import of the installed pytest package.
+_COMPAT_ONLY = __name__ == "__main__" and sys.argv[1:2] == ["--eg-junit-compat-only"]
+if _COMPAT_ONLY:
+    sys.path[0] = str(Path.cwd())
+
 import pytest
 
 try:
