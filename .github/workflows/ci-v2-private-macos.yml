@@ -82,11 +82,16 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Set up Python 3.12 for Merloom native SQLite coverage
+      - name: Verify preinstalled Python 3.12 for Merloom native SQLite coverage
         if: github.repository == 'Lost0rz-Lab/Merloom'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+        shell: bash
+        run: |
+          set -euo pipefail
+          prefix=/opt/homebrew/opt/python@3.12
+          python_bin="$prefix/bin/python3.12"
+          test -x "$python_bin"
+          "$python_bin" -I -c 'import platform, sqlite3, sys, venv; assert sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" and hasattr(sqlite3.Connection, "autocommit"); print(sys.version); print(sqlite3.sqlite_version)'
+          printf '%s\n' "$prefix/bin" "$prefix/libexec/bin" >> "$GITHUB_PATH"
 
       - name: Checkout exact tested tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -135,7 +140,8 @@ jobs:
           python_bin=python3
           if command -v python3.12 >/dev/null 2>&1; then python_bin=python3.12; fi
           if [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom ]]; then
-            "$python_bin" -I -c 'import sqlite3, sys; assert sys.version_info[:2] == (3, 12) and hasattr(sqlite3.Connection, "autocommit")'
+            python_bin=/opt/homebrew/opt/python@3.12/bin/python3.12
+            "$python_bin" -I -c 'import platform, sqlite3, sys; assert sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" and hasattr(sqlite3.Connection, "autocommit")'
           fi
           receipt="$RUNNER_TEMP/eg-v2-private-mac-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
           [[ ! -e "$receipt" && ! -L "$receipt" ]]
