@@ -615,7 +615,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-shadow.yml@e10bd1b9d12aaa32e03e6bc02ededf299a3b8da3", v2)
         self.assertIn("capabilities_path: scripts/self-shadow-capabilities.json", v2)
         self.assertNotIn("secrets:", v2)
-        self.assertIn("needs: [select-engine, contracts, v2-candidate]", result)
+        self.assertIn("needs: [select-engine, contracts, v2-candidate, native-v2]", result)
         self.assertIn("if: always() && github.event_name == 'pull_request'", result)
 
     def test_ready_engine_selector_uses_committed_identity_and_control_diff(self):
@@ -730,7 +730,7 @@ class WorkflowContractTests(unittest.TestCase):
         for requested, selection, engine, v1, v2, rc, marker in cases:
             with self.subTest(requested=requested, selection=selection, engine=engine, v1=v1, v2=v2):
                 env = dict(os.environ, REQUESTED=requested, SELECT_RESULT=selection, ENGINE=engine,
-                           V1_RESULT=v1, V2_RESULT=v2)
+                           V1_RESULT=v1, V2_RESULT=v2, NATIVE_RESULT="skipped")
                 proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
                 self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
                 if marker:
@@ -738,6 +738,42 @@ class WorkflowContractTests(unittest.TestCase):
                 else:
                     self.assertNotIn("READY_ENGINE_V1\n", proc.stdout)
                     self.assertNotIn("READY_ENGINE_V2\n", proc.stdout)
+
+    def test_native_v2_ready_requires_exclusive_success_and_no_fallback(self):
+        workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
+        selector = workflow.split("\n  select-engine:\n", 1)[1].split("\n  contracts:\n", 1)[0]
+        contracts = workflow.split("\n  contracts:\n", 1)[1].split("\n  v2-candidate:\n", 1)[0]
+        native = workflow.split("\n  native-v2:\n", 1)[1].split("\n  ready-result:\n", 1)[0]
+        self.assertIn("vars.EG_SELF_READY_ENGINE != 'v2-native'", selector)
+        self.assertNotIn("v2-native", contracts)
+        self.assertIn("vars.EG_SELF_READY_ENGINE == 'v2-native'", native)
+        self.assertIn("ci-v2-reusable.yml@90578e82cb3f54b89765115b8d2da838d0a77538", native)
+        self.assertNotIn("head.ref", native)
+        self.assertNotIn("ci-v2-shadow.yml", native)
+        self.assertNotIn("secrets:", native)
+        block = workflow.split("\n  ready-result:\n", 1)[1].split("        run: |\n", 1)[1]
+        script = "\n".join(line[10:] for line in block.splitlines())
+        cases = [
+            ("v2-native", "skipped", "", "skipped", "skipped", "success", True),
+            ("v2-native", "skipped", "", "skipped", "skipped", "failure", False),
+            ("v2-native", "skipped", "", "skipped", "skipped", "cancelled", False),
+            ("v2-native", "skipped", "", "skipped", "skipped", "skipped", False),
+            ("v2-native", "skipped", "", "skipped", "skipped", "", False),
+            ("v2-native", "success", "v2", "skipped", "success", "success", False),
+            ("v2-native", "skipped", "", "success", "skipped", "success", False),
+            ("v2-native", "skipped", "", "skipped", "success", "success", False),
+            ("v2-native", "skipped", "v1", "skipped", "skipped", "success", False),
+            ("v1", "skipped", "", "success", "skipped", "success", False),
+            ("v2", "success", "v1", "success", "skipped", "success", False),
+        ]
+        for requested, selection, engine, v1, v2, native_result, ok in cases:
+            with self.subTest(case=(requested, selection, engine, v1, v2, native_result)):
+                env = dict(os.environ, REQUESTED=requested, SELECT_RESULT=selection,
+                           ENGINE=engine, V1_RESULT=v1, V2_RESULT=v2, NATIVE_RESULT=native_result)
+                proc = subprocess.run(["bash", "-c", script], env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
+                self.assertEqual("READY_ENGINE_V2_NATIVE" in proc.stdout, ok)
 
     def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
         workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
