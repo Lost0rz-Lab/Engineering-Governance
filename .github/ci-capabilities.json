@@ -79,7 +79,7 @@
       "id": "router-contracts",
       "tier": "V2",
       "paths": [
-        ".github/ci-capabilities.json",
+        ".github/ci-capabilities*.json",
         "skills/ci-governance/**"
       ],
       "requires": [
