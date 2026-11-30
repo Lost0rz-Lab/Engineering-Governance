@@ -5705,6 +5705,24 @@ class SelfShadowBaselineTests(unittest.TestCase):
         self.assertEqual(v2["plan_status"], "BLOCKED_REVIEW")
         self.assertEqual(v2["lane_specs"], [])
 
+    def test_unittest_adapter_full_discovery_collects_multiple_suites(self):
+        wrapper = ROOT / "scripts/ci-unittest-junit.py"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "tests").mkdir()
+            for name in ("test_alpha.py", "test_beta.py"):
+                (root / "tests" / name).write_text(
+                    "import unittest\nclass Example(unittest.TestCase):\n"
+                    "    def test_ok(self): self.assertTrue(True)\n")
+            report = root / "report.xml"
+            proc = subprocess.run([sys.executable, "-B", str(wrapper), "--pattern", "test_*.py"],
+                                  cwd=root, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            counts, _ = ci._junit_counts(report.read_text())
+            self.assertEqual(counts["tests"], 2)
+            self.assertEqual(counts["passed"], 2)
+
     def test_unittest_adapter_reports_observed_cases_without_false_pass(self):
         wrapper = ROOT / "scripts/ci-unittest-junit.py"
         cases = [

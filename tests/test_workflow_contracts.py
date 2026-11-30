@@ -146,6 +146,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(p["issue_role"], "OPTIONAL_PLANNING_AND_CROSS_CONTEXT_EVIDENCE")
         self.assertEqual(p["project_agents_control_selectors"], "IGNORED")
 
+    def test_formal_v2_self_catalog_static_and_full_contract_lanes(self):
+        catalog = ROOT / ".github/ci-capabilities-v2.json"
+        config = json.loads(catalog.read_text(encoding="utf-8"))
+        ci.validate_preview_catalog(config)
+        self.assertEqual(config["contract"], "EG_CI_CAPABILITIES_V2")
+        self.assertEqual(config["mode"], "lightweight")
+        lanes = {lane["id"]: lane for lane in config["tests"]}
+        self.assertEqual(set(lanes), {"governance-static", "governance-contracts"})
+        self.assertEqual(lanes["governance-static"]["tier"], "V0")
+        self.assertEqual(lanes["governance-contracts"]["tier"], "V3")
+        self.assertEqual(lanes["governance-contracts"]["requires"], ["governance-static"])
+        self.assertEqual(lanes["governance-contracts"]["command"][-1], "test_*.py")
+        self.assertTrue(all(lane["runner"] == ["ubuntu-latest"] and not lane["fork_safe"]
+                            for lane in lanes.values()))
+        result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/ci-v2-self-check.py")],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("V2_SELF_STATIC_CHECK_PASS", result.stdout)
+
     def test_repo_catalog_completeness_tiering_and_supersedes_routing(self):
         cfg, digest = ci.load(ROOT, "", ".github/ci-capabilities.json", "file")
         tracked, nonregular = ci.tracked_entries(ROOT)

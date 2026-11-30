@@ -1,0 +1,105 @@
+{
+  "contract": "EG_CI_CAPABILITIES_V2",
+  "mode": "lightweight",
+  "adapter": "python-unittest",
+  "documentation_paths": [
+    "archive/**",
+    "examples/**"
+  ],
+  "classification": {
+    "GOVERNANCE_CONTRACT": [
+      ".agents/plugins/marketplace.json",
+      ".github/ISSUE_TEMPLATE/task-plan.md",
+      ".gitignore",
+      "README.md",
+      "plugin.json",
+      "references/**",
+      "scripts/self-shadow-capabilities.json",
+      "skills/ci-governance/assets/examples/ci-caller.example.yml",
+      "skills/ci-governance/assets/examples/ci-capabilities.example.json",
+      "skills/engineering-workflow/assets/control-policy.json"
+    ],
+    "DOCUMENTATION": [
+      "archive/documents/eg097-risk-scoped-autonomy-trust-boundary.md"
+    ]
+  },
+  "tests": [
+    {
+      "id": "governance-static",
+      "tier": "V0",
+      "scope": "affected",
+      "paths": [
+        ".agents/**",
+        ".github/**",
+        ".gitignore",
+        "AGENTS.md",
+        "README.md",
+        "archive/**",
+        "examples/**",
+        "plugin.json",
+        "references/**",
+        "rules/**",
+        "scripts/**",
+        "skills/**",
+        "tests/**"
+      ],
+      "include_docs": true,
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "fork_safe": false,
+      "stages": [
+        "milestone",
+        "ready",
+        "release"
+      ],
+      "command": [
+        "python3",
+        "-I",
+        "-B",
+        "scripts/ci-v2-self-check.py"
+      ],
+      "timeout_minutes": 5
+    },
+    {
+      "id": "governance-contracts",
+      "tier": "V3",
+      "scope": "affected",
+      "paths": [
+        ".agents/**",
+        ".github/**",
+        ".gitignore",
+        "AGENTS.md",
+        "README.md",
+        "archive/**",
+        "examples/**",
+        "plugin.json",
+        "references/**",
+        "rules/**",
+        "scripts/**",
+        "skills/**",
+        "tests/**"
+      ],
+      "requires": [
+        "governance-static"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "fork_safe": false,
+      "stages": [
+        "milestone",
+        "ready",
+        "release"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_*.py"
+      ],
+      "timeout_minutes": 15
+    }
+  ]
+}
