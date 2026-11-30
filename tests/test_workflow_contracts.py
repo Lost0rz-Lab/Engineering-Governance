@@ -605,6 +605,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("group: CI-Trusted", workflow)
         self.assertIn("github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch'", guard)
         self.assertIn("github.repository == 'Lost0rz-Lab/gift' && github.event_name == 'workflow_dispatch'", guard)
+        self.assertIn("github.repository == 'Lost0rz-Lab/LibreTV' && github.event_name == 'workflow_dispatch'", guard)
         self.assertIn("github.repository == 'Lost0rz-Lab/gift' && github.repository_id == '1308247585'", guard)
         self.assertIn('mkdir -m 700 "$VWL_CI_TMPDIR"', workflow)
         self.assertIn('rm -rf -- "$VWL_CI_TMPDIR"', workflow)

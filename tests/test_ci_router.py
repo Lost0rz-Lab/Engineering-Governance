@@ -4288,6 +4288,33 @@ class V2HostedExecutionTests(unittest.TestCase):
                 proc = invoke(**dict(main, **override))
                 self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
 
+    def test_libretv_private_admission_and_manual_scope_no_push(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, _, git = self.fixture(Path(d), "lightweight", private_mac=True)
+            repo = "Lost0rz-Lab/LibreTV"
+            env = dict(GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="1187867245",
+                       EG_HEAD_REPO=repo, EG_HEAD_REPO_ID="1187867245", EG_BASE_REPO=repo)
+            result = invoke(**env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertTrue(json.loads(result.stdout)["receipt_consistent"])
+            tested = git(project, "rev-parse", "HEAD")
+            base = git(project, "rev-parse", "HEAD^1")
+            git(project, "update-ref", "refs/remotes/origin/main", tested)
+            main = dict(env, GITHUB_REF="refs/heads/main", GITHUB_EVENT_NAME="workflow_dispatch",
+                        EG_STAGE="none")
+            result = invoke(**main)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertTrue(json.loads(result.stdout)["receipt_consistent"])
+            for override in (
+                {"GITHUB_REPOSITORY_ID": "1"},
+                {"EG_HEAD_REPO_ID": "1"},
+                {"EG_REPO_PRIVATE": "false"},
+                {"GITHUB_REF": "refs/heads/feature"},
+                {"GITHUB_EVENT_NAME": "push", "EG_STAGE": "auto", "EG_EVENT_BEFORE": base},
+            ):
+                proc = invoke(**dict(main, **override))
+                self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
