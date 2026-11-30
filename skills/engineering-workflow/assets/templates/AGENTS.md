@@ -10,7 +10,7 @@ Shared 3-tier Skill routing (`engineering-workflow`, `ci-governance`, `ui-design
 - Canonical source/API/schema owners:
 - Audit threat profile: <SERVICE_OR_UNTRUSTED_INPUT | SANDBOXED_APP> (plus project-specific real environment events):
 - Runtime and data safety constraints:
-- Relevant verification commands (or `.github/ci-capabilities.json` pointer):
+- Relevant verification commands (or `.github/ci-capabilities-v2.json` pointer):
 - Human acceptance or deployment constraints specific to this product:
 
 Keep this file concise. Link authoritative project docs rather than repeating the plugin.

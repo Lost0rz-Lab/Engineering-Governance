@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **层 1：标准运行时插件产物** | 承载 7 域正交 Skills、`rules/AGENTS.md`、便携式 `ci-router.py` 及多宿主清单 | 由 [package-plugin.py](../scripts/package-plugin.py) 生成的独立目录或确定性 `.zip` 包 | **不变**（同源产物跨宿主通用） |
 | **层 2：宿主挂载与发现配置** | 定义宿主如何扫描 `skills/*/SKILL.md`、注册轻量全局守则与插件启停开关 | `~/.gemini/config/`、`~/.codex/`、`~/.claude/` 或新增 Agent 对应配置路径 | **仅配置此处**（按三形态决策树适配） |
-| **层 3：业务项目专属约束** | 声明该项目自身的技术栈、目录所有权、测试命令与审计威胁画像 | `<PROJECT_ROOT>/AGENTS.md` + `.github/ci-capabilities.json` | **仅跟项目走**，绝不复制通用路由表 |
+| **层 3：业务项目专属约束** | 声明该项目自身的技术栈、目录所有权、测试命令与审计威胁画像 | `<PROJECT_ROOT>/AGENTS.md` + `.github/ci-capabilities-v2.json` | **仅跟项目走**，绝不复制通用路由表 |
 
 ---
 
@@ -115,13 +115,14 @@ agy plugin disable engineering-governance
    - 后端服务、Web API、多租户系统、CLI、CI 脚本 / 打包器：保留默认 `Audit threat profile: SERVICE_OR_UNTRUSTED_INPUT`；
    - iOS / macOS / 桌面沙箱客户端应用：显式声明 `Audit threat profile: SANDBOXED_APP`（开启客户端真事件边界、防“哥斯拉”理论攻击过度收紧与两轮复审收敛）。
 2. **可选：接入便携式增量 CI 路由**：
-   参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md) 与 [ci-caller.example.yml](../skills/ci-governance/assets/examples/ci-caller.example.yml)（固定引用 `@v0.11.2`）完成初始化与全文件映射自检：
+   当前 main 使用原生 V2；正式新 Release 完成前不迁移业务仓。参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md)、[Catalog 示例](../skills/ci-governance/assets/examples/ci-capabilities.example.json) 与 [SHA 固定 caller](../skills/ci-governance/assets/examples/ci-caller.example.yml)。先审阅并提交正式 Catalog 到默认分支，再核验已提交的清单。示例命令必须替换为项目真实命令，不自动授权执行：
 
 ```bash
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py discover --repo-root <PROJECT_ROOT>
-python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py scaffold --repo-root <PROJECT_ROOT> > <PROJECT_ROOT>/.github/ci-capabilities.json
-python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-catalog --repo-root <PROJECT_ROOT> --require-complete-mapping
+python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-v2-catalog --repo-root <PROJECT_ROOT>
 ```
+
+本指南其余发布产物版本号仍指最近已发布的 v0.11.2；不要把当前 main 的 V2 指令用于旧版本插件。新 Release 时同步更新版本与校验清单。
 
 ---
 

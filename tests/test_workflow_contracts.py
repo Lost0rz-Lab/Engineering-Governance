@@ -403,7 +403,7 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn("EG_RUNNER_TRUST_AUTHORIZED" if accepted else "EG_RUNNER_TRUST_DENIED",
                                   proc.stdout if accepted else proc.stderr)
 
-    def test_runner_trust_shadow_cannot_emit_mac_authority(self):
+    def test_retired_runner_trust_profile_cannot_emit_mac_authority(self):
         spec = importlib.util.spec_from_file_location(
             "eg_runner_trust_shadow", ROOT / "scripts/ci-runner-trust.py")
         trust = importlib.util.module_from_spec(spec)
@@ -423,42 +423,16 @@ class WorkflowContractTests(unittest.TestCase):
             "sender": {"login": "Lost0rz", "id": 123608299},
             "ref": "main", "inputs": {"expected_sha": sha},
         }
-        self.assertIsNone(trust.check_shadow(env, event))
+        self.assertFalse(hasattr(trust, "check_shadow"))
         with self.assertRaisesRegex(ValueError, "TRUST_TARGET_NOT_ENABLED"):
             trust.authorize(env, event)
-        for key, value in (
-            ("GITHUB_REPOSITORY_ID", "1407289329"),
-            ("GITHUB_REPOSITORY_ID", "999"),
-            ("GITHUB_REPOSITORY", "fork/VideoWorkflowLab"),
-            ("GITHUB_WORKFLOW_REF", repo + "/.github/workflows/other.yml@refs/heads/main"),
-            ("GITHUB_WORKFLOW_REF", repo + "/.github/workflows/vwl-runner-trust-shadow.yml@refs/heads/candidate"),
-            ("GITHUB_EVENT_NAME", "pull_request"),
-            ("GITHUB_EVENT_NAME", "pull_request_target"),
-            ("GITHUB_EVENT_NAME", "workflow_call"),
-            ("GITHUB_RUN_ATTEMPT", "2"),
-            ("GITHUB_ACTOR_ID", "1"),
-            ("GITHUB_TRIGGERING_ACTOR", "contributor"),
-            ("GITHUB_WORKFLOW_SHA", "d" * 40),
-        ):
-            with self.subTest(key=key, value=value):
-                with self.assertRaises(ValueError):
-                    trust.check_shadow(dict(env, **{key: value}), event)
-        for key, value in (
-            ("repository", dict(event["repository"], id=1407289329)),
-            ("sender", dict(event["sender"], id=1)),
-            ("inputs", {"expected_sha": "d" * 40}),
-            ("ref", "refs/heads/candidate"),
-        ):
-            with self.subTest(event_key=key, value=value):
-                with self.assertRaises(ValueError):
-                    trust.check_shadow(env, dict(event, **{key: value}))
         with tempfile.TemporaryDirectory() as d:
             event_path = Path(d) / "event.json"
             output = Path(d) / "output"
             env.update(GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
             script = ROOT / "scripts/ci-runner-trust.py"
             for args, payload, code in (
-                (["--shadow"], event, 0),
+                (["--shadow"], event, 1),
                 ([], event, 1),
                 (["--shadow", "--execute"], event, 1),
                 (["--shadow"], dict(event, inputs={}), 1),
@@ -471,8 +445,6 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(proc.returncode, code, proc.stderr)
                     self.assertEqual(output.read_text(encoding="utf-8"), "")
                     self.assertNotIn("EG_RUNNER_TRUST_AUTHORIZED", proc.stdout)
-                    if code == 0:
-                        self.assertIn("EXECUTION_NOT_AUTHORIZED", proc.stdout)
 
     def test_central_v2_reusable_is_pinned_hosted_only_and_fails_closed(self):
         workflow = (ROOT / ".github/workflows/ci-v2-reusable.yml").read_text(encoding="utf-8")
@@ -543,7 +515,7 @@ class WorkflowContractTests(unittest.TestCase):
         native, result = workflow.split("\n  native-v2:\n", 1)[1].split("\n  ready-result:\n", 1)
         self.assertIn("if: github.event_name == 'workflow_dispatch'\n", manual)
         self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.draft == false", native)
-        self.assertIn("ci-v2-reusable.yml@3423a95baa110bfa1997b458858b4d5410188113", native)
+        self.assertIn("ci-v2-reusable.yml@2b683c75397e02d6b642eaf06cbf848cd89dbaf0", native)
         self.assertIn("needs: [native-v2, contracts]", result)
         self.assertIn("name: Governance Ready result", result)
         self.assertIn("if: always() && github.event_name == 'pull_request'", result)

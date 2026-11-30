@@ -113,7 +113,7 @@ jobs:
   native-v2:
     name: Native V2 verification
     if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@3423a95baa110bfa1997b458858b4d5410188113
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@2b683c75397e02d6b642eaf06cbf848cd89dbaf0
 
   ready-result:
     name: Governance Ready result
