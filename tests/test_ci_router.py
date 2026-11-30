@@ -3429,6 +3429,98 @@ class NodeJUnitAdapterTests(unittest.TestCase):
             self.assertEqual(git("status", "--porcelain", "--ignored"), "")
 
 
+class PythonEnvironmentAdapterTests(unittest.TestCase):
+    def adapter(self):
+        spec = importlib.util.spec_from_file_location(
+            "eg_python_env", SCRIPT.with_name("ci-python-env.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_prepare_once_for_identical_requirements_then_discard(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            requirement = root / "requirements.txt"
+            requirement.write_text("pytest>=8,<9\n")
+            calls = []
+
+            def install(argv, **kwargs):
+                calls.append(argv)
+                if argv[1:3] == ["-m", "venv"]:
+                    python = Path(argv[3]) / "bin/python"
+                    python.parent.mkdir(parents=True)
+                    python.touch()
+
+            with patch.object(adapter.subprocess, "run", side_effect=install):
+                first = adapter.prepare_environment(root, requirement, {})
+                second = adapter.prepare_environment(root, requirement, {})
+                self.assertEqual(first, second)
+                self.assertEqual(len(calls), 2)
+                requirement.write_text("pytest>=9,<10\n")
+                third = adapter.prepare_environment(root, requirement, {})
+                self.assertNotEqual(third, first)
+                self.assertEqual(len(calls), 4)
+            requirement.write_text("-r elsewhere.txt\n")
+            with self.assertRaises(ValueError):
+                adapter.prepare_environment(root, requirement, {})
+        self.assertFalse(root.exists())
+
+    def test_each_suite_uses_exact_checkout_and_isolated_process(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d)
+            root = outer / "project"
+            shared = outer / "dependencies"
+            root.mkdir()
+            shared.mkdir(mode=0o700)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "requirements.txt").write_text("pytest\n")
+            (root / "runner.py").write_text(
+                "import os, pathlib, sys\n"
+                "assert sys.argv[2:] == ['--junit']\n"
+                "assert not pathlib.Path('scratch.txt').exists()\n"
+                "pathlib.Path('scratch.txt').write_text('lane-only')\n"
+                "pathlib.Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
+                "sys.argv[1] + ':' + os.environ['EG_CI_ACCEPTED_BASE'])\n")
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            base = git("rev-parse", "HEAD")
+            with patch.object(adapter, "prepare_environment", return_value=Path(sys.executable)) as prepare:
+                for name in ("first", "second"):
+                    folder = outer / name
+                    folder.mkdir()
+                    report = folder / "junit.xml"
+                    self.assertEqual(adapter.run_suite(root, shared, "requirements.txt",
+                                                       "runner.py", name, report, base), 0)
+                    self.assertEqual(report.read_text(), name + ":" + base)
+                    self.assertEqual(git("status", "--porcelain", "--ignored"), "")
+                self.assertEqual(prepare.call_count, 2)
+                for call in prepare.call_args_list:
+                    self.assertNotIn("EG_CI_JUNIT_PATH", call.args[2])
+                    self.assertNotIn("PYTHONPATH", call.args[2])
+            self.assertEqual(list(shared.iterdir()), [])
+
+    def test_failed_install_is_not_reused(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            requirement = root / "requirements.txt"
+            requirement.write_text("pytest\n")
+            with patch.object(adapter.subprocess, "run",
+                              side_effect=subprocess.CalledProcessError(1, "venv")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    adapter.prepare_environment(root, requirement, {})
+            self.assertEqual(list(root.iterdir()), [requirement])
+
+
 class XcodeBatchExecutionTests(unittest.TestCase):
     @staticmethod
     def lane(lid, *classes, **overrides):

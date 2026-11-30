@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
@@ -206,7 +207,14 @@ def run_hosted(env, project, governance):
     flags = ["--expect-plan-sha256", digest, "--collect-junit"]
     for label in labels:
         flags.extend(["--runner-label", label])
-    rc, receipt = command_json(entry + ["accepted-run"] + common + flags, child)
+    # One disposable environment root for the selected execution, never a cross-run cache.
+    with tempfile.TemporaryDirectory(prefix="eg-dependencies-") as directory:
+        dependency_root = Path(directory).resolve()
+        if dependency_root.is_relative_to(project) or dependency_root.is_relative_to(governance):
+            raise HostedError("V2_HOST_DEPENDENCY_ROOT_INSIDE_CHECKOUT")
+        run_env = dict(child, EG_CI_DEPENDENCY_ROOT=str(dependency_root),
+                       EG_CI_ACCEPTED_BASE=identity["base"])
+        rc, receipt = command_json(entry + ["accepted-run"] + common + flags, run_env)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
         plan, receipt, labels, reviewed_catalog_sha256=reviewed)
     try:
