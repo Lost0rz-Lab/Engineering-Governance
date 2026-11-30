@@ -127,9 +127,10 @@ jobs:
           spec = importlib.util.spec_from_file_location("router", "../skills/ci-governance/scripts/ci-router.py")
           router = importlib.util.module_from_spec(spec)
           spec.loader.exec_module(router)
-          counts = router._junit_counts(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          counts, digest = router._junit_counts(Path(sys.argv[1]).read_text(encoding="utf-8"))
           assert counts["tests"] > 0 and counts["passed"] == counts["tests"]
           print("HOSTED_XCODE_JUNIT_COUNTS=" + json.dumps(counts, sort_keys=True))
+          print("HOSTED_XCODE_JUNIT_SHA256=" + digest)
           print("HOSTED_XCODE_PROBE_PASS / NOT_READY_AUTHORITY")
           PY
 
