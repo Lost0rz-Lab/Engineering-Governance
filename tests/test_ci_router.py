@@ -4724,6 +4724,85 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertIn("V2_CATALOG_REVIEW_INVENTORY_BLOCKED", invalid.stderr)
             self.assertFalse(outside.exists())
 
+            # Issue #190: a first module can be fully inventoried in its
+            # reviewed candidate catalog but absent from accepted-base routes.
+            # Capture the current fail-closed baseline before policy changes.
+            proposal = copy.deepcopy(accepted)
+            proposal["tests"].append({
+                "id": "nas-unit", "tier": "V3", "scope": "affected",
+                "paths": ["nas/**"], "runner": ["ubuntu-latest"],
+                "command": [sys.executable, "-c",
+                            "from pathlib import Path; Path(" + repr(str(outside)) + ").touch()"]})
+            (root / "nas").mkdir()
+            (root / "nas" / "engine.py").write_text("VALUE = 1\n")
+            (root / "nas" / "compose.yml").write_text("services: {}\n")
+            proposal["classification"] = {"BUILD_CONFIG": ["nas/compose.yml"]}
+            git("add", "nas/engine.py", "nas/compose.yml")
+            head, reviewed = commit(proposal)
+            proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["catalog_change_review"]["inventory_status"], "VALID")
+            self.assertFalse(plan["catalog_change_review"]["candidate_catalog_recipes_selected"])
+            self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
+            self.assertTrue(any(issue.get("path") == "nas/engine.py"
+                                for issue in plan["mapping_issues"]), plan)
+            self.assertEqual(plan["lane_specs"], [])
+            self.assertFalse(plan["execution_allowed"])
+            result = invoke("accepted-run", "--reviewed-catalog-sha256", reviewed,
+                            "--expect-plan-sha256", plan["plan_sha256"],
+                            "--runner-label", "ubuntu-latest", "--collect-junit")
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(outside.exists())
+            scope = plan["catalog_onboarding"]
+            self.assertEqual(scope["review_status"], "EVIDENCE_REQUIRED")
+            self.assertEqual([row["path"] for row in scope["scope"]["paths"]],
+                             ["nas/compose.yml", "nas/engine.py"])
+            self.assertEqual(scope["scope"]["paths"][0]["candidate_kind"], "BUILD_CONFIG")
+            # Changing the classification must not make a command-only lane
+            # or a lower test tier sufficient for the original path obligation.
+            tree = git("rev-parse", head + "^{tree}")
+            evidence = tree + ":123:1:456:" + scope["scope_sha256"]
+            for bad in ("invalid", "0"*40 + evidence[40:], evidence[:-64] + "0"*64):
+                proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed,
+                              "--reviewed-onboarding-evidence", bad)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            flags = ["--reviewed-catalog-sha256", reviewed, "--reviewed-onboarding-evidence", evidence]
+            proc = invoke("accepted-plan", *flags)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            reviewed_plan = json.loads(proc.stdout)
+            self.assertEqual(reviewed_plan["mapping_issues"], [])
+            self.assertEqual(reviewed_plan["selected_lane_ids"], ["unit"])
+            self.assertEqual(reviewed_plan["lane_specs"][0]["command"], accepted["tests"][0]["command"])
+            self.assertEqual(reviewed_plan["catalog_onboarding"]["review_status"], "ADMIN_REVIEW_DECLARED")
+            run_flags = ["--expect-plan-sha256", reviewed_plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit"]
+            run = invoke("accepted-run", *flags, *run_flags)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            receipt = json.loads(run.stdout)
+            self.assertFalse(outside.exists())
+            self.assertTrue(ci.validate_accepted_v2_receipt(reviewed_plan, receipt, ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed, reviewed_onboarding_evidence=evidence))
+            self.assertFalse(ci.validate_accepted_v2_receipt(reviewed_plan, receipt, ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed))
+            self.assertFalse(ci.validate_accepted_v2_receipt(reviewed_plan,
+                dict(receipt, catalog_onboarding={}), ["ubuntu-latest"],
+                reviewed_catalog_sha256=reviewed, reviewed_onboarding_evidence=evidence))
+            (root / "nas" / "engine.py").write_text("VALUE = 2\n")
+            git("commit", "-qam", "changed candidate")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(invoke("accepted-plan", *flags).returncode, 2)
+            self.assertFalse(outside.exists())
+            proposal["tests"][-1]["tier"] = "V1"
+            proposal["tests"][-1]["evidence_kind"] = "command"
+            head, reviewed = commit(proposal)
+            proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            denied_plan = json.loads(proc.stdout)
+            self.assertEqual(denied_plan["plan_status"], "BLOCKED_REVIEW")
+            self.assertNotIn("catalog_onboarding", denied_plan)
+            self.assertFalse(outside.exists())
+
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
         import hashlib
