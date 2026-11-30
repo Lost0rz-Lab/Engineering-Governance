@@ -1,6 +1,6 @@
 # Native V2 CI routing
 
-This is the current operational reference. Historical design decisions, migration probes, run receipts and RA-01–RA-11 cleanup evidence remain in the [previous immutable revision](https://github.com/Lost0rz-Lab/Engineering-Governance/blob/2b683c75397e02d6b642eaf06cbf848cd89dbaf0/skills/ci-governance/references/ci-routing.md). The last published plugin release is `v0.11.2`; this native V2 source is not yet a new release. Do not install legacy workflows from the current tree or migrate consumer pins until the new release is accepted.
+This is the current operational reference. Historical design decisions, migration probes, run receipts and RA-01–RA-11 cleanup evidence remain in the [previous immutable revision](https://github.com/Lost0rz-Lab/Engineering-Governance/blob/2b683c75397e02d6b642eaf06cbf848cd89dbaf0/skills/ci-governance/references/ci-routing.md). The native V2 source targets `v0.12.0`. A manifest version or source commit is not a published release: verify the matching GitHub Release, exact source SHA and artifact digest before installation or consumer migration. At candidate preparation the last published release was `v0.11.1`. Do not install legacy workflows from this tree.
 
 ## Adoption and trust boundary
 
