@@ -1141,9 +1141,10 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
         contracts = set(record["contract_domains"])
         flags = set(record["impact_flags"]) | {record["kind"]}
         direct = owners | contracts
-        consumers = {consumer for owner in contracts
-                     for consumer, patterns in domains[owner].get("contract_consumers", {}).items()
-                     if any(match(pattern, path) for pattern in patterns)}
+        contract_edges = {(owner, consumer) for owner in contracts
+                          for consumer, patterns in domains[owner].get("contract_consumers", {}).items()
+                          if any(match(pattern, path) for pattern in patterns)}
+        consumers = {consumer for _, consumer in contract_edges}
         impacted = direct | consumers
         # Preview-only defaults. A higher matched lane remains selected;
         # these minimums diagnose insufficient coverage rather than cap depth.
@@ -1212,9 +1213,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             if lane["scope"] == "integration" and len(members) > 1:
                 if not doc_candidate and members & impacted:
                     contract_edge = any(owner in members and consumer in members
-                                        and any(match(pattern, path) for pattern in patterns)
-                                        for owner in contracts
-                                        for consumer, patterns in domains[owner].get("contract_consumers", {}).items())
+                                        for owner, consumer in contract_edges)
                     integration_matches.setdefault(lid, []).append(
                         (path, members & impacted, contract_edge))
                 continue
@@ -1423,7 +1422,8 @@ def lightweight_test_candidates(config, classification, inventory):
         if adapter.startswith("swift-"):
             return stem.removesuffix("Tests") if stem.endswith("Tests") else stem.removesuffix("Test")
         return stem.removeprefix("test_") if stem.startswith("test_") else stem.removesuffix("_test")
-    available = sorted(set(inventory))
+    available_set = set(inventory)
+    available = sorted(available_set)
     if any(not safe_path(path) for path in available):
         raise RouteError("INVALID_CANDIDATE_INVENTORY")
     worktree_only = {record["path"] for record in classification["changes"]
@@ -1454,23 +1454,23 @@ def lightweight_test_candidates(config, classification, inventory):
                 or any(event["status"] == "unknown" for event in record.get("change_events", []))
                 or not path.lower().endswith(suffixes)):
             continue
+        other_sources = []
         if record["removed"] and kind == "TEST_ONLY":
             candidates, status = [], "DELETED_TEST_REVIEW"
         elif kind == "TEST_ONLY":
-            candidates = [path] if path in available and path not in removed_or_special and test_file(path) else []
+            candidates = [path] if path in available_set and path not in removed_or_special and test_file(path) else []
             status = ("CHANGED_TEST_CANDIDATE" if candidates else
                       "WORKTREE_ONLY_TEST_REVIEW" if path in worktree_only else
-                      "TEST_CONVENTION_UNVERIFIED" if path in available else "TEST_NOT_IN_COMMIT_INVENTORY")
+                      "TEST_CONVENTION_UNVERIFIED" if path in available_set else "TEST_NOT_IN_COMMIT_INVENTORY")
         else:
-            candidates = by_key.get(key(path), [])
-            other_sources = sorted(set(source_by_key.get(key(path), [])) - {path})
+            name_key = key(path)
+            candidates = by_key.get(name_key, [])
+            other_sources = sorted(set(source_by_key.get(name_key, [])) - {path})
             status = ("AMBIGUOUS_SOURCE_CANDIDATES" if candidates and other_sources else
                       "CONVENTION_CANDIDATE" if len(candidates) == 1 else
                       "AMBIGUOUS_TEST_CANDIDATES" if candidates else "TEST_MAPPING_REQUIRED")
         result.append({"path": path, "candidate_files": candidates, "status": status,
-                       "other_source_candidates": (sorted(set(source_by_key.get(key(path), [])) - {path})
-                                                   if kind == "IMPLEMENTATION" else []),
-                       "coverage_proven": False})
+                       "other_source_candidates": other_sources, "coverage_proven": False})
     return result
 
 
