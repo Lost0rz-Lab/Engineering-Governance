@@ -4052,7 +4052,7 @@ class V2HostedExecutionTests(unittest.TestCase):
         (project / ".github").mkdir()
         (project / "src").mkdir()
         cfg = AcceptedPlanTests.cfg(mode)
-        for lane in cfg["tests"][1:3]:
+        for lane in cfg["tests"][1:]:
             xml = '<testsuite tests="1"><testcase name="' + lane["id"] + '"/></testsuite>'
             lane["command"] = [sys.executable, "-c",
                 "import os; from pathlib import Path; "
@@ -4198,6 +4198,8 @@ class V2HostedExecutionTests(unittest.TestCase):
                 ("push","auto",{},["lint","unit","integration"]),
                 ("workflow_dispatch","ready",{"EG_COMPARISON_BASE":base},["lint","unit","integration"]),
                 ("workflow_dispatch","focused",{"EG_FOCUSED_TEST":"unit"},["lint","unit"]),
+                ("workflow_dispatch","milestone",{"EG_COMPARISON_BASE":base},["lint","unit","integration"]),
+                ("workflow_dispatch","release",{},["lint","unit","integration","full"]),
                 ("workflow_dispatch","none",{},[]),
             ):
                 proc = invoke(**dict(env, GITHUB_EVENT_NAME=event, EG_STAGE=stage, **extra))
