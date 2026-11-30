@@ -1057,6 +1057,27 @@ class LightweightFoundationTests(unittest.TestCase):
         self.assertEqual(item["other_source_candidates"], ["other/app.py"])
         self.assertFalse(item["coverage_proven"])
 
+    def test_single_operation_reuses_compiled_catalog_filters(self):
+        from unittest.mock import patch
+        cfg = self.cfg()
+        cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "affected",
+                         "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                         "command": ["true"]}]
+        classification = ci.classification_preview(cfg, ["src/app.py"], "a"*40, "b"*40, "digest",
+            change_events={"src/app.py": [{"status": "modified", "git_status": "M"}]})
+        with patch.object(ci, "preview_lane_filters", wraps=ci.preview_lane_filters) as compile_lane:
+            actual = ci.lightweight_plan_preview(cfg, classification, ["tests/test_app.py"])
+            self.assertEqual(compile_lane.call_count, 1)
+        self.assertEqual([row["id"] for row in actual["selected"]], ["unit"])
+        with patch.object(ci, "preview_lane_filters", wraps=ci.preview_lane_filters) as compile_lane:
+            actual = ci.accepted_v2_plan(cfg, classification, "refs/remotes/origin/main",
+                                         ".github/ci-capabilities-v2.json")
+            self.assertEqual(compile_lane.call_count, 1)
+        self.assertEqual(actual["selected_lane_ids"], ["unit"])
+        cfg["tests"][0]["paths"] = []
+        with self.assertRaises(ci.RouteError):
+            ci.lightweight_plan_preview(cfg, classification, [])
+
     def test_filter_exclusion_order_and_unknown_status(self):
         record = {"path": ".github/workflows/ci.yml", "statuses": ["modified"]}
         cfg = self.cfg()

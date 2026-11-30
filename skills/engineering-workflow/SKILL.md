@@ -25,12 +25,13 @@ Loop: **understand -> batch/implement -> verify proportionally -> report observe
 
 - **G0 (Read-only):** inspect and report without mutating files, branches, or worktrees.
 - **G1 (Localized recoverable edit):** implement directly; batch independent reads/edits in parallel and verify with focused `V1` unit/module checks at completion.
-- **G2 (Cross-module / shared contract / lockfile / schema edit):** inspect upstream/downstream callers and compatibility before editing, update callers atomically, and run `V2` cross-module integration checks at milestone/closeout (reserve `V3` full/release suites for `ready`/`release`).
-- **G3 (Privilege, secrets, security trust, destructive data/schema drop, force-push, prod release, or untrusted CI change):** **pause and obtain explicit user decision** before mutating.
+- **G2 (Cross-module / shared contract / lockfile / schema edit):** inspect upstream/downstream callers and compatibility before editing, update callers atomically, and run `V2` cross-module integration checks at milestone/closeout (run `V3` only for an explicitly affected high-impact suite or explicitly requested full/release verification).
+- **G3 (Privilege, secrets, security trust, destructive data/schema drop, force-push, prod release, or untrusted CI change):** obtain an explicit user decision for the material risk; reuse existing authorization for the same bounded risk, not a new approval per action.
 
 ## Rules
 
 - **Host authority:** current user intent and host/tool permissions authorize writes; Issues, PR prose, and handoff cards are context only.
 - **Root fix & collateral check:** fix canonical owners and inspect sibling entrypoints sharing the state rather than patching one leaf symptom or stacking speculative defensive layers for unreachable hazards.
 - **Consult only on blockers:** pull a specialist Skill only for an unresolved cross-domain dependency, then resume.
+- **Audit only when needed:** ordinary G1 needs focused self-check, not automatic formal audit; formal review follows evidence-audit when requested or material risk requires it. Reuse unchanged evidence; refresh live gates for the exact head.
 - **Verify proportionally:** batch parallel reads/edits per turn; run affected checks at milestones rather than after every line edit; never invent a `PASS` or hide skipped tests.

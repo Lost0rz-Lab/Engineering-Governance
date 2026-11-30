@@ -61,23 +61,18 @@
       "timeout_minutes": 5
     },
     {
-      "id": "governance-contracts",
-      "tier": "V3",
+      "id": "governance-router",
+      "tier": "V2",
       "scope": "affected",
       "paths": [
-        ".agents/**",
-        ".github/**",
-        ".gitignore",
-        "AGENTS.md",
-        "README.md",
-        "archive/**",
-        "examples/**",
-        "plugin.json",
-        "references/**",
-        "rules/**",
-        "scripts/**",
-        "skills/**",
-        "tests/**"
+        "skills/ci-governance/scripts/**",
+        "scripts/ci-macos-host-probe.py",
+        "scripts/ci-pytest-junit-probe.py",
+        "scripts/ci-pytest-strict.py",
+        "scripts/ci-python-junit.py",
+        "scripts/ci-unittest-junit.py",
+        "tests/test_ci_router.py",
+        ".github/ci-capabilities-v2.json"
       ],
       "requires": [
         "governance-static"
@@ -96,9 +91,97 @@
         "-B",
         "scripts/ci-unittest-junit.py",
         "--pattern",
-        "test_*.py"
+        "test_ci_router.py"
       ],
       "timeout_minutes": 15
+    },
+    {
+      "id": "governance-workflow",
+      "tier": "V2",
+      "scope": "affected",
+      "paths": [
+        ".github/**",
+        ".agents/**",
+        "AGENTS.md",
+        "README.md",
+        "plugin.json",
+        "references/**",
+        "rules/**",
+        "skills/**/*.md",
+        "skills/**/assets/**",
+        "skills/ci-governance/scripts/**",
+        "scripts/ci-runner-trust.py",
+        "scripts/ci-v2-self-check.py",
+        "scripts/ci-unittest-junit.py",
+        "tests/test_workflow_contracts.py",
+        "tests/routing_golden_cases.json"
+      ],
+      "requires": [
+        "governance-static"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "fork_safe": false,
+      "stages": [
+        "milestone",
+        "ready",
+        "release"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_workflow_contracts.py"
+      ],
+      "timeout_minutes": 15
+    },
+    {
+      "id": "governance-packaging",
+      "tier": "V1",
+      "scope": "affected",
+      "paths": [
+        "scripts/package-plugin.py",
+        "plugin.json",
+        ".agents/plugins/marketplace.json",
+        "scripts/ci-unittest-junit.py",
+        "tests/test_plugin_packaging.py"
+      ],
+      "requires": [
+        "governance-static"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "fork_safe": false,
+      "stages": [
+        "milestone",
+        "ready",
+        "release"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_plugin_packaging.py"
+      ],
+      "timeout_minutes": 15,
+      "include_rules": [
+        {
+          "paths": [
+            "skills/**",
+            "rules/**",
+            "references/**"
+          ],
+          "statuses": [
+            "added",
+            "deleted",
+            "type_changed"
+          ]
+        }
+      ]
     }
   ]
 }

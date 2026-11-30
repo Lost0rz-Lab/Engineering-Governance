@@ -146,24 +146,37 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(p["issue_role"], "OPTIONAL_PLANNING_AND_CROSS_CONTEXT_EVIDENCE")
         self.assertEqual(p["project_agents_control_selectors"], "IGNORED")
 
-    def test_formal_v2_self_catalog_static_and_full_contract_lanes(self):
-        catalog = ROOT / ".github/ci-capabilities-v2.json"
-        config = json.loads(catalog.read_text(encoding="utf-8"))
+    def test_formal_v2_self_catalog_routes_disjoint_suites_by_impact(self):
+        config = json.loads((ROOT / ".github/ci-capabilities-v2.json").read_text(encoding="utf-8"))
         ci.validate_preview_catalog(config)
-        self.assertEqual(config["contract"], "EG_CI_CAPABILITIES_V2")
-        self.assertEqual(config["mode"], "lightweight")
         lanes = {lane["id"]: lane for lane in config["tests"]}
-        self.assertEqual(set(lanes), {"governance-static", "governance-contracts"})
+        self.assertEqual(set(lanes), {"governance-static", "governance-router",
+                                      "governance-workflow", "governance-packaging"})
         self.assertEqual(lanes["governance-static"]["tier"], "V0")
-        self.assertEqual(lanes["governance-contracts"]["tier"], "V3")
-        self.assertEqual(lanes["governance-contracts"]["requires"], ["governance-static"])
-        self.assertEqual(lanes["governance-contracts"]["command"][-1], "test_*.py")
+        self.assertEqual({lane["command"][-1] for lane in lanes.values() if lane["tier"] != "V0"},
+                         {"test_ci_router.py", "test_workflow_contracts.py", "test_plugin_packaging.py"})
+        self.assertEqual({lane["command"][-1] for lane in lanes.values() if lane["tier"] != "V0"},
+                         {p.name for p in (ROOT / "tests").glob("test_*.py")})
         self.assertTrue(all(lane["runner"] == ["ubuntu-latest"] and not lane["fork_safe"]
                             for lane in lanes.values()))
-        result = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "scripts/ci-v2-self-check.py")],
-                                cwd=ROOT, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("V2_SELF_STATIC_CHECK_PASS", result.stdout)
+        for stage in ("milestone", "ready"):
+            for path, expected in (
+                ("tests/test_ci_router.py", {"governance-router"}),
+                ("tests/test_workflow_contracts.py", {"governance-workflow"}),
+                ("scripts/package-plugin.py", {"governance-packaging"}),
+                ("scripts/ci-runner-trust.py", {"governance-workflow"}),
+                ("scripts/ci-v2-self-check.py", {"governance-workflow"}),
+                ("skills/architecture/SKILL.md", {"governance-workflow"}),
+                ("skills/ci-governance/scripts/ci-router.py", {"governance-router", "governance-workflow"}),
+                ("scripts/ci-unittest-junit.py", {"governance-router", "governance-workflow", "governance-packaging"}),
+            ):
+                with self.subTest(stage=stage, path=path):
+                    classification = ci.classification_preview(config, [path], "a"*40, "b"*40, "digest",
+                        change_events={path: [{"status": "modified", "git_status": "M"}]})
+                    plan = ci.accepted_v2_plan(config, classification, "refs/remotes/origin/main",
+                                               ".github/ci-capabilities-v2.json", stage=stage)
+                    self.assertEqual(plan["mapping_issues"], [])
+                    self.assertEqual(set(plan["selected_lane_ids"]), expected | {"governance-static"})
 
     def test_portable_router_contract_is_discoverable(self):
         skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")

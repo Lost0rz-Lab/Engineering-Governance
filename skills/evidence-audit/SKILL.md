@@ -21,12 +21,13 @@ Issue formal `PASS`, `PASS_WITH_FOLLOWUPS`, or `STOP` verdicts strictly from dir
 
 ## Inline diff, review & severity calibration workflow
 
-1. **Bind identity, threat profile & independence:** state exact repo, base/head SHA or PR, active `THREAT_PROFILE` (`SERVICE_OR_UNTRUSTED_INPUT` default; `SANDBOXED_APP` when declared by project `AGENTS.md`), live host check state, and `AUDIT_INDEPENDENCE` (`SELF_CHECK | FRESH_CONTEXT | SEPARATE_AGENT | HUMAN`). Never count an implementation self-check as independent acceptance.
-2. **Collateral & root-vs-leaf check FIRST (before single-point findings):** inspect sibling entrypoints/screens sharing the state, whether only one leaf symptom was patched, upgrade/data-retention safety, and whether extra defensive layers create new bugs. Collateral regressions outrank isolated defects.
-3. **Real-path severity gate (`BLOCKING`/`P0`, `IMPORTANT`/`P1`, `MINOR`/`P2`):**
+1. **Scope proportionally:** routine G1 self-check is not a formal audit. Reuse still-applicable evidence; inspect only affected claims and refresh live gates for the exact head. Two-round convergence applies to requested deep review or material rework, not every edit.
+2. **Bind identity, threat profile & independence:** state exact repo, base/head SHA or PR, active `THREAT_PROFILE` (`SERVICE_OR_UNTRUSTED_INPUT` default; `SANDBOXED_APP` when declared by project `AGENTS.md`), live host check state, and `AUDIT_INDEPENDENCE` (`SELF_CHECK | FRESH_CONTEXT | SEPARATE_AGENT | HUMAN`). Never count an implementation self-check as independent acceptance.
+3. **Collateral & root-vs-leaf check FIRST (before single-point findings):** inspect sibling entrypoints/screens sharing the state, whether only one leaf symptom was patched, upgrade/data-retention safety, and whether extra defensive layers create new bugs. Collateral regressions outrank isolated defects.
+4. **Real-path severity gate (`BLOCKING`/`P0`, `IMPORTANT`/`P1`, `MINOR`/`P2`):**
    - `BLOCKING` (`P0`) and `IMPORTANT` (`P1`) findings **must** state all 3: **(a) reachable trigger path** under `THREAT_PROFILE`, **(b) observable user/caller impact**, and **(c) trigger condition/frequency**. Missing any 1 auto-downgrades to `MINOR` (`P2`, log 1-line reason; non-blocking); `>=3` independent low-probability conditions or sub-ms races without a real path become 1-line `BACKLOG_NOTE` (`NO_FIX`).
    - **Midline non-negotiables:** never downgrade reachable data/message loss, upgrade data/settings wipe, crash/hang, wrong-recipient/privacy leak, unconfirmed billing/delete, broken core flow, weakened `tests/**`, or unreviewed `.github/**` edits.
-4. **Emit evidence-backed verdict:** list concrete checks, scenarios, and surfaces actually audited (`"no issues found"` alone is invalid):
+5. **Emit evidence-backed verdict:** list concrete checks, scenarios, and surfaces actually audited (`"no issues found"` alone is invalid):
    - `BLOCKING` (`P0`), required `UNKNOWN`, or failing host gate -> `STOP`;
    - `IMPORTANT` (`P1`) -> `STOP` unless responsible owner explicitly defers;
    - `MINOR` (`P2`) only (or 2 consecutive review rounds surfacing only `MINOR`/`BACKLOG_NOTE`) -> `PASS_WITH_FOLLOWUPS`;
