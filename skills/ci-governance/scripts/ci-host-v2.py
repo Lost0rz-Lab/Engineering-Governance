@@ -224,8 +224,16 @@ def run_hosted(env, project, governance):
         common.extend(["--base", identity["base"]])
     if identity["source_trust"] == "fork":
         common.extend(["--source-trust", "fork"])
+    review_inert = {}
     if reviewed is not None:
         common.extend(["--reviewed-catalog-sha256", reviewed])
+        if identity["execution_profile"] == "PRIVATE_MAC" and identity["repository"] == VWL_REPO:
+            review_inert = router._verify_inert_gitlinks(project, {"base": identity["base"],
+                "head": identity["tested_merge"]}, list(VWL_INERT_PINS))
+            if review_inert != VWL_INERT_PINS:
+                raise HostedError("V2_HOST_VWL_INERT_GITLINK_PIN_MISMATCH")
+            for link in review_inert:
+                common.extend(["--allow-inert-gitlink", link])
     rc, plan = command_json(entry + ["accepted-plan"] + common, child)
     digest = plan.get("plan_sha256")
     if identity["source_trust"] == "fork":
@@ -267,7 +275,8 @@ def run_hosted(env, project, governance):
         if inert_pins != VWL_INERT_PINS:
             raise HostedError("V2_HOST_VWL_INERT_GITLINK_PIN_MISMATCH")
         for path in inert_pins:
-            flags.extend(["--allow-inert-gitlink", path])
+            if path not in review_inert:
+                flags.extend(["--allow-inert-gitlink", path])
     for label in labels:
         flags.extend(["--runner-label", label])
     # One disposable environment root for the selected execution, never a cross-run cache.

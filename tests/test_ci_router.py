@@ -4072,6 +4072,9 @@ class V2HostedExecutionTests(unittest.TestCase):
                    "adapter": "python-unittest", "tests": [
                        dict(cfg["tests"][1], id="unit", tier="V3", scope="affected",
                             paths=["src/**", ".github/**"], requires=[])]}
+        if catalog_change and vwl_gitlink:
+            cfg["tests"][0]["paths"].append(".gitmodules")
+            cfg["classification"] = {"DEPENDENCY": [".gitmodules"]}
         catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
         if vwl_gitlink:
@@ -4314,6 +4317,26 @@ class V2HostedExecutionTests(unittest.TestCase):
             ):
                 proc = invoke(**dict(main, **override))
                 self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+
+    def test_vwl_catalog_review_preserves_verified_inert_gitlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True,
+                                                private_mac=True, vwl_gitlink=True)
+            env = dict(GITHUB_REPOSITORY="Lost0rz-Lab/VideoWorkflowLab", GITHUB_REPOSITORY_ID="1456302039",
+                       EG_HEAD_REPO="Lost0rz-Lab/VideoWorkflowLab", EG_HEAD_REPO_ID="1456302039",
+                       EG_BASE_REPO="Lost0rz-Lab/VideoWorkflowLab", EG_V2_CATALOG_REVIEW=invoke.review)
+            denied = invoke(EG_V2_CATALOG_REVIEW=invoke.review)
+            self.assertNotEqual(denied.returncode, 0, denied.stderr + denied.stdout)
+            proc = invoke(**env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertTrue(result["receipt_consistent"])
+            self.assertEqual(result["command_receipt"]["host_declared_inert_gitlinks"],
+                             {"third_party/voxcpm": "cce58a5b59303c9bd63d12f23afe6a49a4a80c59"})
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+            (project / "third_party/voxcpm/unexpected").write_text("not inert")
+            denied = invoke(**env)
+            self.assertNotEqual(denied.returncode, 0, denied.stderr + denied.stdout)
 
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:
