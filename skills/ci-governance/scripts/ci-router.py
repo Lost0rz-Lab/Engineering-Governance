@@ -4056,7 +4056,7 @@ def run_accepted_v2_plan(args):
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
-            "candidate_commands_executed": False, "merge_authority": "NONE"}
+            "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
         result.pop("plan_sha256")
         result["plan_sha256"] = hashlib.sha256(json.dumps(
             result, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
@@ -4698,7 +4698,7 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                     "candidate_config_ref": plan["head"],
                     "candidate_config_sha256": reviewed_catalog_sha256,
                     "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
-                    "candidate_commands_executed": False, "merge_authority": "NONE"}
+                    "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
                 or receipt.get("catalog_change_review") != plan["catalog_change_review"]):
             return False
     elif reviewed_catalog_sha256 is not None or "catalog_change_review" in receipt:
