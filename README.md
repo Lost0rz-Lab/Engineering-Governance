@@ -21,7 +21,7 @@ Modular AI engineering **Skills, methods, and proportional verification**—stru
 ## Risk & Verification Layering
 
 - **Action risk (`G0`–`G3`):** `G0` read-only; `G1` localized recoverable fix; `G2` cross-module/contract edit (verify caller compatibility + `V2` integration); `G3` privilege, secrets, security trust, destructive data, or irreversible prod effects (pause for explicit owner confirmation).
-- **Test cadence (`V0`–`V3`):** native V2 separates explicit preview scopes (including focused and full) from accepted committed affected plans (milestone/ready). Stage, path, change status, Domain and declared prerequisites determine selection; full scope is explicit, not a fallback. `supersedes` is review evidence, not automatic execution pruning. Existing downstream V1 pins are unchanged until each project adopts V2.
+- **Test cadence (`V0`–`V3`):** native V2 separates explicit preview scopes (including focused and full) from accepted committed affected plans (milestone/ready). Stage, path, change status, Domain and declared prerequisites determine selection; full scope is explicit, not a fallback. `supersedes` is review evidence, not automatic execution pruning. The six production consumers (Merloom, VideoWorkflowLab, Gift, FloatTabs, RemoteOrbit and LibreTV) have adopted native V2. Existing immutable pins remain project-owned; standalone infrastructure and release checks are not additional V2 routers. See [the consumer inventory](examples/README.md).
 
 ## Standard Toggleable Plugin Installation
 

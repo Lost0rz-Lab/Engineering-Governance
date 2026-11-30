@@ -1,4 +1,4 @@
-# Engineering Governance 多 Agent 标准化安装与配置指南（v0.12.0 发布候选）
+# Engineering Governance 多 Agent 标准化安装与配置指南
 
 本指南沉淀 `Engineering Governance` 插件在不同 AI Agent 宿主与业务项目中的**标准化安装、挂载与新 Agent 快速接入流程**。所有 7 域路由边界（L0）、`SKILL.md` 速查路线（L1 <= 50 行）、23 条黄金路由用例及打包安全性均已由本仓自动化契约锁死；后续新补充 Agent 接入时，只需严格按本规范完成挂载并执行末尾“30 秒冒烟核验”，**无需重复运行多轮子 Agent 全量基准测试**。
 
@@ -115,14 +115,14 @@ agy plugin disable engineering-governance
    - 后端服务、Web API、多租户系统、CLI、CI 脚本 / 打包器：保留默认 `Audit threat profile: SERVICE_OR_UNTRUSTED_INPUT`；
    - iOS / macOS / 桌面沙箱客户端应用：显式声明 `Audit threat profile: SANDBOXED_APP`（开启客户端真事件边界、防“哥斯拉”理论攻击过度收紧与两轮复审收敛）。
 2. **可选：接入便携式增量 CI 路由**：
-   原生 V2 仅适用于已验收并发布的对应版本；正式新 Release 完成前不迁移业务仓。参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md)、[Catalog 示例](../skills/ci-governance/assets/examples/ci-capabilities.example.json) 与 [SHA 固定 caller](../skills/ci-governance/assets/examples/ci-caller.example.yml)。先审阅并提交正式 Catalog 到默认分支，再核验已提交的清单。示例命令必须替换为项目真实命令，不自动授权执行：
+   原生 V2 适用于已验收的对应源码或发布版本。业务仓 CI 使用经独立核验的完整不可变 Workflow SHA；插件版本与业务仓 CI pin 分别管理。参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md)、[Catalog 示例](../skills/ci-governance/assets/examples/ci-capabilities.example.json) 与 [SHA 固定 caller](../skills/ci-governance/assets/examples/ci-caller.example.yml)。先审阅并提交正式 Catalog 到默认分支，再核验已提交的清单。示例命令必须替换为项目真实命令，不自动授权执行：
 
 ```bash
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py discover --repo-root <PROJECT_ROOT>
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-v2-catalog --repo-root <PROJECT_ROOT>
 ```
 
-源码 manifest 的 v0.12.0 是发布候选版本，不代表已发布。准备候选时，远端最近正式 Release 为 v0.11.1，未找到 v0.11.2 Release。安装前必须核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得对旧版本使用 V2 指令。
+版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。v0.13.0 候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
 
 ---
 
@@ -152,7 +152,7 @@ python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts
 
 - **升级到新发布版本**：在源码仓拉取目标 Tag（以已核实的 Release 为准）后，直接复用同一 `--stage-dir <PLUGINS_PARENT_DIR>/engineering-governance` 执行 [package-plugin.py](../scripts/package-plugin.py)。脚本会校验证明身份的 `PREVIEW_SOURCE_SHA.txt` / `plugin.json` 并安全原地替换插件内容，同时保留用户在宿主 `config.json` 中的启停配置。
 - **临时停用**：使用宿主原生的插件开关（如 `agy plugin disable engineering-governance`）或移除 `plugins.json` 注册项即可即时卸载，不改动任何业务代码仓库。
-- **回滚**：在源码仓切回上一稳定 Tag（例如 `git -C <EG_REPO> checkout v0.10.3`），重新执行一次 `--stage-dir` 构建覆盖即可，详情规则另见 [README.md](../README.md) 与 [SKILL_ENGINEERING.md](SKILL_ENGINEERING.md)。
+- **回滚**：在源码仓切回上一稳定 Tag（例如在独立干净的源码工作区切换到已验证的 `v0.12.0`），重新执行一次 `--stage-dir` 构建覆盖即可，详情规则另见 [README.md](../README.md) 与 [SKILL_ENGINEERING.md](SKILL_ENGINEERING.md)。
 
 ## Historical organization migration (v0.11.2 source)
 
