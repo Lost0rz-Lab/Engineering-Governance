@@ -3,6 +3,12 @@ name: Engineering Governance V2 reusable CI
 # Explicit SHA-pinned caller. No project-specific governance implementation.
 on:
   workflow_call:
+    inputs:
+      hosted_runner:
+        description: Fixed GitHub-hosted execution platform
+        type: string
+        required: false
+        default: ubuntu-latest
 
 permissions:
   contents: read
@@ -10,12 +16,13 @@ permissions:
 jobs:
   execute:
     name: V2 accepted execution
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ${{ inputs.hosted_runner == 'macos-26' && 'macos-26' || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.hosted_runner == 'macos-26' && 120 || 30 }}
     steps:
       - name: Require exact V2 workflow pin and Ready context
         shell: bash
         env:
+          EG_HOSTED_RUNNER: ${{ inputs.hosted_runner }}
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
           EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
           EG_WORKFLOW_REF: ${{ job.workflow_ref }}
@@ -28,7 +35,12 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == pull_request && "$EG_PR_DRAFT" == false ]]
-          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          case "$EG_HOSTED_RUNNER" in
+            ubuntu-latest) [[ "$RUNNER_OS" == Linux ]] ;;
+            macos-26) [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] ;;
+            *) exit 2 ;;
+          esac
           [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
           [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
           [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
@@ -59,6 +71,7 @@ jobs:
       - name: Evaluate V2 plan; execute internal Ready only
         shell: bash
         env:
+          EG_HOSTED_RUNNER: ${{ inputs.hosted_runner }}
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
           EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
           EG_WORKFLOW_REF: ${{ job.workflow_ref }}
