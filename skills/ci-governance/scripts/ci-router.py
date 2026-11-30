@@ -392,10 +392,8 @@ def effective_stages(test):
     return ("milestone", "ready", "release") if test["tier"] in ("V1", "V2") else ("ready", "release")
 
 
-def validate(config):
-    if not isinstance(config, dict) or config.get("contract") != CONTRACT:
-        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
-    tests = config.get("tests")
+def _validate_lane_declarations(tests, docs, *, legacy=False):
+    """Shared lane safety, dependency and command checks, independent of catalog version."""
     if not isinstance(tests, list) or not 1 <= len(tests) <= 48:
         raise RouteError("INVALID_TEST_CATALOG")
     names = set()
@@ -408,7 +406,7 @@ def validate(config):
             raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
         names.add(name)
         by_id[name] = t
-        if t.get("tier") not in ("V1", "V2", "V3"):
+        if t.get("tier") not in (("V1", "V2", "V3") if legacy else ("V0", "V1", "V2", "V3")):
             raise RouteError("INVALID_TEST_TIER")
         if "stages" in t:
             stages_val = t.get("stages")
@@ -441,12 +439,13 @@ def validate(config):
             raise RouteError("INVALID_SETUP")
         for args in setup:
             arguments(args)
-        alternatives = t.get("import_only_alternatives", [])
-        if (not isinstance(alternatives, list) or
-                len(alternatives) > 12 or
-                any(not isinstance(name, str) for name in alternatives) or
-                len(set(alternatives)) != len(alternatives)):
-            raise RouteError("INVALID_IMPORT_ONLY_ALTERNATIVES")
+        if legacy:
+            alternatives = t.get("import_only_alternatives", [])
+            if (not isinstance(alternatives, list) or
+                    len(alternatives) > 12 or
+                    any(not isinstance(name, str) for name in alternatives) or
+                    len(set(alternatives)) != len(alternatives)):
+                raise RouteError("INVALID_IMPORT_ONLY_ALTERNATIVES")
         pats = t.get("paths")
         if not isinstance(pats, list) or not pats:
             raise RouteError("MISSING_PATHS")
@@ -462,18 +461,18 @@ def validate(config):
             raise RouteError("INVALID_EXCLUDE_PATHS")
         for pat in excludes:
             match(pat, "example.py")
-    docs = config.get("documentation_paths", [])
     if not isinstance(docs, list):
         raise RouteError("INVALID_DOCUMENTATION_PATHS")
     for pattern in docs:
         validate_doc_pattern(pattern)
-    # The import-only opt-in is trusted catalog data, never a PR-body claim.
-    for t in tests:
-        alternatives = t.get("import_only_alternatives", [])
-        if any(name not in by_id or name == t["id"] for name in alternatives):
-            raise RouteError("UNKNOWN_IMPORT_ONLY_ALTERNATIVE")
-        if alternatives and t["tier"] == "V1":
-            raise RouteError("IMPORT_ONLY_REQUIRES_BROAD_LANE")
+    # Legacy-only import substitution; never used by native V2.
+    if legacy:
+        for t in tests:
+            alternatives = t.get("import_only_alternatives", [])
+            if any(name not in by_id or name == t["id"] for name in alternatives):
+                raise RouteError("UNKNOWN_IMPORT_ONLY_ALTERNATIVE")
+            if alternatives and t["tier"] == "V1":
+                raise RouteError("IMPORT_ONLY_REQUIRES_BROAD_LANE")
     # A domain/integration test may declare its prerequisite test lanes.
     for t in tests:
         required = t.get("requires", [])
@@ -484,7 +483,9 @@ def validate(config):
             raise RouteError("INVALID_TEST_DEPENDENCIES")
         for name in required:
             if int(by_id[name]["tier"][1]) > int(t["tier"][1]):
-                raise RouteError("DEPENDENCY_TIER_ORDER")
+                # Preserve the established V2 diagnostic for the V0 boundary.
+                raise RouteError("V2_TIER_ORDER" if not legacy and t["tier"] == "V0"
+                                 and by_id[name]["tier"] == "V1" else "DEPENDENCY_TIER_ORDER")
     def visit(name, active, done):
         if name in active:
             raise RouteError("CYCLIC_TEST_DEPENDENCIES")
@@ -508,8 +509,9 @@ def validate(config):
                 or any(name not in by_id or name == t["id"] for name in sup)):
             raise RouteError("INVALID_SUPERSEDES")
         for name in sup:
-            if TIER_ORDER[t["tier"]] < TIER_ORDER[by_id[name]["tier"]]:
-                raise RouteError("INVALID_SUPERSEDES")
+            if int(t["tier"][1]) < int(by_id[name]["tier"][1]):
+                raise RouteError("V2_TIER_ORDER" if not legacy and t["tier"] == "V0"
+                                 and by_id[name]["tier"] == "V1" else "INVALID_SUPERSEDES")
     def visit_sup(name, active, sup_done):
         if name in active:
             raise RouteError("INVALID_SUPERSEDES")
@@ -524,6 +526,15 @@ def validate(config):
     for name in names:
         visit_sup(name, set(), sup_done)
 
+    return names
+
+
+def validate(config):
+    """Legacy catalog wrapper; native V2 does not call this entry."""
+    if not isinstance(config, dict) or config.get("contract") != CONTRACT:
+        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
+    names = _validate_lane_declarations(config.get("tests"), config.get("documentation_paths", []),
+                                        legacy=True)
     if type(config.get("fallback_satisfies_ready", False)) is not bool:
         raise RouteError("INVALID_FALLBACK_COVERAGE_POLICY")
     fallback = config.get("fallback_tests", [])
@@ -832,7 +843,7 @@ def validate_preview_catalog(config):
     tests = config.get("tests", [])
     if not isinstance(tests, list) or len(tests) > 48 or (mode == "domain" and not tests):
         raise RouteError("INVALID_V2_TEST_CATALOG")
-    compatible = []
+    declarations = []
     tiers = {}
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
@@ -856,21 +867,17 @@ def validate_preview_catalog(config):
                 or len(members) < 2 or lane["integration_trigger"] not in INTEGRATION_TRIGGERS):
             raise RouteError("INVALID_V2_INTEGRATION_TRIGGER")
         patterns = preview_lane_patterns(config, lane)
-        # Reuse V1's command/runner/dependency validation; V0 is checked separately.
-        compat = {k: v for k, v in lane.items() if k not in
-                  ("scope", "domains", "integration_trigger", "path_groups", "change_statuses",
-                   "include_rules", "exclude_rules")}
-        compat["paths"] = patterns
-        compat["tier"] = "V1" if tier == "V0" else tier
-        if scope == "full" and not compat.get("paths"):
-            compat["paths"] = ["**"]  # validation only; never selected or executed
-        compatible.append(compat)
+        # Normalize only the effective path declaration; native V0 remains V0.
+        declaration = {**lane, "paths": patterns}
+        if scope == "full" and not declaration.get("paths"):
+            declaration["paths"] = ["**"]  # validation only; never selected or executed
+        declarations.append(declaration)
         name = lane.get("id")
         if not isinstance(name, str) or not ID.fullmatch(name) or name in tiers:
             raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
         tiers[name] = int(tier[1])
-    if compatible:
-        validate({"contract": CONTRACT, "tests": compatible})
+    if declarations:
+        _validate_lane_declarations(declarations, [])
         full_ids = {lane["id"] for lane in tests if lane["scope"] == "full"}
         for lane in tests:
             if lane["scope"] != "full":
