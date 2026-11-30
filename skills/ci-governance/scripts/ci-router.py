@@ -3290,8 +3290,11 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     head = _resolve_commit_arg(args.repo_root, args.head or "HEAD")
     config_ref = (head if args.config_source == "head" else
                   _resolve_commit_arg(args.repo_root, args.config_ref) if args.config_ref else base)
+    # Reuse immutable tree bytes only within this committed inspection.
+    # Worktree inspection keeps its existing fresh-read behavior.
+    tree_reads = None if args.worktree else {}
     if coverage_audit:
-        config_paths, config_special = tracked_entries(args.repo_root, config_ref)
+        config_paths, config_special = tracked_entries(args.repo_root, config_ref, tree_reads=tree_reads)
         if args.config_path not in config_paths or args.config_path in config_special:
             raise RouteError("COVERAGE_AUDIT_REQUIRES_REGULAR_COMMITTED_CATALOG")
     config, digest = read_catalog(args.repo_root, config_ref, args.config_path, args.config_source)
@@ -3303,8 +3306,8 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     result = classification_preview(
         config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
-        removed_paths=removed_paths(args.repo_root, base, head, args.worktree, entries=entries),
-        executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree),
+        removed_paths=removed_paths(args.repo_root, base, head, args.worktree, entries=entries, tree_reads=tree_reads),
+        executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree, tree_reads=tree_reads),
         change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries), _filters=filters,
         import_only_paths=(python_import_only_paths(args.repo_root, base, head)
                            if not args.worktree and args.source_trust == "internal"
@@ -3314,7 +3317,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
     result["worktree_included"] = args.worktree
     if coverage_audit:
-        tracked, special = tracked_entries(args.repo_root, head)
+        tracked, special = tracked_entries(args.repo_root, head, tree_reads=tree_reads)
         audit = coverage_audit_preview(config, result, sorted(set(tracked) - set(special)),
                                        args.repo_root, head, nonregular_paths=special,
                                        stage=args.stage, source_trust=args.source_trust, _filters=filters)
@@ -3346,7 +3349,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
     if lightweight_plan or lightweight_targets:
         if args.preview_domain or args.preview_scope == "domain":
             raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
-        tracked, special = tracked_entries(args.repo_root, head)
+        tracked, special = tracked_entries(args.repo_root, head, tree_reads=tree_reads)
         inventory = sorted(set(tracked) - set(special))
         if lightweight_targets:
             return lightweight_target_preview(config, result, inventory, args.repo_root, head,

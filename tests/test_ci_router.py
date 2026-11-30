@@ -3259,9 +3259,16 @@ class AcceptedPlanTests(unittest.TestCase):
             self.assertEqual(plan, ci.accepted_v2_plan(cfg, classification,
                 "refs/remotes/origin/main", path))
             args.trusted_ref = ""
-            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read:
+            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read, \
+                    patch.object(ci, "git", wraps=ci.git) as git_calls:
                 preview = ci.run_classification_preview(args)
                 self.assertEqual(read.call_count, 1)
+                self.assertEqual(sum(call.args[1] == "ls-tree" for call in git_calls.call_args_list), 2)
+                audit = ci.run_classification_preview(args, coverage_audit=True)
+                self.assertEqual(read.call_count, 2)
+                self.assertEqual(sum(call.args[1] == "ls-tree" for call in git_calls.call_args_list), 4)
+                self.assertEqual(ci.run_classification_preview(args, coverage_audit=True), audit)
+                self.assertEqual(sum(call.args[1] == "ls-tree" for call in git_calls.call_args_list), 6)
             self.assertEqual(preview["changes"], classification["changes"])
             self.assertIn("src/old.py", removed)
             self.assertIn("src/delete.py", removed)
