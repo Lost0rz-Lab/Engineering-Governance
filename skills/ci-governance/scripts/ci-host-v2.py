@@ -77,9 +77,12 @@ def host_identity(env, project, governance, child):
 
 
 def governance_check(governance, pin, child):
-    if (git(governance, "rev-parse", "HEAD", env=child) != pin
-            or git(governance, "status", "--porcelain=v1", "--untracked-files=all",
-                   "--ignored", env=child)):
+    if (git(governance, "rev-parse", "--show-toplevel", env=child) != str(governance)
+            or git(governance, "rev-parse", "HEAD", env=child) != pin
+            or any(not entry.startswith("H ") for entry in
+                   git(governance, "ls-files", "-v", "-z", env=child).split("\0") if entry)
+            or git(governance, "-c", "core.fileMode=true", "status", "--porcelain=v1", "-z",
+                   "--untracked-files=all", "--ignored", "--ignore-submodules=none", env=child)):
         raise HostedError("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH")
 
 
