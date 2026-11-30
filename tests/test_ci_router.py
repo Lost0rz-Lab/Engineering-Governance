@@ -3373,6 +3373,72 @@ class V2CatalogCheckTests(unittest.TestCase):
             self.assertIn("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG", proc.stderr)
 
 
+class XcodeJUnitAdapterTests(unittest.TestCase):
+    def fixture(self):
+        spec = importlib.util.spec_from_file_location(
+            "eg_xcode_junit", SCRIPT.with_name("ci-xcode-junit.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        case = {"nodeType": "Test Case", "nodeIdentifier": "FooTests/testOne()", "result": "Passed"}
+        suite = {"nodeType": "Test Suite", "children": [case]}
+        bundle = {"nodeType": "Unit test bundle", "name": "AppTests", "children": [suite]}
+        tree = {"devices": [{}], "testPlanConfigurations": [{}],
+                "testNodes": [{"nodeType": "Test Plan", "children": [bundle]}]}
+        summary = {"devicesAndConfigurations": [{}], "result": "Passed", "passedTests": 1,
+                   "failedTests": 0, "skippedTests": 0, "expectedFailures": 0, "totalTestCount": 1}
+        return adapter, summary, tree, suite, case
+
+    def test_xcode_report_preserves_observed_case_and_outcome(self):
+        import xml.etree.ElementTree as ET
+        for result, key, tag in (("Passed", "passedTests", None),
+                                 ("Failed", "failedTests", "failure"),
+                                 ("Skipped", "skippedTests", "skipped"),
+                                 ("Expected Failure", "expectedFailures", "skipped")):
+            with self.subTest(result=result):
+                adapter, summary, tree, _, case = self.fixture()
+                summary["passedTests"] = 0
+                summary[key] = 1
+                summary["result"] = result
+                case["result"] = result
+                payload, passed = adapter.convert(summary, tree, ["AppTests/FooTests"])
+                xml = ET.fromstring(payload)
+                self.assertEqual(xml.get("tests"), "1")
+                self.assertEqual(passed, result == "Passed")
+                row = xml.find("testcase")
+                self.assertEqual(row.get("classname"), "AppTests/FooTests")
+                self.assertEqual(row.get("name"), "testOne")
+                self.assertEqual([child.tag for child in row], [tag] if tag else [])
+
+    def test_xcode_rejects_missing_duplicate_or_unreconciled_cases(self):
+        for kind in ("empty", "duplicate", "count", "unknown", "nested",
+                     "destination", "unexpected", "missing_class", "expected_count", "summary"):
+            with self.subTest(kind=kind):
+                adapter, summary, tree, suite, case = self.fixture()
+                selections = ["AppTests/FooTests"]
+                if kind == "empty":
+                    suite["children"] = []
+                elif kind == "duplicate":
+                    suite["children"].append(dict(case))
+                elif kind == "count":
+                    summary["totalTestCount"] = 2
+                elif kind == "unknown":
+                    case["result"] = "unknown"
+                elif kind == "nested":
+                    case["children"] = [{"nodeType": "Test Case Run", "result": "Failed"}]
+                elif kind == "destination":
+                    tree["devices"].append({})
+                elif kind == "unexpected":
+                    selections = ["AppTests/OtherTests"]
+                elif kind == "missing_class":
+                    selections.append("AppTests/OtherTests")
+                elif kind == "expected_count":
+                    summary["expectedFailures"] = 1
+                elif kind == "summary":
+                    summary["result"] = "Failed"
+                with self.assertRaises(ValueError):
+                    adapter.convert(summary, tree, selections)
+
+
 class V2HostedExecutionTests(unittest.TestCase):
     def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest"):
         project = root / "project"
