@@ -4499,9 +4499,64 @@ def run_accepted_v2(args):
     return result, 1 if stopped else 0
 
 
+def check_v2_catalog(args):
+    """Validate a committed V2 catalog against its own tracked inventory.
+
+    The inventory probe uses a synthetic modification of each tracked path.
+    It does not establish actual change selection, runtime or merge authority.
+    """
+    if (args.base or args.head or args.worktree or args.output or args.github_output
+            or args.trusted_ref or args.default_branch or args.focused or args.keep_going
+            or args.jobs != 1 or args.config_source != "base"
+            or args.source_trust != "internal" or args.stage != "ready"):
+        raise RouteError("V2_CATALOG_CHECK_REQUIRES_COMMITTED_READY_INVENTORY")
+    repo = args.repo_root
+    ref = _resolve_commit_arg(repo, args.config_ref or "HEAD")
+    tracked, special = tracked_entries(repo, ref)
+    if args.config_path not in tracked or args.config_path in special:
+        raise RouteError("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG")
+    config, digest = read_catalog(repo, ref, args.config_path, "base")
+    if config.get("contract") != PREVIEW_CONTRACT:
+        raise RouteError("V2_CATALOG_CHECK_REQUIRES_V2")
+    validate_preview_catalog(config)
+    executable = preview_executable_paths(repo, ref, ref, tracked)
+    classification = classification_preview(
+        config, tracked, ref, ref, digest, nonregular_paths=special,
+        executable_paths=executable,
+        change_events={path: [{"status": "modified", "git_status": "M"}] for path in tracked})
+    plan = _affected_plan_preview(config, classification, stage="ready", scope="affected")
+    unmapped = sorted(row["path"] for row in plan["path_impacts"]
+                      if not row["documentation_candidate"] and not row.get("matched_lanes"))
+    issues = list(plan["mapping_issues"])
+    filters = {lane["id"]: preview_lane_filters(config, lane) for lane in config["tests"]}
+    # Report unused path patterns separately. Future additions/deletions may
+    # deliberately reference a currently absent path; do not infer dead code.
+    unmatched = []
+    for lid, lane_filters in sorted(filters.items()):
+        for polarity in ("include", "exclude"):
+            for rule in lane_filters[polarity]:
+                for pattern in rule["patterns"]:
+                    if not any(match(pattern, path) for path in tracked):
+                        unmatched.append({"lane": lid, "polarity": polarity,
+                                          "rule": rule["rule"], "pattern": pattern})
+    blocked = bool(issues or unmapped or special)
+    result = {"contract": "EG_CI_CATALOG_CHECK_V2", "catalog_contract": PREVIEW_CONTRACT,
+              "mode": config["mode"], "config_ref": ref, "config_path": args.config_path,
+              "config_sha256": digest, "tracked_file_count": len(tracked),
+              "lane_count": len(config.get("tests", [])),
+              "inventory_probe": "SYNTHETIC_MODIFIED_PATHS",
+              "unmapped_tracked_paths": unmapped, "mapping_issues": issues,
+              "nonregular_tracked_paths": special,
+              "unmatched_patterns": unmatched,
+              "status": "REVIEW_REQUIRED" if blocked else "VALID",
+              "execution_allowed": False, "test_status": "NOT_RUN",
+              "merge_readiness": "UNVERIFIED"}
+    return result, 2 if blocked else 0
+
+
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan", "accepted-run"))
+    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan", "accepted-run", "check-v2-catalog"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -4560,6 +4615,8 @@ def main():
             result = run_accepted_v2_plan(args)
         elif args.mode == "accepted-run":
             result, exit_code = run_accepted_v2(args)
+        elif args.mode == "check-v2-catalog":
+            result, exit_code = check_v2_catalog(args)
         elif args.mode == "check-catalog":
             if args.config_ref:
                 resolved_ref = git(
