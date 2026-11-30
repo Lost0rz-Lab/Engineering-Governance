@@ -70,6 +70,7 @@ jobs:
           EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
           EG_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EG_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EG_V2_CATALOG_REVIEW: ${{ vars.EG_V2_CATALOG_REVIEW }}
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/eg-v2-execution-receipt.json"

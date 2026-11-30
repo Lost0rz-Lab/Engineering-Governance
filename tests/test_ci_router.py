@@ -4588,7 +4588,7 @@ class V2CatalogCheckTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode):
+    def fixture(self, root, mode, catalog_change=False):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -4618,7 +4618,13 @@ class V2HostedExecutionTests(unittest.TestCase):
                 "import os; from pathlib import Path; "
                 "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
                 "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]
-        (project / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
+        catalog_path = project / ".github/ci-capabilities-v2.json"
+        if catalog_change:
+            cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                   "adapter": "python-unittest", "tests": [
+                       dict(cfg["tests"][1], id="unit", tier="V3", scope="affected",
+                            paths=["src/**", ".github/**"], requires=[])]}
+        catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
         git(project, "add", "-A")
         git(project, "commit", "-qm", "accepted")
@@ -4627,6 +4633,11 @@ class V2HostedExecutionTests(unittest.TestCase):
         git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         git(project, "checkout", "-qb", "feature")
         (project / "src/worker.py").write_text("x=2\n")
+        if catalog_change:
+            proposed = json.loads(catalog_path.read_text())
+            proposed["tests"][0]["command"] = [sys.executable, "-c",
+                "from pathlib import Path; Path(" + repr(str(root / "proposed-ran")) + ").touch()"]
+            catalog_path.write_text(json.dumps(proposed))
         git(project, "commit", "-qam", "candidate")
         head = git(project, "rev-parse", "HEAD")
         git(project, "checkout", "-q", "main")
@@ -4641,11 +4652,13 @@ class V2HostedExecutionTests(unittest.TestCase):
                    EG_WORKFLOW_REPO="Lost0rz-Lab/Engineering-Governance",
                    EG_WORKFLOW_PATH=".github/workflows/ci-v2-reusable.yml",
                    EG_WORKFLOW_REF=workflow + "@" + pin, GITHUB_RUN_ID="123",
-                   GITHUB_RUN_ATTEMPT="1", GH_TOKEN="synthetic", GITHUB_OUTPUT="synthetic")
+                   GITHUB_RUN_ATTEMPT="1", GH_TOKEN="synthetic", GITHUB_OUTPUT="synthetic",
+                   EG_V2_CATALOG_REVIEW="")
         cmd = [sys.executable, "-I", "-B", str(control / "ci-host-v2.py"),
                "--project", str(project), "--governance", str(governance)]
         def invoke(**overrides):
             return subprocess.run(cmd, env=dict(env, **overrides), capture_output=True, text=True)
+        invoke.review = base + ":" + head + ":" + ci.hashlib.sha256(catalog_path.read_bytes()).hexdigest()
         return invoke, project, governance, git
 
     def test_hosted_v2_executes_accepted_recipes_in_both_modes(self):
@@ -4664,6 +4677,29 @@ class V2HostedExecutionTests(unittest.TestCase):
                                  "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
                 self.assertEqual(result["merge_readiness"], "UNVERIFIED")
                 self.assertFalse(result["independent_provenance_verified"])
+
+    def test_hosted_catalog_review_binds_base_head_and_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
+            base, head, digest = invoke.review.split(":")
+            for declaration in ("", "invalid", "0"*40 + ":" + head + ":" + digest,
+                                base + ":" + "0"*40 + ":" + digest,
+                                base + ":" + head + ":" + "0"*64):
+                with self.subTest(declaration=declaration):
+                    proc = invoke(EG_V2_CATALOG_REVIEW=declaration)
+                    self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                    self.assertFalse(proc.stdout)
+                    self.assertFalse((Path(d) / "proposed-ran").exists())
+            proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertTrue(result["receipt_consistent"])
+            self.assertEqual(result["catalog_review_source"], "REPOSITORY_VARIABLE_DECLARATION")
+            review = result["command_receipt"]["catalog_change_review"]
+            self.assertEqual(review["candidate_config_sha256"], digest)
+            self.assertFalse(review["candidate_catalog_recipes_selected"])
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+            self.assertEqual(result["merge_readiness"], "UNVERIFIED")
 
     def test_hosted_v2_refuses_untrusted_context_and_dirty_governance(self):
         with tempfile.TemporaryDirectory() as d:
