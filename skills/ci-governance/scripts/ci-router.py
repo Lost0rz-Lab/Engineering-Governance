@@ -796,7 +796,8 @@ def _compile_preview_catalog(config):
     allowed_lane = {"id", "tier", "scope", "domains", "paths", "runner", "command",
                     "setup", "cwd", "timeout_minutes", "fork_safe", "requires", "supersedes",
                     "stages", "exclude_paths", "include_docs", "integration_trigger",
-                    "path_groups", "change_statuses", "include_rules", "exclude_rules", "evidence_kind"}
+                    "path_groups", "change_statuses", "include_rules", "exclude_rules", "evidence_kind",
+                    "import_only_alternatives"}
     for lane in tests:
         if not isinstance(lane, dict) or set(lane) - allowed_lane:
             raise RouteError("INVALID_V2_TEST_ENTRY")
@@ -831,7 +832,22 @@ def _compile_preview_catalog(config):
     if declarations:
         _validate_lane_declarations(declarations, [])
         full_ids = {lane["id"] for lane in tests if lane["scope"] == "full"}
+        by_id = {lane["id"]: lane for lane in tests}
         for lane in tests:
+            if "import_only_alternatives" in lane:
+                alternatives = lane["import_only_alternatives"]
+                if (mode != "domain" or lane["tier"] != "V3" or not _is_command_only(lane)
+                        or lane["scope"] in ("full", "focused") or not lane.get("requires")
+                        or not isinstance(alternatives, list) or not 2 <= len(alternatives) <= 8
+                        or any(not isinstance(lid, str) or lid not in by_id for lid in alternatives)
+                        or len(set(alternatives)) != len(alternatives)):
+                    raise RouteError("INVALID_V2_IMPORT_ONLY_ALTERNATIVES")
+                targets = [by_id[lid] for lid in alternatives]
+                if (any(target["tier"] != "V2" or target["scope"] in ("full", "focused")
+                        or target["runner"] != lane["runner"] for target in targets)
+                        or all(_is_command_only(target) for target in targets)
+                        or not any(_is_command_only(target) for target in targets)):
+                    raise RouteError("INVALID_V2_IMPORT_ONLY_ALTERNATIVES")
             if lane["scope"] != "full":
                 if set(lane.get("requires", [])) & full_ids:
                     raise RouteError("V2_IMPLICIT_FULL_DEPENDENCY")
@@ -1006,7 +1022,8 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
 
 
 def classification_preview(config, changed, base, head, digest, *, nonregular_paths=(),
-                           removed_paths=(), executable_paths=(), change_events=None, _filters=None):
+                           removed_paths=(), executable_paths=(), change_events=None, _filters=None,
+                           import_only_paths=()):
     if _filters is None:
         _compile_preview_catalog(config)
     nonregular, removed, executable = set(nonregular_paths), set(removed_paths), set(executable_paths)
@@ -1021,7 +1038,9 @@ def classification_preview(config, changed, base, head, digest, *, nonregular_pa
     return {"contract": PREVIEW_REPORT, "catalog_contract": config["contract"],
             "mode": config["mode"],
             "base": base, "head": head, "config_sha256": digest,
-            "changes": records, "coverage": "PREVIEW_ONLY", "test_status": "NOT_RUN",
+            "changes": records, **({"import_only_paths": sorted(set(import_only_paths) & set(changed))}
+                                    if import_only_paths else {}),
+            "coverage": "PREVIEW_ONLY", "test_status": "NOT_RUN",
             "execution_allowed": False, "review_required": True,
             "full_suite_claim": False}
 
@@ -1061,7 +1080,8 @@ def _propagate_blocked_prerequisites(lanes, reasons, blocked):
 
 
 def _affected_plan_preview(config, classification, *, stage="ready", scope="affected",
-                           domain="", focused="", source_trust="internal", _filters=None):
+                           domain="", focused="", source_trust="internal", _filters=None,
+                           _allow_import_alternatives=True):
     """Shared read-only V2 routing; never returns a command, matrix or readiness PASS.
 
     Affected paths are matched individually. Consumers are one-hop contract
@@ -1231,6 +1251,39 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             if not any(lanes[lid]["scope"] == "full" for lid in reasons):
                 issue("NO_ELIGIBLE_FULL_LANE")
 
+    # Explicit accepted V3 command fanout alternatives are conditional routing,
+    # not supersedes pruning. Reuse the existing Git/AST proof; retain every
+    # independently selected test and every required prerequisite.
+    substitutions = {}
+    if (_allow_import_alternatives and scope == "affected" and stage in ("ready", "milestone")
+            and source_trust == "internal" and not classification.get("worktree_included")):
+        proven = set(classification.get("import_only_paths", []))
+        records = {row["path"]: row for row in classification["changes"]}
+        def depends_on(root, target):
+            pending = list(lanes[root].get("requires", []))
+            seen = set()
+            while pending:
+                dep = pending.pop()
+                if dep == target:
+                    return True
+                if dep not in seen:
+                    seen.add(dep)
+                    pending.extend(lanes[dep].get("requires", []))
+            return False
+        for lid in list(reasons):
+            alternatives = lanes[lid].get("import_only_alternatives", [])
+            paths = {why["path"] for why in reasons[lid] if "path" in why}
+            if (not alternatives or not paths or not paths <= proven
+                    or not set(alternatives) <= stage_eligible
+                    or any(not path.endswith(".py") or records[path]["statuses"] != ["modified"]
+                           or records[path]["removed"] or records[path]["nonregular"] for path in paths)
+                    or any(depends_on(other, lid) for other in reasons if other != lid)):
+                continue
+            del reasons[lid]
+            for target in alternatives:
+                add(target, "import_only_alternative", replaces=lid)
+            substitutions[lid] = {"paths": sorted(paths), "alternatives": alternatives}
+
     # Expand only declared prerequisites. A lane cannot survive an ineligible
     # prerequisite (including fork safety); no hidden stage or Full override.
     blocked = {}
@@ -1301,6 +1354,13 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                               domain=target or None, minimum_level=item["minimum_level"],
                               statuses=missing_statuses)
 
+    # Never waive a minimum path/Domain/status obligation in order to take
+    # the shortcut. Retry the original declaration once if any issue remains.
+    if substitutions and issues:
+        return _affected_plan_preview(config, classification, stage=stage, scope=scope,
+                                      domain=domain, focused=focused, source_trust=source_trust,
+                                      _filters=_filters, _allow_import_alternatives=False)
+
     ordered = []
     remaining = set(selected_ids)
     while remaining:
@@ -1313,6 +1373,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     matched_files = {lid: sorted({why["path"] for why in reasons[lid] if "path" in why})
                      for lid in ordered}
     result = dict(classification)
+    if substitutions:
+        result["import_only_substitutions"] = substitutions
     result.update(contract=DOMAIN_PLAN_PREVIEW if is_domain else LIGHTWEIGHT_PLAN_PREVIEW, scope=scope, stage=stage,
                   source_trust=source_trust, path_impacts=evidence, mapping_issues=issues,
                   selected=[{"id": lid, "tier": lanes[lid]["tier"], "scope": lanes[lid]["scope"],
@@ -1330,6 +1392,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                               else "DEFERRED" if deferred
                               else "FULL_SCOPE_NOT_REQUESTED" if lanes[lid]["scope"] == "full" and scope != "full"
                               else "LANE_STAGE_INELIGIBLE" if lid not in stage_eligible
+                              else "IMPORT_ONLY_ALTERNATIVE" if lid in substitutions
                               else "FILTER_REJECTED" if lid in filter_rejections
                                    and lid not in filter_matched_lanes
                               else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT"),
@@ -2468,6 +2531,8 @@ def coverage_audit_preview(config, classification, inventory, repo, head, *,
                              "REVIEW_REQUIRED" if counts["missing"] or counts["unresolved"] or plan["mapping_issues"] else
                              "NO_CHANGED_PATHS" if not path_rows else "DECLARATIONS_ONLY"),
             "mapping_issues": plan["mapping_issues"], "selected_lane_ids": list(selected),
+            **({"import_only_substitutions": plan["import_only_substitutions"]}
+               if plan.get("import_only_substitutions") else {}),
             "lane_evidence": [{"id": lid, "tier": lane["tier"], "scope": lane["scope"],
                                **({"evidence_kind": "command"} if declared[lid].get("evidence_kind") == "command" else {}),
                                "requires": lane["requires"], "matched_files": lane["matched_files"],
@@ -3235,7 +3300,10 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         nonregular_paths=nonregular_changes(args.repo_root, base, head, args.worktree),
         removed_paths=removed_paths(args.repo_root, base, head, args.worktree, entries=entries),
         executable_paths=preview_executable_paths(args.repo_root, base, head, changed, args.worktree),
-        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries), _filters=filters)
+        change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries), _filters=filters,
+        import_only_paths=(python_import_only_paths(args.repo_root, base, head)
+                           if not args.worktree and args.source_trust == "internal"
+                           and any(lane.get("import_only_alternatives") for lane in config["tests"]) else ()))
     result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
@@ -3581,6 +3649,8 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
               "source_trust": source_trust, "changed_paths": [r["path"] for r in classification["changes"]],
               "selected_lane_ids": selected, "retained_lane_ids": list(selected), "pruned_lane_ids": [],
               "mapping_issues": issues, "path_impacts": plan["path_impacts"],
+              **({"import_only_substitutions": plan["import_only_substitutions"]}
+                 if plan.get("import_only_substitutions") else {}),
               "plan_status": ("BLOCKED_REVIEW" if issues else
                               "READY_FOR_HOST_REVIEW" if lanes else "NO_SELECTED_LANES"),
               "lane_specs": [] if issues else lanes,
@@ -3661,7 +3731,10 @@ def run_accepted_v2_plan(args):
         nonregular_paths=nonregular_changes(repo, base, head),
         removed_paths=removed_paths(repo, base, head, entries=entries, tree_reads=tree_reads),
         executable_paths=preview_executable_paths(repo, base, head, changed, tree_reads=tree_reads),
-        change_events=preview_change_events(repo, base, head, changed, entries=entries), _filters=filters)
+        change_events=preview_change_events(repo, base, head, changed, entries=entries), _filters=filters,
+        import_only_paths=(python_import_only_paths(repo, base, head)
+                           if args.source_trust == "internal"
+                           and any(lane.get("import_only_alternatives") for lane in config["tests"]) else ()))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,

@@ -126,7 +126,7 @@ def main():
                 and not shared.resolve().is_relative_to(root)
                 and shared.stat().st_uid == os.getuid() and shared.stat().st_mode & 0o077 == 0,
                 "host-owned run dependency directory required")
-        return run_suite(root, shared, args.requirements, args.script, args.suite, report,
+        return run_suite(root, shared.resolve(strict=True), args.requirements, args.script, args.suite, report,
                          os.environ.get("EG_CI_ACCEPTED_BASE", ""))
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print("EG_PYTHON_ENV_FAILED: " + str(exc), file=sys.stderr)

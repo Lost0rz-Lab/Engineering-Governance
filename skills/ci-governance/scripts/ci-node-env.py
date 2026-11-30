@@ -22,6 +22,9 @@ def git(root, *args):
 
 
 def check_relocatable(root):
+    # Darwin temporary roots may be spelled /var/... or /private/var/....
+    # Compare canonical paths on both sides; keep absolute/escaping links rejected.
+    root = root.resolve(strict=True)
     # npm workspace links are usually relative. Absolute or escaping links
     # would make a copied lane depend on the mutable template or another tree.
     for directory, dirs, files in os.walk(root, followlinks=False):
@@ -108,7 +111,7 @@ def main():
             require(report.is_absolute() and report.name == "junit.xml" and report.parent.is_dir()
                     and not report.parent.is_symlink() and not report.parent.resolve().is_relative_to(root)
                     and not report.exists() and not report.is_symlink(), "fresh external report required")
-        return run_command(root, shared, command, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        return run_command(root, shared.resolve(strict=True), command, dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
     except (ValueError, OSError, subprocess.CalledProcessError, RuntimeError) as exc:
         print("EG_NODE_ENV_FAILED: " + str(exc), file=sys.stderr)
         return 2

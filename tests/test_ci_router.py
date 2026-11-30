@@ -3119,6 +3119,96 @@ class AcceptedPlanTests(unittest.TestCase):
             with self.assertRaisesRegex(ci.RouteError, "INVALID_V2_EVIDENCE_KIND"):
                 ci.validate_preview_catalog(cfg)
 
+    @staticmethod
+    def import_fanout_config():
+        cfg = AcceptedPlanTests.cfg("domain")
+        def lane(name, tier, paths, **extra):
+            return {"id":name, "tier":tier, "scope":"domain", "domains":["worker"],
+                    "paths":paths, "runner":["ubuntu-latest"], "command":["echo", name], **extra}
+        cfg["tests"].extend([
+            lane("collection", "V2", ["src/collection.py"], evidence_kind="command"),
+            lane("other-test", "V2", ["src/other.py"]),
+            lane("fanout", "V3", ["src/worker.py", "src/other.py"],
+                 evidence_kind="command", requires=["integration","other-test"],
+                 import_only_alternatives=["collection","integration"]),
+        ])
+        return cfg
+
+    def test_import_only_alternatives_are_conditional_and_keep_independent_routes(self):
+        cfg = self.import_fanout_config()
+        def plan(paths, proven, trust="internal", stage="ready", events=None):
+            events = events or {path:[{"status":"modified","git_status":"M"}] for path in paths}
+            cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "c"*64,
+                                            change_events=events, import_only_paths=proven)
+            return ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main",
+                                      ".github/ci-capabilities-v2.json", stage=stage, source_trust=trust)
+        p = plan(["src/worker.py"], ["src/worker.py"])
+        self.assertEqual(p["plan_status"], "READY_FOR_HOST_REVIEW")
+        self.assertEqual(set(p["selected_lane_ids"]), {"lint","unit","integration","collection"})
+        self.assertEqual(p["import_only_substitutions"]["fanout"]["paths"], ["src/worker.py"])
+        self.assertEqual(p["pruned_lane_ids"], [])
+        p = plan(["src/worker.py","src/other.py"], ["src/worker.py","src/other.py"])
+        self.assertIn("other-test", p["selected_lane_ids"])  # direct route preserved
+        for p in (plan(["src/worker.py"], []),
+                  plan(["src/worker.py","src/other.py"], ["src/worker.py"]),
+                  plan(["src/worker.py"], ["src/worker.py"], events={
+                      "src/worker.py":[{"status":"added","git_status":"A"}]})):
+            self.assertIn("fanout", p["selected_lane_ids"])
+            self.assertNotIn("import_only_substitutions", p)
+        self.assertNotIn("import_only_substitutions",
+                         plan(["src/worker.py"], ["src/worker.py"], "fork"))
+        self.assertNotIn("import_only_substitutions",
+                         plan(["src/worker.py"], ["src/worker.py"], stage="milestone"))
+        # A stricter existing policy must retain the original V3 obligation.
+        cfg["minimum_levels"] = [{"paths":["src/worker.py"],"minimum_level":{"ready":"V3"}}]
+        p = plan(["src/worker.py"], ["src/worker.py"])
+        self.assertIn("fanout", p["selected_lane_ids"])
+        self.assertNotIn("import_only_substitutions", p)
+        cfg.pop("minimum_levels")
+        # An independent root requiring fanout keeps it even for a proven import edit.
+        cfg["tests"].append({**cfg["tests"][-1], "id":"consumer", "requires":["fanout"]})
+        cfg["tests"][-1].pop("import_only_alternatives")
+        self.assertIn("fanout", plan(["src/worker.py"], ["src/worker.py"])["selected_lane_ids"])
+        cfg["tests"].pop()
+        cfg["tests"][-1]["import_only_alternatives"] = ["integration","other-test"]
+        with self.assertRaisesRegex(ci.RouteError, "INVALID_V2_IMPORT_ONLY_ALTERNATIVES"):
+            ci.validate_preview_catalog(cfg)
+
+    def test_committed_import_only_plan_uses_git_proof_not_worktree(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git","-C",d,*args],text=True).strip()
+            git("init","-q","-b","main")
+            git("config","user.name","test")
+            git("config","user.email","test@example.invalid")
+            (repo/".github").mkdir()
+            (repo/"src").mkdir()
+            (repo/".github/ci-capabilities-v2.json").write_text(json.dumps(self.import_fanout_config()))
+            source = repo/"src/worker.py"
+            source.write_text("from old.adapter import api\nvalue = api.load()\n")
+            git("add","-A")
+            git("commit","-qm","base")
+            base=git("rev-parse","HEAD")
+            git("update-ref","refs/remotes/origin/main",base)
+            git("symbolic-ref","refs/remotes/origin/HEAD","refs/remotes/origin/main")
+            source.write_text("from new.adapter import api\nvalue = api.load()\n")
+            git("commit","-qam","import")
+            head=git("rev-parse","HEAD")
+            def invoke():
+                result=subprocess.run([sys.executable,str(SCRIPT),"accepted-plan","--repo-root",d,
+                                       "--trusted-ref","auto","--head",head],capture_output=True,text=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                return json.loads(result.stdout)
+            self.assertIn("fanout",invoke()["import_only_substitutions"])
+            source.write_text("from new.adapter import api\nvalue = api.load(1)\n")
+            self.assertIn("fanout",invoke()["import_only_substitutions"])  # committed bytes
+            git("commit","-qam","behavior")
+            head=git("rev-parse","HEAD")
+            p=invoke()
+            self.assertIn("fanout",p["selected_lane_ids"])
+            self.assertNotIn("import_only_substitutions",p)
+
     def test_committed_v2_routes_read_name_status_once_and_preserve_evidence(self):
         from types import SimpleNamespace
         from unittest.mock import patch
