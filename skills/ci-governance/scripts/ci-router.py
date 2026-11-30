@@ -2108,7 +2108,7 @@ def _shell_target_recipe(relative, raw, config, selected, all_paths, root):
     matching = []
     for lane in config.get("tests", []):
         if (lane["id"] not in selected_ids or lane["scope"] not in ("focused", "module", "affected")
-                or lane["tier"] == "V0" or lane.get("cwd", ".") != root
+                or _is_command_only(lane) or lane.get("cwd", ".") != root
                 or lane.get("setup") or lane.get("requires")):
             continue
         for runner in interpreters:
@@ -2783,6 +2783,14 @@ def runtime_audit_preview(audit, evidence):
         if row["report_sha256"]:
             report_groups.setdefault(row["report_sha256"], []).append(row["id"])
     repeated_reports = [sorted(ids) for ids in report_groups.values() if len(ids) > 1]
+    all_reported = not repeated_reports and all(
+        row["status"] in ("NONEMPTY_PASS_REPORTED", "NONTEST_COMMAND") for row in rows)
+    execution_status = ("NO_SELECTED_LANES" if not rows else
+                        "REVIEW_REQUIRED" if not all_reported else
+                        "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS" if not command_lanes else
+                        "ALL_SELECTED_COMMAND_AND_TEST_EVIDENCE_REPORTED" if any(
+                            row["status"] == "NONEMPTY_PASS_REPORTED" for row in rows) else
+                        "ALL_SELECTED_NONTEST_COMMANDS_REPORTED")
     return {"contract": RUNTIME_AUDIT_PREVIEW, "base": audit["base"], "head": audit["head"],
             "config_sha256": audit["config_sha256"], "config_ref": audit["config_ref"],
             "audit_sha256": binding, "stage": audit["stage"], "source_trust": audit["source_trust"],
@@ -2791,9 +2799,7 @@ def runtime_audit_preview(audit, evidence):
             "routing_audit_status": audit["audit_status"], "routing_counts": audit["routing_counts"],
             "lane_reports": rows, "lane_status_counts": counts_by_status,
             "repeated_report_lane_groups": sorted(repeated_reports),
-            "reported_execution_status": ("NO_SELECTED_LANES" if not rows else
-                "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS" if not repeated_reports and all(
-                    row["status"] == "NONEMPTY_PASS_REPORTED" for row in rows) else "REVIEW_REQUIRED"),
+            "reported_execution_status": execution_status,
             "coverage": "PREVIEW_ONLY", "runtime_coverage": "UNVERIFIED",
             "test_validity": "UNVERIFIED", "test_status": "NOT_RUN",
             "execution_authority": "NONE", "execution_allowed": False,
@@ -2937,13 +2943,17 @@ def line_audit_preview(audit, evidence, repo, inventory, nonregular_paths=()):
     eligible = {row["id"] for row in runtime["lane_reports"]
                 if row["status"] == "NONEMPTY_PASS_REPORTED" and row["id"] not in repeated}
     initially_eligible = set(eligible)
-    # A reported pass cannot substitute for a missing or failed prerequisite.
+    # A successful explicit command can satisfy a prerequisite but cannot
+    # contribute test or line coverage. Propagate failures through both kinds.
+    successful = eligible | {row["id"] for row in runtime["lane_reports"]
+                             if row["status"] == "NONTEST_COMMAND"}
     while True:
-        blocked = {lane["id"] for lane in audit["lane_evidence"] if lane["id"] in eligible
-                   and not set(lane["requires"]) <= eligible}
+        blocked = {lane["id"] for lane in audit["lane_evidence"] if lane["id"] in successful
+                   and not set(lane["requires"]) <= successful}
         if not blocked:
             break
-        eligible -= blocked
+        successful -= blocked
+    eligible &= successful
     prerequisite_blocked = initially_eligible - eligible
     if not isinstance(evidence["lane_coverage"], list) or len(evidence["lane_coverage"]) > 48:
         raise RouteError("LINE_LANE_REPORTS_INVALID")
@@ -3088,7 +3098,8 @@ def redundancy_audit_preview(audit, evidence, repo, inventory, nonregular_paths=
                 blockers.append("NOT_BOTH_SELECTED")
         if audit["audit_status"] != "DECLARATIONS_ONLY":
             blockers.append("ROUTING_AUDIT_NOT_CLEAR")
-        if runtime["reported_execution_status"] != "ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS":
+        if runtime["reported_execution_status"] not in ("ALL_SELECTED_LANES_REPORT_NONEMPTY_PASS",
+                "ALL_SELECTED_COMMAND_AND_TEST_EVIDENCE_REPORTED"):
             blockers.append("SELECTED_RUNTIME_REPORTS_NOT_ALL_NONEMPTY_PASS")
         if lid not in eligible or sub not in eligible:
             blockers.append("PAIR_RUNTIME_REPORT_NOT_ELIGIBLE")

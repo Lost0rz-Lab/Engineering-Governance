@@ -2555,6 +2555,26 @@ class RuntimeAuditPreviewTests(unittest.TestCase):
         self.assertEqual(ci.runtime_audit_preview(audit, self.evidence(audit, []))[
             "reported_execution_status"], "NO_SELECTED_LANES")
 
+    def test_explicit_command_evidence_is_not_a_test_report(self):
+        a = self.audit(("build", "unit"))
+        a["lane_evidence"] = [{"id": "build", "evidence_kind": "command"}, {"id": "unit"}]
+        xml = '<testsuite><testcase name="unit"/></testsuite>'
+        for report, code, expected in ((None, 0, "NONTEST_COMMAND"),
+                                        (xml, 0, "UNEXPECTED_TEST_REPORT"),
+                                        (None, 7, "COMMAND_FAILED_REPORTED")):
+            with self.subTest(expected=expected):
+                p = ci.runtime_audit_preview(a, self.evidence(a, [
+                    self.lane("build", report, code), self.lane("unit", xml)]))
+                self.assertEqual(p["lane_reports"][0]["status"], expected)
+                self.assertIsNone(p["lane_reports"][0]["counts"])
+                self.assertEqual(p["reported_execution_status"],
+                    "ALL_SELECTED_COMMAND_AND_TEST_EVIDENCE_REPORTED" if code == 0 and report is None
+                    else "REVIEW_REQUIRED")
+        a = self.audit(("build",))
+        a["lane_evidence"] = [{"id": "build", "evidence_kind": "command"}]
+        p = ci.runtime_audit_preview(a, self.evidence(a, [self.lane("build", None)]))
+        self.assertEqual(p["reported_execution_status"], "ALL_SELECTED_NONTEST_COMMANDS_REPORTED")
+
     def test_invalid_junit_structures_and_duplicate_identities(self):
         for xml in (
             '<testsuite tests="2"><testcase name="a"/></testsuite>',
@@ -2753,6 +2773,31 @@ class LineAuditPreviewTests(unittest.TestCase):
                                                   for lane in lanes]
         p = audit(evidence)
         self.assertEqual(p["line_obligations"][0]["line_status"], "NO_ELIGIBLE_LINE_REPORT")
+
+    def test_command_prerequisite_is_eligible_but_never_line_coverage(self):
+        from unittest.mock import patch
+        a = RuntimeAuditPreviewTests.audit(("setup", "build", "unit"))
+        path = "src/worker.py"
+        a["path_audit"] = [{"path": path, "obligations": [
+            {"domain": "left", "status": "modified", "declared_lanes": ["build", "unit"]}]}]
+        a["lane_evidence"] = [{"id": "setup", "evidence_kind": "command", "requires": []},
+                              {"id": "build", "evidence_kind": "command", "requires": ["setup"]},
+                              {"id": "unit", "requires": ["build"]}]
+        source = {"path": path, "status": "CHANGED_HEAD_LINES", "source_sha256": "d"*64,
+                  "source_line_count": 1, "changed_head_lines": [1]}
+        xml = '<testsuite><testcase name="unit"/></testsuite>'
+        for rc in (0, 7):
+            lanes = [RuntimeAuditPreviewTests.lane("setup", None, rc),
+                     RuntimeAuditPreviewTests.lane("build", None),
+                     RuntimeAuditPreviewTests.lane("unit", xml)]
+            evidence = {"contract": ci.LINE_EVIDENCE_INPUT,
+                        "runtime_evidence": RuntimeAuditPreviewTests.evidence(a, lanes),
+                        "lane_coverage": [{"id": lid, "files": [{"path": path,
+                            "source_sha256": "d"*64, "lines": [[1, 1]]}]} for lid in ("build", "unit")]}
+            with patch.object(ci, "_line_inventory", return_value=("a"*40, [source])):
+                p = ci.line_audit_preview(a, evidence, Path("."), [path])
+            self.assertEqual(p["line_obligations"][0]["usable_report_lane_ids"], ["unit"] if rc == 0 else [])
+            self.assertEqual(p["prerequisite_blocked_lane_ids"], [] if rc == 0 else ["unit"])
 
     def test_line_report_schema_rejects_stale_or_ambiguous_entries(self):
         from unittest.mock import patch
