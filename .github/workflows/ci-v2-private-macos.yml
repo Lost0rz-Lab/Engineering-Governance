@@ -1,8 +1,18 @@
 name: Engineering Governance V2 private macOS CI
 
-# First private consumer only. External CI-Trusted group access must be verified before adoption.
+# First-party private consumers. Verify external CI-Trusted group access before adoption.
 on:
   workflow_call:
+    inputs:
+      stage:
+        type: string
+        default: auto
+      focused_test:
+        type: string
+        default: ''
+      comparison_base:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -12,47 +22,55 @@ jobs:
     name: V2 accepted execution
     # Server-side guard before a persistent runner is allocated.
     if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.draft == false &&
-      github.repository == 'Lost0rz-Lab/LibreTV' &&
-      github.repository_id == '1187867245' &&
       github.event.repository.private == true &&
-      github.event.pull_request.head.repo.id == github.event.repository.id &&
-      github.event.pull_request.base.repo.id == github.event.repository.id &&
-      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      ((github.repository == 'Lost0rz-Lab/LibreTV' && github.repository_id == '1187867245') ||
+       (github.repository == 'Lost0rz-Lab/Merloom' && github.repository_id == '1252486184')) &&
       github.actor_id == '123608299' &&
       github.actor == 'Lost0rz' &&
-      github.triggering_actor == 'Lost0rz'
+      github.triggering_actor == 'Lost0rz' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.draft == false &&
+        github.event.pull_request.head.repo.id == github.event.repository.id &&
+        github.event.pull_request.base.repo.id == github.event.repository.id &&
+        github.event.pull_request.base.ref == github.event.repository.default_branch) ||
+       (github.repository == 'Lost0rz-Lab/Merloom' &&
+        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on:
       group: CI-Trusted
       labels: [self-hosted, macOS, ARM64, macmini-shared]
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.repository == 'Lost0rz-Lab/Merloom' && 180 || 60 }}
     steps:
-      - name: Require exact V2 workflow pin and Ready context
+      - name: Require exact V2 workflow pin and accepted context
         shell: bash
         env:
           EG_REPO_PRIVATE: ${{ github.event.repository.private }}
-          EG_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          EG_HEAD_REPO_ID: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id || github.repository_id }}
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
           EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
           EG_WORKFLOW_REF: ${{ job.workflow_ref }}
           EG_ROUTER_SHA: ${{ job.workflow_sha }}
-          EG_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EG_HEAD_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           EG_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           EG_BASE_REF: ${{ github.event.pull_request.base.ref }}
           EG_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_EVENT_NAME" == pull_request && "$EG_PR_DRAFT" == false ]]
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            [[ "$EG_PR_DRAFT" == false && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
+          else
+            [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]]
+            [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+          fi
           [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
           [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
-          [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ]]
+          [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ) ||
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REPOSITORY_ID" == 1252486184 ) ]]
           [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]
           [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
           [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]]
-          [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
-          [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
+          [[ -n "$EG_DEFAULT_BRANCH" ]]
           [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
           [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-private-macos.yml ]]
           [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
@@ -64,7 +82,13 @@ jobs:
           node-version: '22'
           package-manager-cache: false
 
-      - name: Checkout tested merge tree
+      - name: Set up Python 3.12 for Merloom native SQLite coverage
+        if: github.repository == 'Lost0rz-Lab/Merloom'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Checkout exact tested tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
@@ -88,12 +112,12 @@ jobs:
         shell: bash
         env:
           EG_REPO_PRIVATE: ${{ github.event.repository.private }}
-          EG_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          EG_HEAD_REPO_ID: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id || github.repository_id }}
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
           EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
           EG_WORKFLOW_REF: ${{ job.workflow_ref }}
           EG_ROUTER_SHA: ${{ job.workflow_sha }}
-          EG_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EG_HEAD_REPO: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
           EG_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
           EG_BASE_REF: ${{ github.event.pull_request.base.ref }}
           EG_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -101,11 +125,18 @@ jobs:
           EG_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EG_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EG_V2_CATALOG_REVIEW: ${{ vars.EG_V2_CATALOG_REVIEW }}
+          EG_EVENT_BEFORE: ${{ github.event.before }}
+          EG_STAGE: ${{ inputs.stage }}
+          EG_FOCUSED_TEST: ${{ inputs.focused_test }}
+          EG_COMPARISON_BASE: ${{ inputs.comparison_base }}
         run: |
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP"
           python_bin=python3
           if command -v python3.12 >/dev/null 2>&1; then python_bin=python3.12; fi
+          if [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom ]]; then
+            "$python_bin" -I -c 'import sqlite3, sys; assert sys.version_info[:2] == (3, 12) and hasattr(sqlite3.Connection, "autocommit")'
+          fi
           receipt="$RUNNER_TEMP/eg-v2-private-mac-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
           [[ ! -e "$receipt" && ! -L "$receipt" ]]
           token="$("$python_bin" -I -c 'import secrets; print(secrets.token_hex(32))')"

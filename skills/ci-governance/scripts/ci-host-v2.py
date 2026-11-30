@@ -15,7 +15,8 @@ import tempfile
 REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
 PRIVATE_WORKFLOW = ".github/workflows/ci-v2-private-macos.yml"
-PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV"}
+PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV", "1252486184": "Lost0rz-Lab/Merloom"}
+MAIN_EXECUTION_REPO = "Lost0rz-Lab/Merloom"
 PRIVATE_LABELS = ["self-hosted", "macOS", "ARM64", "macmini-shared"]
 CATALOG = ".github/ci-capabilities-v2.json"
 HOSTED_RUNNERS = {"ubuntu-latest": ("Linux", None), "macos-26": ("macOS", "ARM64")}
@@ -72,20 +73,13 @@ def host_identity(env, project, governance, child):
     private_mac = workflow_path == PRIVATE_WORKFLOW
     labels = private_runner_labels(env) if private_mac else hosted_runner_labels(env)
     workflow = PRIVATE_WORKFLOW if private_mac else WORKFLOW
-    if (env.get("GITHUB_EVENT_NAME") != "pull_request"
-            or env.get("EG_PR_DRAFT") != "false"):
-        raise HostedError("V2_HOST_REQUIRES_HOSTED_READY_PR")
+    event = env.get("GITHUB_EVENT_NAME")
     repo = env.get("GITHUB_REPOSITORY", "")
     branch = env.get("EG_DEFAULT_BRANCH", "")
-    head_repo = env.get("EG_HEAD_REPO", "")
+    tested, pin = env.get("GITHUB_SHA", ""), env.get("EG_ROUTER_SHA", "")
+    accepted_main = event in ("push", "workflow_dispatch")
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo)
-            or env.get("EG_BASE_REPO") != repo
-            or not branch or env.get("EG_BASE_REF") != branch):
-        raise HostedError("V2_HOST_REPOSITORY_OR_BRANCH_MISMATCH")
-    base, head, tested, pin = (env.get(k, "") for k in
-        ("EG_BASE_SHA", "EG_HEAD_SHA", "GITHUB_SHA", "EG_ROUTER_SHA"))
-    if not all(SHA.fullmatch(v) for v in (base, head, tested, pin)):
+            or not branch or not all(SHA.fullmatch(v) for v in (tested, pin))):
         raise HostedError("V2_HOST_INVALID_COMMIT_IDENTITY")
     if (env.get("EG_WORKFLOW_REPO") != REPOSITORY
             or workflow_path != workflow
@@ -96,17 +90,61 @@ def host_identity(env, project, governance, child):
         raise HostedError("V2_HOST_INVALID_RUN_IDENTITY")
     ref = "refs/remotes/origin/" + branch
     git(project, "check-ref-format", ref, env=child)
-    if (git(project, "rev-parse", "HEAD", env=child) != tested
-            or git(project, "rev-list", "--parents", "-n", "1", tested, env=child).split() != [tested, base, head]
-            or git(project, "rev-parse", "--verify", ref + "^{commit}", env=child) != base):
+    if git(project, "rev-parse", "HEAD", env=child) != tested:
         raise HostedError("V2_HOST_TESTED_COMMIT_MISMATCH")
+    accepted = git(project, "rev-parse", "--verify", ref + "^{commit}", env=child)
+    requested = env.get("EG_STAGE", "auto")
+    focused = env.get("EG_FOCUSED_TEST", "")
+    comparison = env.get("EG_COMPARISON_BASE", "")
+    if accepted_main:
+        # Only the private Merloom consumer uses main/manual entrypoints.
+        # A branch, tag, stale main run or fork may not become accepted main.
+        if (not private_mac or repo != MAIN_EXECUTION_REPO
+                or env.get("GITHUB_REF") != "refs/heads/" + branch or accepted != tested):
+            raise HostedError("V2_HOST_ACCEPTED_MAIN_CONTEXT_DENIED")
+        head_repo, head = repo, tested
+        if event == "push":
+            if requested != "auto" or focused or comparison:
+                raise HostedError("V2_HOST_PUSH_REJECTS_MANUAL_INPUTS")
+            stage, base = "milestone", env.get("EG_EVENT_BEFORE", "")
+        else:
+            stage, base = requested, comparison
+            if stage not in ("none", "focused", "milestone", "ready", "release"):
+                raise HostedError("V2_HOST_INVALID_MANUAL_STAGE")
+        if (stage == "focused") != bool(focused):
+            raise HostedError("V2_HOST_INVALID_FOCUSED_TARGET")
+        if stage in ("ready", "milestone"):
+            if not SHA.fullmatch(base) or base == "0"*40:
+                raise HostedError("V2_HOST_INVALID_COMPARISON_BASE")
+            if git(project, "merge-base", "--all", base, tested, env=child) != base:
+                raise HostedError("V2_HOST_COMPARISON_NOT_ANCESTOR")
+        else:
+            if base:
+                raise HostedError("V2_HOST_EXPLICIT_SCOPE_REJECTS_COMPARISON")
+            base = tested
+    else:
+        if (event != "pull_request" or env.get("EG_PR_DRAFT") != "false"
+                or requested != "auto" or focused or comparison):
+            raise HostedError("V2_HOST_REQUIRES_HOSTED_READY_PR")
+        head_repo = env.get("EG_HEAD_REPO", "")
+        base, head = env.get("EG_BASE_SHA", ""), env.get("EG_HEAD_SHA", "")
+        stage = "ready"
+        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo)
+                or env.get("EG_BASE_REPO") != repo or env.get("EG_BASE_REF") != branch
+                or not all(SHA.fullmatch(v) for v in (base, head))):
+            raise HostedError("V2_HOST_REPOSITORY_OR_BRANCH_MISMATCH")
+        if (accepted != base or git(project, "rev-list", "--parents", "-n", "1", tested,
+                                   env=child).split() != [tested, base, head]):
+            raise HostedError("V2_HOST_TESTED_COMMIT_MISMATCH")
     governance_check(governance, pin, child)
     return {"repository": repo, "head_repository": head_repo,
             "source_trust": "internal" if head_repo == repo else "fork",
             "default_branch": branch, "base": base, "pr_head": head,
             "tested_merge": tested, "governance_sha": pin, "run_id": run_id,
             "run_attempt": attempt, "runner_labels": labels, "catalog_path": CATALOG,
-            "execution_profile": "PRIVATE_MAC" if private_mac else "HOSTED"}
+            "execution_profile": "PRIVATE_MAC" if private_mac else "HOSTED",
+            "event": event, "accepted_main": accepted_main, "config_ref": accepted,
+            "stage": stage, "focused_test": focused}
 
 
 def governance_check(governance, pin, child):
@@ -157,7 +195,8 @@ def run_hosted(env, project, governance):
     child = isolated_environment(env)
     identity = host_identity(env, project, governance, child)
     labels = identity["runner_labels"]
-    reviewed = reviewed_catalog_digest(env, identity) if identity["source_trust"] == "internal" else None
+    reviewed = (reviewed_catalog_digest(env, identity)
+                if identity["source_trust"] == "internal" and not identity["accepted_main"] else None)
     path = governance / "skills/ci-governance/scripts/ci-router.py"
     if not path.is_file() or path.is_symlink():
         raise HostedError("V2_HOST_ROUTER_UNAVAILABLE")
@@ -166,8 +205,16 @@ def run_hosted(env, project, governance):
     spec.loader.exec_module(router)
     entry = [sys.executable, "-I", "-B", str(path)]
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
-              "--default-branch", identity["default_branch"], "--base", identity["base"],
-              "--head", identity["tested_merge"], "--stage", "ready", "--config-path", CATALOG]
+              "--default-branch", identity["default_branch"],
+              "--head", identity["tested_merge"], "--stage", identity["stage"], "--config-path", CATALOG]
+    if identity["accepted_main"]:
+        common.append("--accepted-main")
+        if identity["stage"] in ("ready", "milestone"):
+            common.extend(["--base", identity["base"]])
+        if identity["stage"] == "focused":
+            common.extend(["--focused-test", identity["focused_test"]])
+    else:
+        common.extend(["--base", identity["base"]])
     if identity["source_trust"] == "fork":
         common.extend(["--source-trust", "fork"])
     if reviewed is not None:
@@ -194,10 +241,12 @@ def run_hosted(env, project, governance):
                 "review_required": True, "sandbox_provided": False}, 3
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
             or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
-            or plan.get("config_ref") != identity["base"] or plan.get("config_path") != CATALOG
+            or plan.get("config_ref") != identity["config_ref"] or plan.get("config_path") != CATALOG
             or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
             or plan.get("source_trust") != "internal"
-            or plan.get("stage") != "ready" or plan.get("mapping_issues") != []
+            or plan.get("stage") != identity["stage"] or plan.get("mapping_issues") != []
+            or bool(plan.get("accepted_main")) != identity["accepted_main"]
+            or plan.get("focused_test", "") != identity["focused_test"]
             or not router.accepted_plan_digest_valid(plan)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or not isinstance(plan.get("lane_specs"), list)
@@ -213,7 +262,7 @@ def run_hosted(env, project, governance):
         if dependency_root.is_relative_to(project) or dependency_root.is_relative_to(governance):
             raise HostedError("V2_HOST_DEPENDENCY_ROOT_INSIDE_CHECKOUT")
         run_env = dict(child, EG_CI_DEPENDENCY_ROOT=str(dependency_root),
-                       EG_CI_ACCEPTED_BASE=identity["base"])
+                       EG_CI_ACCEPTED_BASE=identity["config_ref"])
         rc, receipt = command_json(entry + ["accepted-run"] + common + flags, run_env)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
         plan, receipt, labels, reviewed_catalog_sha256=reviewed)

@@ -1081,7 +1081,7 @@ def _propagate_blocked_prerequisites(lanes, reasons, blocked):
 
 def _affected_plan_preview(config, classification, *, stage="ready", scope="affected",
                            domain="", focused="", source_trust="internal", _filters=None,
-                           _allow_import_alternatives=True):
+                           _allow_import_alternatives=True, _accepted_explicit=False):
     """Shared read-only V2 routing; never returns a command, matrix or readiness PASS.
 
     Affected paths are matched individually. Consumers are one-hop contract
@@ -1094,14 +1094,16 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     is_domain = config["mode"] == "domain"
     if not is_domain and scope == "domain":
         raise RouteError("DOMAIN_SCOPE_REQUIRES_DOMAIN_MODE")
-    if (stage not in ("draft", "none", *VALID_LANE_STAGES)
+    explicit_focus = _accepted_explicit and stage == "focused" and scope == "focused"
+    explicit_release = _accepted_explicit and stage == "release" and scope == "full"
+    if ((stage not in ("draft", "none", *VALID_LANE_STAGES) and not explicit_focus)
             or scope not in DOMAIN_PREVIEW_SCOPES or source_trust not in ("internal", "fork")):
         raise RouteError("INVALID_DOMAIN_PREVIEW_REQUEST")
     domains = {item["id"]: item for item in config.get("domains", [])}
     lanes = {item["id"]: item for item in config.get("tests", [])}
     lane_filters = _filters
     stage_eligible = {lid for lid, lane in lanes.items()
-                      if stage in _domain_preview_stages(lane)}
+                      if explicit_focus or stage in _domain_preview_stages(lane)}
     if (scope == "domain" and domain not in domains
             or scope != "domain" and domain
             or scope == "focused" and focused not in lanes
@@ -1248,7 +1250,10 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             for lid, lane in lanes.items():
                 if lid in stage_eligible:
                     add(lid, "explicit_full")
-            if not any(lanes[lid]["scope"] == "full" for lid in reasons):
+            if explicit_release:
+                if not reasons:
+                    issue("NO_ELIGIBLE_RELEASE_LANES")
+            elif not any(lanes[lid]["scope"] == "full" for lid in reasons):
                 issue("NO_ELIGIBLE_FULL_LANE")
 
     # Explicit accepted V3 command fanout alternatives are conditional routing,
@@ -3578,7 +3583,8 @@ def accepted_plan_digest_valid(plan):
 
 
 def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
-                     source_trust="internal", _filters=None):
+                     source_trust="internal", _filters=None, accepted_main=False,
+                     config_ref=None, focused_test=""):
     """Materialize only accepted, explicitly declared lane recipes.
 
     This is a host-review plan, not an execution token. Recompute selection
@@ -3586,6 +3592,17 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
     """
     if _filters is None:
         _filters = _compile_preview_catalog(config)
+    config_ref = config_ref or classification.get("base")
+    if accepted_main:
+        if (source_trust != "internal" or config_ref != classification.get("head")
+                or stage not in ("none", "focused", "ready", "milestone", "release")
+                or (stage == "focused") != bool(focused_test)
+                or (stage in ("none", "focused", "release")
+                    and (classification.get("base") != config_ref or classification.get("changes")))):
+            raise RouteError("ACCEPTED_MAIN_SCOPE_MISMATCH")
+    elif config_ref != classification.get("base") or focused_test or stage not in ("ready", "milestone"):
+        raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
+    scope = "focused" if stage == "focused" else "full" if stage == "release" else "affected"
     if (config.get("contract") != PREVIEW_CONTRACT
             or classification.get("contract") != PREVIEW_REPORT
             or classification.get("catalog_contract") != PREVIEW_CONTRACT
@@ -3593,12 +3610,12 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
             or classification.get("worktree_included")
             or not SHA.fullmatch(classification.get("base", ""))
             or not SHA.fullmatch(classification.get("head", ""))
-            or stage not in ("ready", "milestone")
             or source_trust not in ("internal", "fork")
             or (source_trust == "fork" and config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
-    plan = _affected_plan_preview(config, classification, stage=stage, scope="affected",
-                                  source_trust=source_trust, _filters=_filters)
+    plan = _affected_plan_preview(config, classification, stage=stage, scope=scope,
+                                  focused=focused_test, source_trust=source_trust, _filters=_filters,
+                                  _accepted_explicit=accepted_main)
     selected = [row["id"] for row in plan["selected"]]
     by_id = {lane["id"]: lane for lane in config.get("tests", [])}
     seen = set()
@@ -3607,7 +3624,8 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
         if lid not in by_id or lid in seen:
             raise RouteError("ACCEPTED_PLAN_INVALID_SELECTED_LANE")
         lane = by_id[lid]
-        if (lane["scope"] == "full" or plan["stage"] not in _domain_preview_stages(lane)
+        if ((lane["scope"] == "full" and scope != "full")
+                or (stage != "focused" and plan["stage"] not in _domain_preview_stages(lane))
                 or not set(lane.get("requires", [])) <= seen):
             raise RouteError("ACCEPTED_PLAN_INVALID_LANE_ORDER_OR_SCOPE")
         seen.add(lid)
@@ -3643,9 +3661,10 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
         issues.append({"code": "ACCEPTED_PLAN_NO_SELECTED_LANES"})
     result = {"contract": ACCEPTED_V2_PLAN, "catalog_contract": PREVIEW_CONTRACT,
               "mode": config["mode"], "base": classification["base"], "head": classification["head"],
-              "config_ref": classification["base"], "config_sha256": classification["config_sha256"],
+              "config_ref": config_ref, "config_sha256": classification["config_sha256"],
               "config_path": config_path, "config_source": "HOST_SELECTED_LOCAL_DEFAULT_REF",
-              "accepted_ref": accepted_ref, "scope": "affected", "stage": plan["stage"],
+              "accepted_ref": accepted_ref, "scope": scope, "stage": plan["stage"],
+              **({"accepted_main": True, "focused_test": focused_test} if accepted_main else {}),
               "source_trust": source_trust, "changed_paths": [r["path"] for r in classification["changes"]],
               "selected_lane_ids": selected, "retained_lane_ids": list(selected), "pruned_lane_ids": [],
               "mapping_issues": issues, "path_impacts": plan["path_impacts"],
@@ -3666,9 +3685,16 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
 
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
+    accepted_main = getattr(args, "accepted_main", False)
+    focused_test = getattr(args, "focused_test", "")
     if (args.worktree or args.output or args.preview_scope or args.preview_domain or args.preview_lane
             or args.config_source != "base"
-            or args.source_trust not in ("internal", "fork") or args.stage not in ("ready", "milestone")
+            or args.source_trust not in ("internal", "fork")
+            or (not accepted_main and (focused_test or args.stage not in ("ready", "milestone")))
+            or (accepted_main and (args.source_trust != "internal" or not SHA.fullmatch(args.head or "")
+                or args.config_path != ".github/ci-capabilities-v2.json"
+                or args.stage not in ("none", "focused", "ready", "milestone", "release")
+                or (args.stage == "focused") != bool(focused_test)))
             or (args.source_trust == "fork" and args.config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_OR_FORMAL_FORK_SCOPE")
     if not args.trusted_ref:
@@ -3680,31 +3706,46 @@ def run_accepted_v2_plan(args):
         raise RouteError("ACCEPTED_PLAN_INVALID_DEFAULT_REF")
     if args.trusted_ref not in ("auto", accepted_ref):
         raise RouteError("TRUSTED_REF_NOT_DEFAULT_BRANCH")
-    base = git(repo, "rev-parse", "--verify", "--end-of-options", accepted_ref + "^{commit}").decode().strip()
-    if not SHA.fullmatch(base):
+    config_ref = git(repo, "rev-parse", "--verify", "--end-of-options", accepted_ref + "^{commit}").decode().strip()
+    if not SHA.fullmatch(config_ref):
         raise RouteError("INVALID_REF")
-    if args.base and _resolve_commit_arg(repo, args.base) != base:
-        raise RouteError("ACCEPTED_PLAN_BASE_NOT_ACCEPTED_REF")
-    if args.config_ref and args.config_ref != base:
-        raise RouteError("TRUSTED_CONFIG_REF_MISMATCH")
     head = _resolve_commit_arg(repo, args.head or "HEAD")
+    if accepted_main:
+        if head != config_ref:
+            raise RouteError("ACCEPTED_MAIN_HEAD_NOT_DEFAULT_REF")
+        if args.stage in ("ready", "milestone"):
+            if not SHA.fullmatch(args.base or ""):
+                raise RouteError("ACCEPTED_MAIN_COMPARISON_REQUIRED")
+            base = _resolve_commit_arg(repo, args.base)
+        else:
+            if args.base:
+                raise RouteError("ACCEPTED_MAIN_EXPLICIT_SCOPE_REJECTS_COMPARISON")
+            base = head
+    else:
+        base = config_ref
+        if args.base and _resolve_commit_arg(repo, args.base) != base:
+            raise RouteError("ACCEPTED_PLAN_BASE_NOT_ACCEPTED_REF")
+    if args.config_ref and args.config_ref != config_ref:
+        raise RouteError("TRUSTED_CONFIG_REF_MISMATCH")
     if git(repo, "merge-base", "--all", base, head).decode().strip() != base:
         raise RouteError("ACCEPTED_PLAN_HEAD_REQUIRES_ACCEPTED_ANCESTOR")
     if not safe_path(args.config_path):
         raise RouteError("INVALID_CONFIG_PATH")
     tree_reads = {}
-    for ref in (base, head):
+    for ref in (config_ref, head):
         tracked, special = tracked_entries(repo, ref, tree_reads=tree_reads)
         if args.config_path not in tracked or args.config_path in special:
             raise RouteError("ACCEPTED_PLAN_REQUIRES_REGULAR_CATALOG")
-    config, digest = read_catalog(repo, base, args.config_path, "base")
+    config, digest = read_catalog(repo, config_ref, args.config_path, "base")
     filters = _compile_preview_catalog(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_V2")
     _, head_digest = read_catalog(repo, head, args.config_path, "head")
     changed, entries = _committed_name_status_snapshot(repo, base, head)
     reviewed = getattr(args, "reviewed_catalog_sha256", "")
-    catalog_change = head_digest != digest or args.config_path in changed
+    catalog_change = not accepted_main and (head_digest != digest or args.config_path in changed)
+    if accepted_main and reviewed:
+        raise RouteError("ACCEPTED_MAIN_REJECTS_PROPOSED_CATALOG_REVIEW")
     if args.source_trust == "fork" and reviewed:
         raise RouteError("FORK_CATALOG_REVIEW_NOT_AUTHORIZED")
     if catalog_change:
@@ -3738,7 +3779,8 @@ def run_accepted_v2_plan(args):
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
-                              source_trust=args.source_trust, _filters=filters)
+                              source_trust=args.source_trust, _filters=filters,
+                              accepted_main=accepted_main, config_ref=config_ref, focused_test=focused_test)
     if catalog_change:
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
@@ -3831,7 +3873,7 @@ def _verify_accepted_checkout(repo, plan, allowed_gitlinks=()):
         raise RouteError("ACCEPTED_RUN_REQUIRES_REPO_ROOT")
     if git(repo, "rev-parse", "HEAD").decode().strip() != plan["head"]:
         raise RouteError("ACCEPTED_RUN_CHECKOUT_HEAD_MISMATCH")
-    if git(repo, "rev-parse", "--verify", plan["accepted_ref"] + "^{commit}").decode().strip() != plan["base"]:
+    if git(repo, "rev-parse", "--verify", plan["accepted_ref"] + "^{commit}").decode().strip() != plan["config_ref"]:
         raise RouteError("ACCEPTED_RUN_BASE_MOVED")
     # Reject hidden index flags rather than letting status omit those files.
     flags = git(repo, "ls-files", "-v", "-z")
@@ -3854,7 +3896,7 @@ def _load_skip_policy_review(root, plan, expected_digest, condition_flags):
         raise RouteError("SKIP_POLICY_REQUIRES_REVIEWED_DIGEST")
     path = ".github/ci-skip-policy.json"
     blobs = []
-    for ref in (plan["base"], plan["head"]):
+    for ref in (plan["config_ref"], plan["head"]):
         tracked, special = tracked_entries(root, ref)
         if path not in tracked or path in special:
             raise RouteError("SKIP_POLICY_REQUIRES_REGULAR_COMMITTED_FILE")
@@ -3882,9 +3924,9 @@ def _load_skip_policy_review(root, plan, expected_digest, condition_flags):
                 or value not in ("true", "false") or key in conditions):
             raise RouteError("SKIP_POLICY_CONDITION_FLAG_INVALID")
         conditions[key] = value == "true"
-    policy = dict(stored, accepted_ref=plan["base"])
+    policy = dict(stored, accepted_ref=plan["config_ref"])
     # Validate schema before any candidate commands. Empty report is not a pass.
-    skip_policy_preview("<testsuite/>", policy, accepted_ref=plan["base"],
+    skip_policy_preview("<testsuite/>", policy, accepted_ref=plan["config_ref"],
                         lane_id=lane_id, host_conditions=conditions, command_exit_code=0)
     if set(conditions) != {rule["condition"] for rule in policy["rules"]}:
         raise RouteError("SKIP_POLICY_CONDITIONS_NOT_EXACT")
@@ -3940,7 +3982,7 @@ def _policy_lane_recipe(root, plan, review, expected_digest):
                        for i in range(0, len(flags), 2))
                 or len(set(flags[1::2])) != len(flags[1::2])):
             raise RouteError("SKIP_GATE_INVALID_DYNAMIC_RECIPE")
-        tail = ["--accepted-base", plan["base"], *tail[2:]]
+        tail = ["--accepted-base", plan["config_ref"], *tail[2:]]
     else:
         raise RouteError("SKIP_GATE_REQUIRES_STRICT_PYTEST_RECIPE")
     adapter = _policy_adapter_bundle(root, expected_digest)
@@ -4242,7 +4284,7 @@ def run_accepted_v2(args):
     report_digests = set()
     io_lock = threading.Lock()
     batch_groups = _xcode_batch_groups(lanes) if args.collect_junit and skip_review is None else []
-    if batch_groups and not _xcode_adapter_matches(root, plan["base"]):
+    if batch_groups and not _xcode_adapter_matches(root, plan["config_ref"]):
         batch_groups = []
     batch_by_lane = {lane["id"]: group for group in batch_groups for lane in group}
     batch_results = {}
@@ -4280,7 +4322,7 @@ def run_accepted_v2(args):
                 if lane["id"] in batch_by_lane:
                     group = batch_by_lane[lane["id"]]
                     if lane["id"] not in batch_results:
-                        if not _xcode_adapter_matches(root, plan["base"]):
+                        if not _xcode_adapter_matches(root, plan["config_ref"]):
                             raise RouteError("XCODE_BATCH_ADAPTER_CHANGED")
                         batch_outcome, reports, batch_digest = _run_xcode_batch(
                             idx, len(lanes), group, root, io_lock, report_root)
@@ -4359,6 +4401,8 @@ def run_accepted_v2(args):
               "test_validity": "UNVERIFIED", "test_status": "UNVERIFIED" if rows else "NOT_RUN",
               "execution_authority": "EXPLICIT_LOCAL_INVOCATION",
               "review_required": True, "full_suite_claim": False, "merge_readiness": "UNVERIFIED"}
+    if plan.get("accepted_main"):
+        result.update(accepted_main=True, scope=plan["scope"], focused_test=plan["focused_test"])
     if "catalog_change_review" in plan:
         result["catalog_change_review"] = plan["catalog_change_review"]
     if policy_lane is not None:
@@ -4423,7 +4467,7 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
             return False
         policy_lane = policy_expected["lane_id"]
         if (not isinstance(policy_lane, str) or selected.count(policy_lane) != 1
-                or policy_expected["accepted_ref"] != plan.get("base")
+                or policy_expected["accepted_ref"] != plan.get("config_ref", plan.get("base"))
                 or any(not isinstance(policy_expected[k], str)
                        or not re.fullmatch(r"[0-9a-f]{64}", policy_expected[k])
                        for k in keys - {"lane_id", "accepted_ref"})):
@@ -4537,12 +4581,28 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
     """
     if not isinstance(plan, dict) or not isinstance(receipt, dict):
         return False
+    main = plan.get("accepted_main") is True
+    if main:
+        stage = plan.get("stage")
+        scope = "focused" if stage == "focused" else "full" if stage == "release" else "affected"
+        if (stage not in ("none", "focused", "ready", "milestone", "release")
+                or plan.get("scope") != scope or plan.get("config_ref") != plan.get("head")
+                or (stage == "focused") != bool(plan.get("focused_test"))
+                or not isinstance(plan.get("focused_test"), str)
+                or (stage in ("none", "focused", "release") and
+                    (plan.get("base") != plan.get("head") or plan.get("changed_paths") != []))
+                or receipt.get("accepted_main") is not True or receipt.get("scope") != scope
+                or receipt.get("focused_test") != plan.get("focused_test")
+                or "catalog_change_review" in plan):
+            return False
+    elif (any(k in plan or k in receipt for k in ("accepted_main", "focused_test"))
+          or "scope" in receipt or plan.get("stage") not in ("ready", "milestone")
+          or plan.get("scope") != "affected" or plan.get("config_ref") != plan.get("base")):
+        return False
     if (plan.get("contract") != ACCEPTED_V2_PLAN
             or receipt.get("contract") != ACCEPTED_V2_RUN
             or plan.get("catalog_contract") != PREVIEW_CONTRACT
             or plan.get("mode") not in ("domain", "lightweight")
-            or plan.get("stage") not in ("ready", "milestone")
-            or plan.get("scope") != "affected"
             or plan.get("source_trust") != "internal"
             or plan.get("mapping_issues") != []
             or plan.get("execution_authority") != "NONE"
@@ -4551,7 +4611,6 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
             or not accepted_plan_digest_valid(plan)
             or not all(isinstance(plan.get(k), str) and SHA.fullmatch(plan[k])
                        for k in ("base", "head", "config_ref"))
-            or plan["config_ref"] != plan["base"]
             or not isinstance(plan.get("config_sha256"), str)
             or not re.fullmatch(r"[0-9a-f]{64}", plan["config_sha256"])
             or not isinstance(plan.get("accepted_ref"), str)
@@ -4610,10 +4669,15 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                 or sorted(labels) != sorted(runner_labels)
                 or not isinstance(requires, list) or any(not isinstance(x, str) for x in requires)
                 or len(set(requires)) != len(requires) or not set(requires) <= seen
-                or lane.get("scope") not in PREVIEW_SCOPES or lane.get("scope") == "full"
+                or lane.get("scope") not in PREVIEW_SCOPES
+                or (lane.get("scope") == "full" and plan["scope"] != "full")
                 or lane.get("command_source") != "ACCEPTED_CATALOG_DECLARATION"):
             return False
         seen.add(lid)
+    if main and ((plan["stage"] == "none" and selected)
+                 or (plan["stage"] == "focused" and plan["focused_test"] not in selected)
+                 or (plan["stage"] == "release" and not selected)):
+        return False
     if policy_expected is None and "skip_policy_review_request" in receipt:
         return False
     return successful_receipt_consistent(plan, receipt, policy_expected=policy_expected)
@@ -4697,6 +4761,9 @@ def main():
     p.add_argument("--output", type=Path)
     p.add_argument("--reviewed-catalog-sha256", default="",
                    help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
+    p.add_argument("--accepted-main", action="store_true",
+                   help="Use current accepted default-branch commit, with independent affected comparison")
+    p.add_argument("--focused-test", default="", help="Explicit accepted-main focused Lane ID")
     p.add_argument("--expect-plan-sha256", default="")
     p.add_argument("--runner-label", action="append", default=[])
     p.add_argument("--collect-junit", action="store_true")
@@ -4713,6 +4780,8 @@ def main():
     args = p.parse_args()
     exit_code = 0
     try:
+        if (args.accepted_main or args.focused_test) and args.mode not in ("accepted-plan", "accepted-run"):
+            raise RouteError("ACCEPTED_MAIN_FLAGS_REQUIRE_ACCEPTED_PLAN_OR_RUN")
         if args.reviewed_catalog_sha256 and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
