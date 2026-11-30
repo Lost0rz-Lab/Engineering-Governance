@@ -4809,6 +4809,82 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
                 self.assertEqual(receipt["pruned_lane_ids"], [])
 
+    def test_reviewed_formal_catalog_change_executes_only_accepted_recipes(self):
+        import copy
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            root.mkdir()
+            def git(*argv):
+                return subprocess.check_output(["git", "-C", str(root), *argv],
+                                               text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            path = root / ".github/ci-capabilities-v2.json"
+            outside = Path(d) / "unaccepted-command-ran"
+            xml = '<testsuite tests="1"><testcase name="accepted"/></testsuite>'
+            accepted = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                        "adapter": "python-unittest", "tests": [
+                {"id": "unit", "tier": "V3", "scope": "affected", "paths": [".github/**"],
+                 "runner": ["ubuntu-latest"], "command": [sys.executable, "-c",
+                 "import os; from pathlib import Path; Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
+                 + repr(xml) + ")"]}]}
+            path.write_text(json.dumps(accepted))
+            git("add", "-A")
+            git("commit", "-qm", "accepted")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            proposal = copy.deepcopy(accepted)
+            proposal["tests"][0]["command"] = [
+                sys.executable, "-c", "from pathlib import Path; Path(" + repr(str(outside)) + ").touch()"]
+            def commit(value):
+                path.write_text(json.dumps(value))
+                git("commit", "-qam", "proposal")
+                return git("rev-parse", "HEAD"), hashlib.sha256(path.read_bytes()).hexdigest()
+            head, reviewed = commit(proposal)
+            def invoke(mode, *flags):
+                return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), mode,
+                    "--repo-root", str(root), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--config-path", ".github/ci-capabilities-v2.json",
+                    *flags], capture_output=True, text=True)
+            no_review = invoke("accepted-plan")
+            self.assertEqual(no_review.returncode, 2)
+            self.assertIn("CATALOG_CHANGE_REQUIRES_REVIEW", no_review.stderr)
+            bad = invoke("accepted-plan", "--reviewed-catalog-sha256", "0"*64)
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("V2_CATALOG_REVIEW_DIGEST_OR_PATH_MISMATCH", bad.stderr)
+            flags = ["--reviewed-catalog-sha256", reviewed]
+            proc = invoke("accepted-plan", *flags)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW")
+            self.assertEqual(plan["lane_specs"][0]["command"], accepted["tests"][0]["command"])
+            self.assertEqual(plan["catalog_change_review"]["candidate_config_sha256"], reviewed)
+            self.assertFalse(outside.exists())
+            run_flags = ["--expect-plan-sha256", plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit"]
+            self.assertEqual(invoke("accepted-run", *run_flags).returncode, 2)
+            result = invoke("accepted-run", *flags, *run_flags)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            receipt = json.loads(result.stdout)
+            self.assertFalse(outside.exists())
+            self.assertEqual(receipt["catalog_change_review"], plan["catalog_change_review"])
+            self.assertFalse(ci.validate_accepted_v2_receipt(plan, receipt, ["ubuntu-latest"]))
+            self.assertTrue(ci.validate_accepted_v2_receipt(
+                plan, receipt, ["ubuntu-latest"], reviewed_catalog_sha256=reviewed))
+            tampered = dict(receipt, catalog_change_review={})
+            self.assertFalse(ci.validate_accepted_v2_receipt(
+                plan, tampered, ["ubuntu-latest"], reviewed_catalog_sha256=reviewed))
+            proposal["tests"][0]["paths"] = ["src/**"]
+            head, reviewed = commit(proposal)
+            invalid = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(invalid.returncode, 2)
+            self.assertIn("V2_CATALOG_REVIEW_INVENTORY_BLOCKED", invalid.stderr)
+            self.assertFalse(outside.exists())
+
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
         import hashlib
