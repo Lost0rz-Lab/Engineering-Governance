@@ -278,6 +278,7 @@ class WorkflowContractTests(unittest.TestCase):
         paths = (
             ROOT / ".github/workflows/ci-macos-pilot.yml",
             ROOT / ".github/workflows/ci-router-reusable.yml",
+            ROOT / ".github/workflows/ci-v2-reusable.yml",
             ROOT / ".github/workflows/ci-v2-shadow.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
             ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml",
@@ -499,6 +500,61 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertNotIn("EG_RUNNER_TRUST_AUTHORIZED", proc.stdout)
                     if code == 0:
                         self.assertIn("EXECUTION_NOT_AUTHORIZED", proc.stdout)
+
+    def test_central_v2_reusable_is_pinned_hosted_only_and_fails_closed(self):
+        workflow = (ROOT / ".github/workflows/ci-v2-reusable.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_call:", workflow)
+        for forbidden in ("workflow_dispatch:", "pull_request_target:", "self-hosted",
+                          "secrets:", "ci-host-shadow.py", "ci-router-reusable.yml",
+                          "EG Ready verification", "continue-on-error:"):
+            self.assertNotIn(forbidden, workflow)
+        self.assertEqual(workflow.count("runs-on: ubuntu-latest"), 2)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertEqual(workflow.count("submodules: false"), 2)
+        self.assertEqual(workflow.count("lfs: false"), 2)
+        self.assertIn("ref: ${{ job.workflow_sha }}", workflow)
+        self.assertIn("ci-host-v2.py", workflow)
+        self.assertIn("::stop-commands::", workflow)
+        self.assertIn("if-no-files-found: error", workflow)
+        self.assertIn("needs.execute.result", workflow)
+        self.assertIn("MERGE_AUTHORITY_UNVERIFIED", workflow)
+        guard = workflow.split("        run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        script = "\n".join(line[10:] for line in guard.splitlines())
+        pin = "a" * 40
+        repo = "example/project"
+        workflow_repo = "Lost0rz-Lab/Engineering-Governance"
+        path = ".github/workflows/ci-v2-reusable.yml"
+        env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", EG_PR_DRAFT="false",
+                   RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux",
+                   EG_HEAD_REPO=repo, EG_BASE_REPO=repo, GITHUB_REPOSITORY=repo,
+                   EG_DEFAULT_BRANCH="main", EG_BASE_REF="main", EG_WORKFLOW_REPO=workflow_repo,
+                   EG_WORKFLOW_PATH=path, EG_ROUTER_SHA=pin,
+                   EG_WORKFLOW_REF=workflow_repo + "/" + path + "@" + pin)
+        for overrides, success in (
+            ({}, True), ({"EG_PR_DRAFT": "true"}, False),
+            ({"RUNNER_ENVIRONMENT": "self-hosted"}, False),
+            ({"RUNNER_OS": "macOS"}, False), ({"EG_HEAD_REPO": "fork/project"}, False),
+            ({"EG_BASE_REF": "other"}, False), ({"EG_WORKFLOW_REPO": "other/repo"}, False),
+            ({"EG_WORKFLOW_PATH": ".github/workflows/other.yml"}, False),
+            ({"EG_WORKFLOW_REF": "refs/heads/main"}, False),
+            ({"EG_ROUTER_SHA": "invalid"}, False),
+            ({"GITHUB_EVENT_NAME": "pull_request_target"}, False),
+        ):
+            with self.subTest(overrides=overrides):
+                proc = subprocess.run(["bash", "-c", script],
+                                      env=dict(env, **overrides), capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, success, proc.stderr)
+        gate = workflow.rsplit("        run: |\n", 1)[1]
+        gate_script = "\n".join(line[10:] for line in gate.splitlines())
+        with tempfile.TemporaryDirectory() as d:
+            summary = str(Path(d) / "summary")
+            for result in ("success", "failure", "cancelled", "skipped", ""):
+                with self.subTest(result=result):
+                    proc = subprocess.run(["bash", "-c", gate_script],
+                                          env=dict(os.environ, EXECUTION_RESULT=result,
+                                                   GITHUB_STEP_SUMMARY=summary),
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
 
     def test_v2_shadow_does_not_impersonate_required_ready_check(self):
         workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")
