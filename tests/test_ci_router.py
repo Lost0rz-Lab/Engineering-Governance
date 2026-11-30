@@ -3429,6 +3429,101 @@ class NodeJUnitAdapterTests(unittest.TestCase):
             self.assertEqual(git("status", "--porcelain", "--ignored"), "")
 
 
+class NodeWorkspaceAdapterTests(unittest.TestCase):
+    def adapter(self):
+        spec = importlib.util.spec_from_file_location(
+            "eg_node_env", SCRIPT.with_name("ci-node-env.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_workspace_copies_do_not_mutate_template_or_each_other(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d)
+            root = outer / "project"
+            shared = outer / "dependencies"
+            root.mkdir()
+            shared.mkdir(mode=0o700)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / ".gitignore").write_text("node_modules/\nscratch.txt\n")
+            (root / "packages").mkdir()
+            (root / "packages" / "shared").mkdir()
+            (root / "packages" / "shared" / "index.js").write_text("module.exports = 1;\n")
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            template = shared / "template"
+            import shutil
+            shutil.copytree(root, template)
+            (template / "node_modules").mkdir()
+            (template / "node_modules" / "shared").symlink_to("../packages/shared")
+            (template / "node_modules" / "mutable").write_text("original")
+            adapter.check_relocatable(template)
+            command = [sys.executable, "-B", "-c",
+                       "from pathlib import Path; "
+                       "assert Path('node_modules/shared/index.js').is_file(); "
+                       "assert Path('node_modules/mutable').read_text() == 'original'; "
+                       "assert not Path('scratch.txt').exists(); "
+                       "Path('node_modules/mutable').write_text('changed'); "
+                       "Path('scratch.txt').write_text('lane only')"]
+            with patch.object(adapter, "prepare", return_value=template):
+                for _ in range(2):
+                    self.assertEqual(adapter.run_command(root, shared, command, dict(os.environ)), 0)
+            self.assertEqual((template / "node_modules/mutable").read_text(), "original")
+            self.assertEqual(list(shared.iterdir()), [template])
+            self.assertEqual(git("status", "--porcelain", "--ignored"), "")
+            (template / "node_modules/absolute").symlink_to(root)
+            with self.assertRaises(ValueError):
+                adapter.check_relocatable(template)
+
+    def test_real_npm_workspace_when_node22_available(self):
+        import shutil
+        from unittest.mock import patch
+        node, npm = shutil.which("node"), shutil.which("npm")
+        if not node or not npm or not subprocess.check_output([node, "--version"], text=True).startswith("v22."):
+            return
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d)
+            root = outer / "project"
+            shared = outer / "dependencies"
+            root.mkdir()
+            shared.mkdir(mode=0o700)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "package.json").write_text('{"name":"fixture-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}')
+            (root / ".gitignore").write_text("node_modules/\n")
+            package = root / "packages/shared"
+            package.mkdir(parents=True)
+            (package / "package.json").write_text('{"name":"fixture-shared","version":"1.0.0","main":"index.js"}')
+            (package / "index.js").write_text("module.exports = 42;\n")
+            subprocess.run([npm, "install", "--package-lock-only", "--offline", "--ignore-scripts",
+                            "--no-audit", "--no-fund"], cwd=root, check=True, capture_output=True)
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            actual_run = subprocess.run
+            installs = []
+            def record(argv, **kwargs):
+                if argv[:2] == ["npm", "ci"]:
+                    installs.append(argv)
+                return actual_run(argv, **kwargs)
+            with patch.object(adapter.subprocess, "run", side_effect=record):
+                for _ in range(2):
+                    self.assertEqual(adapter.run_command(root, shared,
+                        [node, "-e", "if(require('fixture-shared')!==42) process.exit(1)"],
+                        dict(os.environ)), 0)
+            self.assertEqual(len(installs), 1)
+            self.assertEqual(git("status", "--porcelain", "--ignored"), "")
+
+
 class PythonEnvironmentAdapterTests(unittest.TestCase):
     def adapter(self):
         spec = importlib.util.spec_from_file_location(
