@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Governance self-shadow unittest adapter; write observed outcomes as flat JUnit."""
+"""Governance unittest adapter; write observed outcomes as flat JUnit."""
 from __future__ import annotations
 
 import argparse
@@ -56,7 +56,7 @@ class JUnitResult(unittest.TextTestResult):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pattern", required=True, choices=(
-        "test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py"))
+        "test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py", "test_*.py"))
     args = parser.parse_args()
     report = os.environ.get("EG_CI_JUNIT_PATH")
     if not report or not Path(report).is_absolute():
