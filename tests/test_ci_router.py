@@ -1319,9 +1319,16 @@ class FilterFusionAuditTests(unittest.TestCase):
         self.assertTrue(lane["filter_rejections_truncated"])
         cfg["tests"][0]["stages"] = ["release"]
         paths["src/rfq/current.py"] = ["modified"]
-        p = FilterFusionTests.plan(cfg, paths)
-        self.assertEqual(p["excluded"][0]["reason"], "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT")
-        self.assertEqual(p["excluded"][0]["filter_rejection_count"], 40)
+        from unittest.mock import patch
+        with patch.object(ci, "preview_filter_evidence", wraps=ci.preview_filter_evidence) as predicate:
+            p = FilterFusionTests.plan(cfg, paths)
+            self.assertEqual(predicate.call_count, 0)
+        self.assertEqual(p["excluded"][0]["reason"], "LANE_STAGE_INELIGIBLE")
+        self.assertEqual(p["excluded"][0]["filter_rejection_count"], 0)
+        self.assertEqual(p["excluded"][0]["filter_rejections"], [])
+        self.assertFalse(p["excluded"][0]["filter_rejections_truncated"])
+        self.assertEqual(p["selected"], [])
+        self.assertTrue(p["mapping_issues"])
 
     def test_explicit_unknown_git_status_does_not_prove_coverage(self):
         for mode in ("domain", "lightweight"):
@@ -3164,7 +3171,9 @@ class AcceptedPlanTests(unittest.TestCase):
         p = self.plan(cfg, ["src/worker.py", "unknown.bin"])
         self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
         self.assertEqual(p["lane_specs"], [])
-        self.assertIn("ACCEPTED_PLAN_UNRESOLVED_CHANGE", [x["code"] for x in p["mapping_issues"]])
+        self.assertEqual([x["code"] for x in p["mapping_issues"] if x.get("path") == "unknown.bin"],
+                         ["UNRESOLVED_CHANGE"])
+        self.assertNotIn("ACCEPTED_PLAN_NO_MATCHED_LANE", [x["code"] for x in p["mapping_issues"]])
         p = self.plan(cfg, ["src/worker.py"], statuses={"src/worker.py": "unknown"})
         self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
         self.assertEqual(p["lane_specs"], [])
@@ -3175,6 +3184,8 @@ class AcceptedPlanTests(unittest.TestCase):
         cfg["tests"] = []
         p = self.plan(cfg, ["src/worker.py"])
         self.assertEqual(p["plan_status"], "BLOCKED_REVIEW")
+        self.assertEqual(p["mapping_issues"], [{"code": "PATH_LEVEL_COVERAGE_MISSING",
+            "path": "src/worker.py", "domain": None, "minimum_level": "V1"}])
         self.assertFalse(p["static_candidates_executable"])
         for paths in ([], ["docs/guide.md"]):
             p = self.plan(cfg, paths)

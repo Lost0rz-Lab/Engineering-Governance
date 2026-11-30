@@ -1063,6 +1063,8 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     domains = {item["id"]: item for item in config.get("domains", [])}
     lanes = {item["id"]: item for item in config.get("tests", [])}
     lane_filters = _filters
+    stage_eligible = {lid for lid, lane in lanes.items()
+                      if stage in _domain_preview_stages(lane)}
     if (scope == "domain" and domain not in domains
             or scope != "domain" and domain
             or scope == "focused" and focused not in lanes
@@ -1147,9 +1149,9 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             continue
         hits = []
         for lid, lane in lanes.items():
-            members = set(lane.get("domains", []))
-            if lane["scope"] in ("full", "focused"):
+            if lid not in stage_eligible or lane["scope"] in ("full", "focused"):
                 continue
+            members = set(lane.get("domains", []))
             if doc_candidate and (not lane.get("include_docs", False) or lane["tier"] != "V0"):
                 continue
             hits_for_status = preview_filter_evidence(record, lane_filters[lid])
@@ -1161,8 +1163,6 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                         rejected.append({"path": path, "events": hits_for_status})
                 continue
             filter_hits[lid, path] = hits_for_status
-            if stage not in _domain_preview_stages(lane):
-                continue
             if lane["scope"] == "integration" and len(members) > 1:
                 if not doc_candidate and members & impacted:
                     contract_edge = any(owner in members and consumer in members
@@ -1196,18 +1196,18 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             for lid, lane in lanes.items():
                 if (lane["scope"] not in ("full", "focused")
                         and set(lane.get("domains", [])) == {domain}
-                        and stage in _domain_preview_stages(lane)):
+                        and lid in stage_eligible):
                     add(lid, "explicit_domain", domain=domain)
             if not reasons:
                 issue("NO_DOMAIN_LANES", domain=domain)
         elif scope == "focused":
-            if stage in _domain_preview_stages(lanes[focused]):
+            if focused in stage_eligible:
                 add(focused, "explicit_focused")
             else:
                 issue("LANE_STAGE_INELIGIBLE", lane=focused)
         elif scope == "full":
             for lid, lane in lanes.items():
-                if stage in _domain_preview_stages(lane):
+                if lid in stage_eligible:
                     add(lid, "explicit_full")
             if not any(lanes[lid]["scope"] == "full" for lid in reasons):
                 issue("NO_ELIGIBLE_FULL_LANE")
@@ -1217,7 +1217,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
     blocked = {}
     def expand(lid):
         lane = lanes[lid]
-        if stage not in _domain_preview_stages(lane):
+        if lid not in stage_eligible:
             blocked[lid] = "LANE_STAGE_INELIGIBLE"
         elif source_trust == "fork" and not lane.get("fork_safe", False):
             blocked[lid] = "FORK_UNSAFE"
@@ -1308,6 +1308,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                               "DEPENDENCY_ONLY_OF_BLOCKED_ROOT" if lid in reasons
                               else "DEFERRED" if deferred
                               else "FULL_SCOPE_NOT_REQUESTED" if lanes[lid]["scope"] == "full" and scope != "full"
+                              else "LANE_STAGE_INELIGIBLE" if lid not in stage_eligible
                               else "FILTER_REJECTED" if lid in filter_rejections
                                    and not any(key[0] == lid for key in filter_hits)
                               else "NOT_SELECTED_FOR_SCOPE_STAGE_OR_IMPACT"),
@@ -3515,13 +3516,22 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
         for lane in lanes:
             if not lane["fork_safe"] or lane["runner"] != ["ubuntu-latest"]:
                 issues.append({"code": "FORK_REQUIRES_SAFE_HOSTED_UBUNTU", "lane": lane["id"]})
-    # A non-regular or unresolved path cannot be hidden by a broad match.
+    # Preserve the planner's precise path/domain/status diagnostics. Only add
+    # a fallback when a missing or unresolved path has no existing root cause.
+    # The execution boundary remains fail-closed, including unknown statuses
+    # in direct classification callers without explicit Git events.
+    diagnosed = {issue["path"] for issue in issues
+                 if issue.get("code") in ("UNRESOLVED_CHANGE", "UNRESOLVED_GIT_STATUS",
+                     "PATH_LEVEL_COVERAGE_MISSING", "CHANGE_STATUS_COVERAGE_MISSING")}
     for row in plan["path_impacts"]:
+        path = row["path"]
+        if path in diagnosed:
+            continue
         if row["unresolved"] or "unknown" in row["statuses"]:
-            issues.append({"code": "ACCEPTED_PLAN_UNRESOLVED_CHANGE", "path": row["path"]})
-        if not row["documentation_candidate"] and not row.get("matched_lanes", []):
-            issues.append({"code": "ACCEPTED_PLAN_NO_MATCHED_LANE", "path": row["path"]})
-    if not selected and any(not row["documentation_candidate"] for row in plan["path_impacts"]):
+            issues.append({"code": "ACCEPTED_PLAN_UNRESOLVED_CHANGE", "path": path})
+        elif not row["documentation_candidate"] and not row.get("matched_lanes", []):
+            issues.append({"code": "ACCEPTED_PLAN_NO_MATCHED_LANE", "path": path})
+    if not issues and not selected and any(not row["documentation_candidate"] for row in plan["path_impacts"]):
         issues.append({"code": "ACCEPTED_PLAN_NO_SELECTED_LANES"})
     result = {"contract": ACCEPTED_V2_PLAN, "catalog_contract": PREVIEW_CONTRACT,
               "mode": config["mode"], "base": classification["base"], "head": classification["head"],
