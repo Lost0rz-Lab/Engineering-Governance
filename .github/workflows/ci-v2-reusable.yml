@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Require exact V2 workflow pin and internal Ready context
+      - name: Require exact V2 workflow pin and Ready context
         shell: bash
         env:
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_EVENT_NAME" == pull_request && "$EG_PR_DRAFT" == false ]]
           [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
-          [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
+          [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
           [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
           [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
           [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-reusable.yml ]]
@@ -56,7 +56,7 @@ jobs:
           lfs: false
           path: governance
 
-      - name: Execute accepted V2 plan and validate receipts
+      - name: Evaluate V2 plan; execute internal Ready only
         shell: bash
         env:
           EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
@@ -85,7 +85,7 @@ jobs:
           echo "::$token::"
           exit "$rc"
 
-      - name: Preserve command receipt (not attestation)
+      - name: Preserve execution or read-only plan evidence (not attestation)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -4588,7 +4588,7 @@ class V2CatalogCheckTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode, catalog_change=False):
+    def fixture(self, root, mode, catalog_change=False, fork_safe=None):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -4618,6 +4618,11 @@ class V2HostedExecutionTests(unittest.TestCase):
                 "import os; from pathlib import Path; "
                 "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
                 "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]
+        if fork_safe is not None:
+            for lane in cfg["tests"]:
+                lane["fork_safe"] = fork_safe
+            cfg["tests"][1]["command"] = [sys.executable, "-c",
+                "from pathlib import Path; Path(" + repr(str(root / "fork-ran")) + ").touch()"]
         catalog_path = project / ".github/ci-capabilities-v2.json"
         if catalog_change:
             cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
@@ -4701,12 +4706,37 @@ class V2HostedExecutionTests(unittest.TestCase):
             self.assertFalse((Path(d) / "proposed-ran").exists())
             self.assertEqual(result["merge_readiness"], "UNVERIFIED")
 
+    def test_hosted_fork_reports_plan_without_candidate_execution_or_ready(self):
+        for mode in ("domain", "lightweight"):
+            for safe in (True, False):
+                with self.subTest(mode=mode, safe=safe), tempfile.TemporaryDirectory() as d:
+                    invoke, _, _, _ = self.fixture(Path(d), mode, fork_safe=safe)
+                    proc = invoke(EG_HEAD_REPO="fork/project",
+                                  EG_V2_CATALOG_REVIEW="invalid ignored for fork")
+                    self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+                    result = json.loads(proc.stdout)
+                    self.assertEqual(result["contract"], "EG_CI_HOSTED_FORK_PLAN_V2")
+                    self.assertEqual(result["host_context"]["source_trust"], "fork")
+                    self.assertEqual(result["execution_status"], "FORK_PLAN_ONLY")
+                    self.assertFalse(result["execution_allowed"])
+                    self.assertIsNone(result["command_receipt"])
+                    self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+                    self.assertEqual(result["plan"]["plan_status"],
+                                     "READY_FOR_HOST_REVIEW" if safe else "BLOCKED_REVIEW")
+                    self.assertFalse((Path(d) / "fork-ran").exists())
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
+            proc = invoke(EG_HEAD_REPO="fork/project", EG_V2_CATALOG_REVIEW=invoke.review)
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+            self.assertFalse(proc.stdout)
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+
     def test_hosted_v2_refuses_untrusted_context_and_dirty_governance(self):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, governance, _ = self.fixture(Path(d), "lightweight")
             for overrides in (
                 {"GITHUB_EVENT_NAME": "pull_request_target"},
-                {"EG_PR_DRAFT": "true"}, {"EG_HEAD_REPO": "fork/project"},
+                {"EG_PR_DRAFT": "true"}, {"EG_HEAD_REPO": "malformed"},
                 {"EG_BASE_REF": "other"}, {"RUNNER_ENVIRONMENT": "self-hosted"},
                 {"RUNNER_OS": "macOS"}, {"EG_WORKFLOW_REF": "refs/heads/main"},
                 {"EG_HEAD_SHA": "0"*40}, {"EG_ROUTER_SHA": "0"*40},

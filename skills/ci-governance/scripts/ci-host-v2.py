@@ -43,11 +43,13 @@ def host_identity(env, project, governance, child):
             or env.get("RUNNER_ENVIRONMENT") != "github-hosted"
             or env.get("RUNNER_OS") != "Linux"
             or env.get("EG_PR_DRAFT") != "false"):
-        raise HostedError("V2_HOST_REQUIRES_HOSTED_INTERNAL_READY_PR")
+        raise HostedError("V2_HOST_REQUIRES_HOSTED_READY_PR")
     repo = env.get("GITHUB_REPOSITORY", "")
     branch = env.get("EG_DEFAULT_BRANCH", "")
+    head_repo = env.get("EG_HEAD_REPO", "")
     if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
-            or env.get("EG_HEAD_REPO") != repo or env.get("EG_BASE_REPO") != repo
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", head_repo)
+            or env.get("EG_BASE_REPO") != repo
             or not branch or env.get("EG_BASE_REF") != branch):
         raise HostedError("V2_HOST_REPOSITORY_OR_BRANCH_MISMATCH")
     base, head, tested, pin = (env.get(k, "") for k in
@@ -68,7 +70,9 @@ def host_identity(env, project, governance, child):
             or git(project, "rev-parse", "--verify", ref + "^{commit}", env=child) != base):
         raise HostedError("V2_HOST_TESTED_COMMIT_MISMATCH")
     governance_check(governance, pin, child)
-    return {"repository": repo, "default_branch": branch, "base": base, "pr_head": head,
+    return {"repository": repo, "head_repository": head_repo,
+            "source_trust": "internal" if head_repo == repo else "fork",
+            "default_branch": branch, "base": base, "pr_head": head,
             "tested_merge": tested, "governance_sha": pin, "run_id": run_id,
             "run_attempt": attempt, "runner_labels": list(LABELS), "catalog_path": CATALOG}
 
@@ -117,7 +121,7 @@ def run_hosted(env, project, governance):
         raise HostedError("V2_HOST_REQUIRES_SEPARATE_CHECKOUTS")
     child = isolated_environment(env)
     identity = host_identity(env, project, governance, child)
-    reviewed = reviewed_catalog_digest(env, identity)
+    reviewed = reviewed_catalog_digest(env, identity) if identity["source_trust"] == "internal" else None
     path = governance / "skills/ci-governance/scripts/ci-router.py"
     if not path.is_file() or path.is_symlink():
         raise HostedError("V2_HOST_ROUTER_UNAVAILABLE")
@@ -128,14 +132,38 @@ def run_hosted(env, project, governance):
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", identity["default_branch"], "--base", identity["base"],
               "--head", identity["tested_merge"], "--stage", "ready", "--config-path", CATALOG]
+    if identity["source_trust"] == "fork":
+        common.extend(["--source-trust", "fork"])
     if reviewed is not None:
         common.extend(["--reviewed-catalog-sha256", reviewed])
     rc, plan = command_json(entry + ["accepted-plan"] + common, child)
     digest = plan.get("plan_sha256")
+    if identity["source_trust"] == "fork":
+        # A read-only plan from the pinned router is evidence, never an
+        # execution receipt. No candidate lane is launched in this branch.
+        if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
+                or plan.get("source_trust") != "fork"
+                or plan.get("base") != identity["base"]
+                or plan.get("head") != identity["tested_merge"]
+                or plan.get("config_ref") != identity["base"]
+                or plan.get("config_path") != CATALOG
+                or plan.get("execution_allowed") is not False
+                or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
+                or digest != hashlib.sha256(json.dumps(
+                    {k: v for k, v in plan.items() if k != "plan_sha256"},
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()):
+            raise HostedError("V2_HOST_FORK_PLAN_INVALID")
+        governance_check(governance, identity["governance_sha"], child)
+        return {"contract": "EG_CI_HOSTED_FORK_PLAN_V2", "host_context": identity,
+                "plan": plan, "plan_sha256": digest, "execution_status": "FORK_PLAN_ONLY",
+                "execution_allowed": False, "command_receipt": None,
+                "governance_postcheck": True, "merge_readiness": "UNVERIFIED",
+                "review_required": True, "sandbox_provided": False}, 3
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
             or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
             or plan.get("config_ref") != identity["base"] or plan.get("config_path") != CATALOG
             or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
+            or plan.get("source_trust") != "internal"
             or plan.get("stage") != "ready" or plan.get("mapping_issues") != []
             or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
             or digest != hashlib.sha256(json.dumps(
