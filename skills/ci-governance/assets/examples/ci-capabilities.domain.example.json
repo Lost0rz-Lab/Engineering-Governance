@@ -1,0 +1,135 @@
+{
+  "contract": "EG_CI_CAPABILITIES_V2",
+  "mode": "domain",
+  "documentation_paths": [
+    "docs/**",
+    "README.md"
+  ],
+  "classification": {
+    "GOVERNANCE_CONTRACT": [
+      ".github/**",
+      "scripts/**"
+    ],
+    "PUBLIC_CONTRACT": [
+      "src/catalog/contracts.py"
+    ]
+  },
+  "domains": [
+    {
+      "id": "repository",
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "public_contracts": [
+        "scripts/ci-unittest-junit.py"
+      ],
+      "contract_consumers": {
+        "catalog": [
+          "scripts/ci-unittest-junit.py"
+        ],
+        "orders": [
+          "scripts/ci-unittest-junit.py"
+        ]
+      }
+    },
+    {
+      "id": "catalog",
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py"
+      ],
+      "public_contracts": [
+        "src/catalog/contracts.py"
+      ],
+      "contract_consumers": {
+        "orders": [
+          "src/catalog/contracts.py"
+        ]
+      }
+    },
+    {
+      "id": "orders",
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "id": "repo-contracts",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "repository"
+      ],
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_ci_*.py"
+      ],
+      "timeout_minutes": 10
+    },
+    {
+      "id": "catalog-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "catalog"
+      ],
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_catalog_*.py"
+      ],
+      "timeout_minutes": 15
+    },
+    {
+      "id": "orders-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "orders"
+      ],
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py",
+        "src/catalog/contracts.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_orders_*.py"
+      ],
+      "timeout_minutes": 15
+    }
+  ]
+}
