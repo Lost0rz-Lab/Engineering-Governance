@@ -373,6 +373,17 @@ For an existing accepted `.github/ci-capabilities-v2.json` change, a trusted loc
 
 A repository administrator may set `EG_V2_CATALOG_REVIEW` to `BASE_SHA:PR_HEAD_SHA:CATALOG_SHA256` after reviewing the exact proposed catalog. The pinned reusable workflow reads this repository variable, not caller-supplied inputs. The host reconciles the merge parents, matches the declaration against both base and PR head, and sends the digest only to the existing reviewed maintenance interface. The accepted-base recipes remain the sole selected commands. A stale declaration cannot authorize another change; malformed or mismatched applicable declarations fail closed. Remove the variable after use. This is a repository-level review declaration, not signed approval, independent provenance, or permission to run proposed recipes. Forks remain plan-only; private Mac execution still requires the exact admitted repository, event and external Runner Group authorization. The declaration does not grant execution privileges.
 
+### First-module onboarding (reviewed isolated evidence)
+
+For an internal PR adding genuinely new, previously unmapped regular paths, the reviewed catalog can expose a `catalog_onboarding` scope in the accepted-plan report. The ordinary three-field declaration does not waive these gaps. A repository administrator may extend the same declaration to eight fields only after independently reviewing isolated Hosted results for the exact tested merge tree and all enumerated paths/lanes:
+
+```text
+BASE_SHA:PR_HEAD_SHA:CATALOG_SHA256:TESTED_TREE_SHA:RUN_ID:RUN_ATTEMPT:ARTIFACT_ID:SCOPE_SHA256
+```
+
+The last five fields are also the argument to `--reviewed-onboarding-evidence` for local trusted accepted-plan/accepted-run maintenance. Use the scope digest produced by the router, not a manually invented digest. Review the actual run, attempt, artifact, native test reports and scope, including any additional independent test artifacts, before making the declaration. The reference is an administrator assertion, not a signature, live Actions API verification or independent provenance attestation. Stale tree/scope bindings, missing evidence, existing or renamed/copied paths, control/security/dependency changes and other unresolved mapping issues do not receive this exception. Eligible non-documentation paths require new candidate lanes with sufficient test depth, not command-only coverage; descriptive documentation has separate narrow eligibility. Accepted recipes and selected accepted lane IDs remain unchanged; proposed recipes never execute on the persistent accepted runner. The receipt distinguishes this reviewed evidence from executed accepted lanes and grants no merge authority. Remove the declaration after use; regenerate it if the reviewed identity changes. Older immutable pins do not gain this capability automatically.
+
+
 The Ready-only starter currently pins `dd351010916238e381e76e38432da8415f6f5b4f`; this is an example baseline, not the current pin for every consumer. Inspect each production caller at its accepted revision, retain the full immutable pin and revalidate before updating it. VideoWorkflowLab retired its migration-only Runner Trust Shadow, Crosswalk and Pilot in cutover #175; keep historical references as evidence rather than reactivating those routes.
 
 ## Proportional self-governance and routing cost
