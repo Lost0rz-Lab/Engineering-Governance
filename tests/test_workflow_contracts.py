@@ -265,6 +265,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.skipTest("Ruby YAML parser is unavailable on this host")
         paths = (
             ROOT / ".github/workflows/ci-macos-pilot.yml",
+            ROOT / ".github/workflows/ci-v2-private-macos.yml",
             ROOT / ".github/workflows/ci-v2-reusable.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
             ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml",
@@ -522,6 +523,26 @@ class WorkflowContractTests(unittest.TestCase):
                                                    GITHUB_STEP_SUMMARY=summary),
                                           capture_output=True, text=True)
                     self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
+
+    def test_private_mac_entry_has_fixed_repository_and_group_before_allocation(self):
+        workflow = (ROOT / ".github/workflows/ci-v2-private-macos.yml").read_text(encoding="utf-8")
+        guard = workflow.split("    runs-on:", 1)[0]
+        self.assertIn("on:\n  workflow_call:", workflow)
+        for required in ("github.event_name == 'pull_request'",
+                         "github.event.pull_request.draft == false",
+                         "github.repository_id == '1187867245'",
+                         "github.event.repository.private == true",
+                         "github.event.pull_request.head.repo.id == github.event.repository.id",
+                         "github.actor_id == '123608299'",
+                         "github.triggering_actor == 'Lost0rz'"):
+            self.assertIn(required, guard)
+        self.assertIn("group: CI-Trusted", workflow)
+        self.assertIn("labels: [self-hosted, macOS, ARM64, macmini-shared]", workflow)
+        self.assertEqual(workflow.count("persist-credentials: false"), 2)
+        self.assertIn("ci-host-v2.py", workflow)
+        self.assertIn('[[ "$EXECUTION_RESULT" == success ]]', workflow)
+        for forbidden in ("workflow_dispatch:", "pull_request_target:", "secrets:", "continue-on-error:"):
+            self.assertNotIn(forbidden, workflow)
 
     def test_retired_v2_shadow_runtime_is_absent(self):
         for path in (".github/workflows/ci-v2-shadow.yml",

@@ -3440,7 +3440,7 @@ class XcodeJUnitAdapterTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest"):
+    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest", private_mac=False):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -3471,7 +3471,8 @@ class V2HostedExecutionTests(unittest.TestCase):
                 "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
                 "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]
         for lane in cfg["tests"]:
-            lane["runner"] = [hosted_runner]
+            lane["runner"] = (["self-hosted", "macOS", "ARM64", "macmini-shared"]
+                              if private_mac else [hosted_runner])
         if fork_safe is not None:
             for lane in cfg["tests"]:
                 lane["fork_safe"] = fork_safe
@@ -3515,6 +3516,15 @@ class V2HostedExecutionTests(unittest.TestCase):
                    EG_WORKFLOW_REF=workflow + "@" + pin, GITHUB_RUN_ID="123",
                    GITHUB_RUN_ATTEMPT="1", GH_TOKEN="synthetic", GITHUB_OUTPUT="synthetic",
                    EG_V2_CATALOG_REVIEW="")
+        if private_mac:
+            path = ".github/workflows/ci-v2-private-macos.yml"
+            repo = "Lost0rz-Lab/LibreTV"
+            env.update(RUNNER_ENVIRONMENT="self-hosted", RUNNER_OS="macOS", RUNNER_ARCH="ARM64",
+                       GITHUB_REPOSITORY=repo, EG_HEAD_REPO=repo, EG_BASE_REPO=repo,
+                       GITHUB_REPOSITORY_ID="1187867245", EG_HEAD_REPO_ID="1187867245",
+                       EG_REPO_PRIVATE="true", GITHUB_ACTOR_ID="123608299", GITHUB_ACTOR="Lost0rz",
+                       GITHUB_TRIGGERING_ACTOR="Lost0rz", EG_WORKFLOW_PATH=path,
+                       EG_WORKFLOW_REF="Lost0rz-Lab/Engineering-Governance/" + path + "@" + pin)
         cmd = [sys.executable, "-I", "-B", str(control / "ci-host-v2.py"),
                "--project", str(project), "--governance", str(governance)]
         def invoke(**overrides):
@@ -3559,6 +3569,31 @@ class V2HostedExecutionTests(unittest.TestCase):
             fork = invoke(EG_HEAD_REPO="fork/project")
             self.assertEqual(fork.returncode, 3, fork.stderr + fork.stdout)
             self.assertFalse(json.loads(fork.stdout)["execution_allowed"])
+
+    def test_private_mac_profile_uses_same_receipt_and_denies_untrusted_context(self):
+        # Contract simulation only; runner-group and native host are external facts.
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", private_mac=True)
+            proc = invoke()
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["contract"], "EG_CI_PRIVATE_MAC_EXECUTION_V2")
+            self.assertEqual(result["host_context"]["execution_profile"], "PRIVATE_MAC")
+            self.assertEqual(result["command_receipt"]["runner_labels"],
+                             sorted(["self-hosted", "macOS", "ARM64", "macmini-shared"]))
+            self.assertTrue(result["receipt_consistent"])
+            for overrides in (
+                {"EG_REPO_PRIVATE": "false"}, {"GITHUB_REPOSITORY_ID": "0"},
+                {"EG_HEAD_REPO": "fork/project"}, {"EG_HEAD_REPO_ID": "0"},
+                {"GITHUB_ACTOR_ID": "0"}, {"GITHUB_TRIGGERING_ACTOR": "other"},
+                {"RUNNER_ARCH": "X64"}, {"RUNNER_ENVIRONMENT": "github-hosted"},
+                {"EG_WORKFLOW_PATH": ".github/workflows/ci-v2-reusable.yml"},
+                {"GITHUB_EVENT_NAME": "pull_request_target"}, {"EG_PR_DRAFT": "true"},
+            ):
+                with self.subTest(overrides=overrides):
+                    denied = invoke(**overrides)
+                    self.assertEqual(denied.returncode, 2, denied.stderr + denied.stdout)
+                    self.assertFalse(denied.stdout)
 
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,0 +1,144 @@
+name: Engineering Governance V2 private macOS CI
+
+# First private consumer only. External CI-Trusted group access must be verified before adoption.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  execute:
+    name: V2 accepted execution
+    # Server-side guard before a persistent runner is allocated.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.draft == false &&
+      github.repository == 'Lost0rz-Lab/LibreTV' &&
+      github.repository_id == '1187867245' &&
+      github.event.repository.private == true &&
+      github.event.pull_request.head.repo.id == github.event.repository.id &&
+      github.event.pull_request.base.repo.id == github.event.repository.id &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch &&
+      github.actor_id == '123608299' &&
+      github.actor == 'Lost0rz' &&
+      github.triggering_actor == 'Lost0rz'
+    runs-on:
+      group: CI-Trusted
+      labels: [self-hosted, macOS, ARM64, macmini-shared]
+    timeout-minutes: 60
+    steps:
+      - name: Require exact V2 workflow pin and Ready context
+        shell: bash
+        env:
+          EG_REPO_PRIVATE: ${{ github.event.repository.private }}
+          EG_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
+          EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
+          EG_WORKFLOW_REF: ${{ job.workflow_ref }}
+          EG_ROUTER_SHA: ${{ job.workflow_sha }}
+          EG_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EG_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          EG_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EG_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == pull_request && "$EG_PR_DRAFT" == false ]]
+          [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ]]
+          [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]
+          [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
+          [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]]
+          [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
+          [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
+          [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
+          [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-private-macos.yml ]]
+          [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]]
+
+      - name: Set up Node.js for initial private consumer
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Checkout tested merge tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          path: project
+
+      - name: Checkout immutable Governance revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: Lost0rz-Lab/Engineering-Governance
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          path: governance
+
+      - name: Evaluate and execute accepted private Mac plan
+        shell: bash
+        env:
+          EG_REPO_PRIVATE: ${{ github.event.repository.private }}
+          EG_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+          EG_WORKFLOW_REPO: ${{ job.workflow_repository }}
+          EG_WORKFLOW_PATH: ${{ job.workflow_file_path }}
+          EG_WORKFLOW_REF: ${{ job.workflow_ref }}
+          EG_ROUTER_SHA: ${{ job.workflow_sha }}
+          EG_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          EG_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          EG_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          EG_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
+          EG_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EG_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EG_V2_CATALOG_REVIEW: ${{ vars.EG_V2_CATALOG_REVIEW }}
+        run: |
+          set -euo pipefail
+          export TMPDIR="$RUNNER_TEMP"
+          python_bin=python3
+          if command -v python3.12 >/dev/null 2>&1; then python_bin=python3.12; fi
+          receipt="$RUNNER_TEMP/eg-v2-private-mac-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          [[ ! -e "$receipt" && ! -L "$receipt" ]]
+          token="$("$python_bin" -I -c 'import secrets; print(secrets.token_hex(32))')"
+          echo "::stop-commands::$token"
+          set +e
+          (set -o noclobber; "$python_bin" -I -B governance/skills/ci-governance/scripts/ci-host-v2.py \
+            --project project --governance governance > "$receipt")
+          rc=$?
+          set -e
+          echo "::$token::"
+          exit "$rc"
+
+      - name: Preserve execution or read-only plan evidence (not attestation)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: eg-v2-private-mac-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/eg-v2-private-mac-${{ github.run_id }}-${{ github.run_attempt }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  execution-result:
+    name: V2 execution result
+    needs: execute
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Fail closed on execution failure or absence
+        shell: bash
+        env:
+          EXECUTION_RESULT: ${{ needs.execute.result }}
+        run: |
+          set -euo pipefail
+          [[ "$EXECUTION_RESULT" == success ]]
+          echo "V2_EXECUTION_JOB_SUCCEEDED / MERGE_AUTHORITY_UNVERIFIED" >> "$GITHUB_STEP_SUMMARY"
