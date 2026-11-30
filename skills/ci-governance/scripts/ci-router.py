@@ -3303,7 +3303,7 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
         change_events=preview_change_events(args.repo_root, base, head, changed, args.worktree, entries=entries), _filters=filters,
         import_only_paths=(python_import_only_paths(args.repo_root, base, head)
                            if not args.worktree and args.source_trust == "internal"
-                           and any(lane.get("import_only_alternatives") for lane in config["tests"]) else ()))
+                           and any(lane.get("import_only_alternatives") for lane in config.get("tests", [])) else ()))
     result["config_source"] = {"base": "BASE_COMMIT_PREVIEW", "head": "HEAD_COMMIT_PREVIEW",
                                "file": "LOCAL_FILE_PREVIEW"}[args.config_source]
     result["config_ref"] = "LOCAL_FILE" if args.config_source == "file" else config_ref
@@ -3734,7 +3734,7 @@ def run_accepted_v2_plan(args):
         change_events=preview_change_events(repo, base, head, changed, entries=entries), _filters=filters,
         import_only_paths=(python_import_only_paths(repo, base, head)
                            if args.source_trust == "internal"
-                           and any(lane.get("import_only_alternatives") for lane in config["tests"]) else ()))
+                           and any(lane.get("import_only_alternatives") for lane in config.get("tests", [])) else ()))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
