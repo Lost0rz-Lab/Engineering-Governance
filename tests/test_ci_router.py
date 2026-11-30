@@ -4413,9 +4413,13 @@ class AcceptedPlanTests(unittest.TestCase):
                 worktree=False, output=None, github_output=None, focused="", keep_going=False,
                 jobs=1, preview_scope=None, preview_domain="", preview_lane="",
                 require_complete_mapping=False, source_trust="internal", stage="ready")
-            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read:
+            with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read, \
+                    patch.object(ci, "git", wraps=ci.git) as git_calls:
                 plan = ci.run_accepted_v2_plan(args)
                 self.assertEqual(read.call_count, 1)
+                self.assertEqual(sum(call.args[1] == "ls-tree" for call in git_calls.call_args_list), 2)
+                ci.run_accepted_v2_plan(args)
+                self.assertEqual(sum(call.args[1] == "ls-tree" for call in git_calls.call_args_list), 4)
             self.assertEqual(plan, ci.accepted_v2_plan(cfg, classification,
                 "refs/remotes/origin/main", path))
             args.trusted_ref = ""
@@ -4427,6 +4431,27 @@ class AcceptedPlanTests(unittest.TestCase):
             self.assertIn("src/delete.py", removed)
             self.assertEqual(events["src/new.py"][0]["peer"], "src/old.py")
             self.assertIn("src/mode.py", ci.preview_executable_paths(repo, base, head, expected))
+
+    def test_block_propagation_matches_fixed_point_and_preserves_root_diagnostics(self):
+        from itertools import permutations
+        lanes = {"a": {"requires": ["b", "c"]}, "b": {"requires": ["d"]},
+                 "c": {"requires": ["d"]}, "d": {}, "e": {"requires": ["c"]},
+                 "independent": {}}
+        for order in permutations(lanes):
+            for initial in ({}, {"d": "FORK_UNSAFE"},
+                            {"d": "FORK_UNSAFE", "b": "LANE_STAGE_INELIGIBLE"},
+                            {"c": "FULL_SCOPE_REQUIRES_EXPLICIT_FULL"}):
+                expected = dict(initial)
+                changed = True
+                while changed:
+                    changed = False
+                    for lid in order:
+                        if lid not in expected and any(dep in expected for dep in lanes[lid].get("requires", [])):
+                            expected[lid] = "PREREQUISITE_BLOCKED"
+                            changed = True
+                actual = dict(initial)
+                ci._propagate_blocked_prerequisites(lanes, order, actual)
+                self.assertEqual(actual, expected)
 
     def test_both_modes_materialize_only_accepted_declared_lanes(self):
         import hashlib
