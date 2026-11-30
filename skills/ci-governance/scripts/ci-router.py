@@ -3940,6 +3940,147 @@ def _run_lane_with_junit(idx, total, lane, root, io_lock, report_root, *, skip_r
     return outcome, report
 
 
+XCODE_RECIPE_PREFIX = ["python3", "-I", "-B", "tools/ci/ci-xcode-junit.py"]
+XCODE_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]*/[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _xcode_recipe(lane):
+    """Only equivalent explicit focused recipes; no arbitrary shell merging."""
+    cmd = lane["command"]
+    if (lane["tier"] == "V0" or lane["cwd"] != "." or lane["setup"]
+            or lane["requires"] or lane["runner"] != ["macos-26"]
+            or cmd[:4] != XCODE_RECIPE_PREFIX or len(cmd) < 10
+            or cmd[4] != "--project" or cmd[6] != "--scheme"):
+        return None
+    project, scheme = cmd[5], cmd[7]
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+\.xcodeproj", project)
+            or project.startswith("-") or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", scheme)):
+        return None
+    tail = cmd[8:]
+    if len(tail) % 2 or any(tail[i] != "--only-testing" for i in range(0, len(tail), 2)):
+        return None
+    targets = tail[1::2]
+    if not targets or len(targets) > 64 or len(set(targets)) != len(targets) or any(
+            not XCODE_CLASS.fullmatch(t) for t in targets):
+        return None
+    return (project, scheme), targets
+
+
+def _xcode_batch_groups(lanes):
+    """Group adjacent compatible disjoint recipes, preserving plan ordering."""
+    groups = []
+    pending = []
+    key = None
+    targets = set()
+    minutes = 0
+
+    def flush():
+        if len(pending) > 1:
+            groups.append(list(pending))
+        pending.clear()
+
+    for lane in lanes:
+        recipe = _xcode_recipe(lane)
+        if recipe is None:
+            flush()
+            key, targets, minutes = None, set(), 0
+            continue
+        identity, selected = recipe
+        timeout = lane["timeout_minutes"]
+        if (identity != key or targets.intersection(selected)
+                or len(targets) + len(selected) > 64 or minutes + timeout > 120):
+            flush()
+            key, targets, minutes = identity, set(), 0
+        pending.append(lane)
+        targets.update(selected)
+        minutes += timeout
+    flush()
+    return groups
+
+
+def _xcode_partition_reports(raw, group):
+    """Partition observed case evidence by unique class; never copy a pass."""
+    import xml.etree.ElementTree as ET
+    original, batch_digest = _junit_counts(raw)
+    root = ET.fromstring(raw)
+    if root.tag != "testsuite":
+        raise RouteError("XCODE_BATCH_REQUIRES_FLAT_REPORT")
+    owners = {target: lane["id"] for lane in group for target in _xcode_recipe(lane)[1]}
+    if len(owners) != sum(len(_xcode_recipe(lane)[1]) for lane in group):
+        raise RouteError("XCODE_BATCH_DUPLICATE_CLASS")
+    suites = {lane["id"]: ET.Element("testsuite", {"name": lane["id"]}) for lane in group}
+    observed = set()
+    for case in root:
+        cls = case.get("classname")
+        if case.tag != "testcase" or cls not in owners:
+            raise RouteError("XCODE_BATCH_UNEXPECTED_CASE")
+        observed.add(cls)
+        suites[owners[cls]].append(case)
+    if observed != set(owners):
+        raise RouteError("XCODE_BATCH_MISSING_CLASS")
+    reports = {}
+    combined = dict.fromkeys(original, 0)
+    for lane_id, suite in suites.items():
+        counts, digest = _junit_counts(ET.tostring(suite, encoding="unicode"))
+        for key, value in counts.items():
+            combined[key] += value
+        status = ("TEST_FAILURE_REPORTED" if counts["failures"] or counts["errors"]
+                  else "PARTIAL_SKIP_REPORTED" if counts["skipped"]
+                  else "NONEMPTY_PASS_REPORTED")
+        reports[lane_id] = {"status": status, "counts": counts, "report_sha256": digest}
+    if combined != original or any(not report["counts"]["tests"] for report in reports.values()):
+        raise RouteError("XCODE_BATCH_COUNT_MISMATCH")
+    return reports, batch_digest
+
+
+def _xcode_adapter_matches(root):
+    """Optimization is available only for the exact reviewed adapter bytes."""
+    candidate = root / XCODE_RECIPE_PREFIX[-1]
+    trusted = Path(__file__).resolve().with_name("ci-xcode-junit.py")
+    try:
+        return (candidate.is_file() and not candidate.is_symlink()
+                and candidate.resolve().is_relative_to(root)
+                and trusted.is_file() and not trusted.is_symlink()
+                and candidate.stat().st_size <= TARGET_BLOB_LIMIT
+                and candidate.read_bytes() == trusted.read_bytes())
+    except OSError:
+        return False
+
+
+def _run_xcode_batch(idx, total, group, root, io_lock, report_root):
+    """One native invocation, original per-lane evidence reconstructed from cases."""
+    identity = _xcode_recipe(group[0])[0]
+    targets = [target for lane in group for target in _xcode_recipe(lane)[1]]
+    cmd = [*XCODE_RECIPE_PREFIX, "--project", identity[0], "--scheme", identity[1]]
+    for target in targets:
+        cmd.extend(["--only-testing", target])
+    merged = dict(group[0], command=cmd,
+                  timeout_minutes=sum(lane["timeout_minutes"] for lane in group))
+    env = dict(os.environ)
+    env.pop("EG_CI_JUNIT_PATH", None)
+    with tempfile.TemporaryDirectory(prefix="xcode-batch-", dir=report_root) as directory:
+        directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            print("XCODE_BATCH_LANES=" + ",".join(lane["id"] for lane in group), file=sys.stderr)
+            outcome = _run_single_lane(idx, total, merged, root, False, io_lock,
+                                       setup_env=env, command_env=dict(env, EG_CI_JUNIT_PATH=str(Path(directory) / "junit.xml")))
+            reports = {}
+            digest = None
+            try:
+                fd = os.open("junit.xml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > JUNIT_REPORT_LIMIT:
+                        raise RouteError("XCODE_BATCH_REPORT_INVALID")
+                    raw = stream.read(JUNIT_REPORT_LIMIT + 1).decode("utf-8", "strict")
+                reports, digest = _xcode_partition_reports(raw, group)
+            except (OSError, UnicodeError, RouteError, ValueError) as exc:
+                print("XCODE_BATCH_REPORT_REJECTED: " + str(exc), file=sys.stderr)
+            return outcome, reports, digest
+        finally:
+            os.close(directory_fd)
+
+
 def run_accepted_v2(args):
     """Explicit, sequential local execution using the existing lane runner.
 
@@ -3995,11 +4136,18 @@ def run_accepted_v2(args):
     workspace_verified = True
     report_digests = set()
     io_lock = threading.Lock()
+    batch_groups = (_xcode_batch_groups(lanes) if args.collect_junit and skip_review is None
+                    and _xcode_adapter_matches(root) else [])
+    batch_by_lane = {lane["id"]: group for group in batch_groups for lane in group}
+    batch_results = {}
     for idx, lane in enumerate(lanes, start=1):
         row = {"id": lane["id"], "tier": lane["tier"], "status": "NOT_RUN",
                "command_exit_code": None, "duration_ms": None}
         rows.append(row)
         if stopped:
+            if lane["id"] in batch_results:
+                row["status"] = "BATCH_EXECUTED_NOT_ACCEPTED"
+                row["execution_batch"] = batch_results[lane["id"]][2]
             row["diagnostic"] = "EARLIER_LANE_OR_CHECKOUT_FAILED"
             continue
         try:
@@ -4022,9 +4170,29 @@ def run_accepted_v2(args):
                         stopped = str(exc)
                         row["diagnostic"] = stopped
                         continue
-                outcome, report = _run_lane_with_junit(idx, len(lanes), execution_lane, root, io_lock, report_root,
-                                                       skip_review=lane_review)
-            except OSError:
+                if lane["id"] in batch_by_lane:
+                    group = batch_by_lane[lane["id"]]
+                    if lane["id"] not in batch_results:
+                        if not _xcode_adapter_matches(root):
+                            raise RouteError("XCODE_BATCH_ADAPTER_CHANGED")
+                        batch_outcome, reports, batch_digest = _run_xcode_batch(
+                            idx, len(lanes), group, root, io_lock, report_root)
+                        binding = {"lane_ids": [member["id"] for member in group],
+                                   "report_sha256": batch_digest, "duration_ms": batch_outcome["duration_ms"]}
+                        for member in group:
+                            entry = reports.get(member["id"], {"status": "INVALID_TEST_REPORT",
+                                                               "counts": None, "report_sha256": None})
+                            if batch_outcome["exit_code"] and entry["status"] == "NONEMPTY_PASS_REPORTED":
+                                entry["status"] = "COMMAND_FAILED_REPORTED"
+                            batch_results[member["id"]] = (batch_outcome, entry, binding)
+                    outcome, report, binding = batch_results[lane["id"]]
+                    row["execution_batch"] = binding
+                    # Physical duration belongs to the shared invocation, not each logical row.
+                    outcome = dict(outcome, duration_ms=0)
+                else:
+                    outcome, report = _run_lane_with_junit(idx, len(lanes), execution_lane, root, io_lock, report_root,
+                                                           skip_review=lane_review)
+            except (OSError, RouteError):
                 stopped = "JUNIT_COLLECTION_IO_FAILURE"
                 row["status"] = "COMMAND_OUTCOME_UNKNOWN"
                 row["diagnostic"] = stopped
@@ -4168,8 +4336,22 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
             return False
     elif "skip_policy_execution" in receipt:
         return False
+    groups = {lane["id"]: [member["id"] for member in group]
+              for group in _xcode_batch_groups(specs) for lane in group}
+    by_id = {row["id"]: row for row in rows}
     digests = set()
     for spec, row in zip(specs, rows):
+        binding = row.get("execution_batch")
+        if "execution_batch" in row:
+            if (policy_expected is not None or not isinstance(binding, dict)
+                    or set(binding) != {"lane_ids", "report_sha256", "duration_ms"}
+                    or binding["lane_ids"] != groups.get(row["id"])
+                    or not isinstance(binding["report_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", binding["report_sha256"])
+                    or type(binding["duration_ms"]) is not int or binding["duration_ms"] < 0
+                    or row.get("duration_ms") != 0
+                    or any(by_id[lid].get("execution_batch") != binding for lid in binding["lane_ids"])):
+                return False
         tier = spec.get("tier")
         if (tier not in ("V0", "V1", "V2", "V3") or row.get("tier") != tier
                 or row.get("status") != "COMMAND_SEQUENCE_EXIT_ZERO"
