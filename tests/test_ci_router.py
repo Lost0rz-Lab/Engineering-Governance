@@ -3429,6 +3429,58 @@ class NodeJUnitAdapterTests(unittest.TestCase):
             self.assertEqual(git("status", "--porcelain", "--ignored"), "")
 
 
+class PythonEnvironmentAdapterTests(unittest.TestCase):
+    def adapter(self):
+        spec = importlib.util.spec_from_file_location(
+            "eg_python_env", SCRIPT.with_name("ci-python-env.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_prepare_once_for_identical_requirements_then_discard(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            requirement = root / "requirements.txt"
+            requirement.write_text("pytest>=8,<9\n")
+            calls = []
+
+            def install(argv, **kwargs):
+                calls.append(argv)
+                if argv[1:3] == ["-m", "venv"]:
+                    python = Path(argv[3]) / "bin/python"
+                    python.parent.mkdir(parents=True)
+                    python.touch()
+
+            with patch.object(adapter.subprocess, "run", side_effect=install):
+                first = adapter.prepare_environment(root, requirement, {})
+                second = adapter.prepare_environment(root, requirement, {})
+                self.assertEqual(first, second)
+                self.assertEqual(len(calls), 2)
+                requirement.write_text("pytest>=9,<10\n")
+                third = adapter.prepare_environment(root, requirement, {})
+                self.assertNotEqual(third, first)
+                self.assertEqual(len(calls), 4)
+            requirement.write_text("-r elsewhere.txt\n")
+            with self.assertRaises(ValueError):
+                adapter.prepare_environment(root, requirement, {})
+        self.assertFalse(root.exists())
+
+    def test_failed_install_is_not_reused(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            requirement = root / "requirements.txt"
+            requirement.write_text("pytest\n")
+            with patch.object(adapter.subprocess, "run",
+                              side_effect=subprocess.CalledProcessError(1, "venv")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    adapter.prepare_environment(root, requirement, {})
+            self.assertEqual(list(root.iterdir()), [requirement])
+
+
 class XcodeBatchExecutionTests(unittest.TestCase):
     @staticmethod
     def lane(lid, *classes, **overrides):
