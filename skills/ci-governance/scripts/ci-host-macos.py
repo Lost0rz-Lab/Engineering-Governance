@@ -104,7 +104,8 @@ def governance_checkout(governance, pin, env):
 
 
 ACCEPTED_CATALOG_PATHS = (".github/ci-capabilities.json",
-                          ".github/ci-capabilities-v2.preview.json")
+                          ".github/ci-capabilities-v2.preview.json",
+                          ".github/ci-capabilities-v2.json")
 
 
 def run_pilot(args, project, governance, runtime, env):
@@ -113,7 +114,7 @@ def run_pilot(args, project, governance, runtime, env):
     governance_checkout(governance, args.governance_sha, env)
     control = governance / "skills/ci-governance/scripts"
     router = load_module(control / "ci-router.py", "eg_mac_router")
-    host = load_module(control / "ci-host-shadow.py", "eg_mac_receipt")
+    host = load_module(control / "ci-host-v2.py", "eg_mac_v2_receipt")
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", args.default_branch, "--base", args.base,
               "--head", args.head, "--stage", args.stage,

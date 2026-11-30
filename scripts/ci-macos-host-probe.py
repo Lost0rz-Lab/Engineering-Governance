@@ -57,12 +57,18 @@ def fixture(root, recipe):
     policy = {"contract": "EG_SKIP_POLICY_V1", "lane_id": "unit",
               "rules": [{"classname": "tests.test_probe", "name": "test_optional",
                          "condition": "fixture-runtime-unavailable"}]}
-    write(root, ".github/ci-capabilities.json", json.dumps(catalog))
-    write(root, ".github/ci-skip-policy.json", json.dumps(policy))
+    catalog_path = ".github/ci-capabilities-v2.json" if recipe == "formal" else ".github/ci-capabilities.json"
+    write(root, catalog_path, json.dumps(catalog))
+    if recipe != "formal":
+        write(root, ".github/ci-skip-policy.json", json.dumps(policy))
     write(root, "pytest.ini", "[pytest]\n")
     write(root, "src/worker.py", "VALUE = 1\n")
-    write(root, "tests/test_probe.py", "import pytest\n\ndef test_pass(): pass\n"
-          "\n@pytest.mark.skip(reason='synthetic optional runtime absent')\ndef test_optional(): pass\n")
+    test_source = "import pytest\n\ndef test_pass(): pass\n"
+    if recipe == "formal":
+        test_source += "\ndef test_second(): pass\n"
+    else:
+        test_source += "\n@pytest.mark.skip(reason='synthetic optional runtime absent')\ndef test_optional(): pass\n"
+    write(root, "tests/test_probe.py", test_source)
     write(root, "tests/test_bridge.py", "def test_bridge(): pass\n")
     write(root, "examples/example.json", "{}\n")
     (root / "scripts").mkdir()
@@ -75,8 +81,9 @@ def fixture(root, recipe):
     git(root, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     write(root, "src/worker.py", "VALUE = 2\n")
     git(root, "commit", "-qam", "fixture candidate")
-    return base, git(root, "rev-parse", "HEAD"), hashlib.sha256(
-        (root / ".github/ci-skip-policy.json").read_bytes()).hexdigest()
+    policy_digest = (None if recipe == "formal" else hashlib.sha256(
+        (root / ".github/ci-skip-policy.json").read_bytes()).hexdigest())
+    return base, git(root, "rev-parse", "HEAD"), policy_digest
 
 
 def invoke(argv):
@@ -105,7 +112,7 @@ def main():
     evidence = []
     # Keep the tested fixture outside both Governance and the runner temp root.
     with tempfile.TemporaryDirectory(prefix="eg-mac-project-", dir=ROOT.parent) as directory:
-        for recipe in ("explicit", "dynamic"):
+        for recipe in ("formal", "explicit", "dynamic"):
             project = Path(directory) / recipe
             project.mkdir()
             base, head, policy = fixture(project, recipe)
@@ -114,7 +121,11 @@ def main():
                       "--base", base, "--head", head, "--default-branch", "main"]
             for label in LABELS:
                 common.extend(["--runner-label", label])
-            for mode in (("strict", "allowed", "denied") if recipe == "explicit" else ("allowed",)):
+            if recipe == "formal":
+                common.extend(["--config-path", ".github/ci-capabilities-v2.json"])
+            modes = (("strict",) if recipe == "formal" else
+                     ("strict", "allowed", "denied") if recipe == "explicit" else ("allowed",))
+            for mode in modes:
                 flags = [] if mode == "strict" else ["--policy-digest", policy,
                     "--policy-adapter-digest", bundle, "--policy-condition",
                     "fixture-runtime-unavailable=" + ("true" if mode == "allowed" else "false")]
@@ -127,11 +138,19 @@ def main():
                 row = receipt["lane_receipts"][0]
                 counts = row["test_report"]["counts"]
                 expected_passes = 1 if recipe == "explicit" else 2
-                require(counts == {"tests": expected_passes + 1, "passed": expected_passes,
-                                  "skipped": 1, "failures": 0, "errors": 0}, "unexpected real pytest counts")
+                expected_skips = 0 if recipe == "formal" else 1
+                require(counts == {"tests": expected_passes + expected_skips, "passed": expected_passes,
+                                  "skipped": expected_skips, "failures": 0, "errors": 0}, "unexpected real pytest counts")
                 require(result["governance_postcheck"] is True, "Governance postcheck failed")
                 require(result["merge_readiness"] == "UNVERIFIED", "unexpected Ready authority")
-                if mode == "allowed":
+                if recipe == "formal":
+                    require(rc == 0 and result["receipt_consistent"] is True
+                            and result["pilot_status"] == "COMMANDS_REPORTED"
+                            and plan["plan"]["config_path"] == ".github/ci-capabilities-v2.json"
+                            and row["test_report"]["status"] == "NONEMPTY_PASS_REPORTED"
+                            and "skip_policy_execution" not in receipt,
+                            "formal V2 strict execution rejected")
+                elif mode == "allowed":
                     require(rc == 0 and result["receipt_consistent"] is True
                             and result["pilot_status"] == "COMMANDS_REPORTED"
                             and row["policy_gate_status"] == "POLICY_PARTIAL_SKIP_ACCEPTED",
