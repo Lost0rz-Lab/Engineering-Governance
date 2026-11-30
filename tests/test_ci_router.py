@@ -3375,6 +3375,71 @@ class AcceptedPlanTests(unittest.TestCase):
         with self.assertRaises(ci.RouteError):
             self.plan(catalog(), ["src/worker.py"])
 
+    def test_accepted_main_scopes_bind_current_catalog_and_independent_comparison(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (repo / ".github").mkdir()
+            (repo / "src").mkdir()
+            source = repo / "src/worker.py"
+            source.write_text("x=1\n")
+            # The comparison commit has no V2 catalog. Only the current
+            # accepted default ref authorizes the new recipe.
+            git("add", "-A")
+            git("commit", "-qm", "old")
+            before = git("rev-parse", "HEAD")
+            cfg = self.cfg("domain")
+            cfg["tests"].pop()  # Merloom release has no special full lane
+            cfg["tests"][0]["paths"].append(".github/**")
+            cfg["tests"][1]["evidence_kind"] = "command"
+            cfg["tests"][2]["evidence_kind"] = "command"
+            cfg["tests"][2]["stages"] = ["ready", "release"]
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
+            source.write_text("x=2\n")
+            git("add", "-A")
+            git("commit", "-qm", "accepted main")
+            head = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", head)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            def invoke(*flags, mode="accepted-plan", target=head):
+                return subprocess.run([sys.executable, str(SCRIPT), mode, "--repo-root", d,
+                    "--trusted-ref", "auto", "--head", target, "--accepted-main", *flags],
+                    capture_output=True, text=True)
+            cases = [
+                (["--stage","milestone","--base",before], ["lint","unit"], before, "affected"),
+                (["--stage","focused","--focused-test","integration"], ["lint","integration"], head, "focused"),
+                (["--stage","release"], ["lint","unit","integration"], head, "full"),
+                (["--stage","none"], [], head, "affected"),
+            ]
+            for flags, expected, comparison, scope in cases:
+                proc = invoke(*flags)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                plan = json.loads(proc.stdout)
+                self.assertEqual(plan["selected_lane_ids"], expected)
+                self.assertEqual(plan["base"], comparison)
+                self.assertEqual(plan["config_ref"], head)
+                self.assertEqual(plan["scope"], scope)
+                self.assertTrue(plan["accepted_main"])
+                self.assertFalse(plan["full_suite_claim"])
+                run = invoke(*flags, "--expect-plan-sha256", plan["plan_sha256"],
+                    "--runner-label", "ubuntu-latest", "--collect-junit", mode="accepted-run")
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                receipt = json.loads(run.stdout)
+                self.assertTrue(ci.validate_accepted_v2_receipt(plan, receipt, ["ubuntu-latest"]))
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, dict(receipt, scope="domain"),
+                                                                ["ubuntu-latest"]))
+            for flags in (["--stage","milestone"], ["--stage","release","--base",before],
+                          ["--stage","none","--focused-test","unit"], ["--stage","focused"],
+                          ["--stage","focused","--focused-test","unknown"],
+                          ["--stage","release","--source-trust","fork"],
+                          ["--stage","release","--reviewed-catalog-sha256","a"*64]):
+                self.assertEqual(invoke(*flags).returncode, 2, flags)
+            self.assertEqual(invoke("--stage","release",target=before).returncode, 2)
+
     def test_cli_uses_accepted_default_catalog_and_never_runs_recipes(self):
         with tempfile.TemporaryDirectory() as d:
             repo = Path(d)
