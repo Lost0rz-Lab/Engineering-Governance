@@ -197,8 +197,8 @@ jobs:
         env:
           VWL_CI_TMPDIR: ${{ runner.temp }}/vwl-ci-tmp-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          set +e
-          /opt/homebrew/opt/python@3.12/bin/python3.12 - "$VWL_CI_TMPDIR" <<'PY'
+          set -e
+          /opt/homebrew/opt/python@3.12/bin/python3.12 - "$VWL_CI_TMPDIR" "$RUNNER_TEMP" <<'PY'
           import os
           import signal
           import subprocess
@@ -206,7 +206,16 @@ jobs:
           import time
           from pathlib import Path
 
-          temp_root = str(Path(sys.argv[1]).resolve()) + os.sep
+          root = Path(sys.argv[1])
+          parent = Path(sys.argv[2]).resolve(strict=True)
+          expected = f"vwl-ci-tmp-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          if root.name != expected or root.parent.resolve(strict=True) != parent or root.is_symlink():
+              raise SystemExit("refusing worker cleanup outside this CI attempt")
+          if not root.exists():
+              raise SystemExit(0)
+          if not root.is_dir() or root.stat().st_uid != os.getuid():
+              raise SystemExit("invalid CI temp root")
+          temp_root = str(root.resolve()) + os.sep
 
           def processes():
               result = subprocess.run(
