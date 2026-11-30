@@ -187,7 +187,7 @@ def reviewed_catalog_digest(env, identity):
     if not raw:
         return None
     fields = raw.split(":")
-    if (len(fields) != 3 or not SHA.fullmatch(fields[0])
+    if (len(fields) not in (3, 8) or not SHA.fullmatch(fields[0])
             or not SHA.fullmatch(fields[1]) or not DIGEST.fullmatch(fields[2])):
         raise HostedError("V2_HOST_INVALID_CATALOG_REVIEW_DECLARATION")
     if fields[:2] != [identity["base"], identity["pr_head"]]:
@@ -204,6 +204,8 @@ def run_hosted(env, project, governance):
     labels = identity["runner_labels"]
     reviewed = (reviewed_catalog_digest(env, identity)
                 if identity["source_trust"] == "internal" and not identity["accepted_main"] else None)
+    review_fields = env.get("EG_V2_CATALOG_REVIEW", "").split(":") if reviewed else []
+    onboarding = ":".join(review_fields[3:]) if len(review_fields) == 8 else None
     path = governance / "skills/ci-governance/scripts/ci-router.py"
     if not path.is_file() or path.is_symlink():
         raise HostedError("V2_HOST_ROUTER_UNAVAILABLE")
@@ -227,6 +229,8 @@ def run_hosted(env, project, governance):
     review_inert = {}
     if reviewed is not None:
         common.extend(["--reviewed-catalog-sha256", reviewed])
+        if onboarding is not None:
+            common.extend(["--reviewed-onboarding-evidence", onboarding])
         if identity["execution_profile"] == "PRIVATE_MAC" and identity["repository"] == VWL_REPO:
             review_inert = router._verify_inert_gitlinks(project, {"base": identity["base"],
                 "head": identity["tested_merge"]}, list(VWL_INERT_PINS))
@@ -288,7 +292,8 @@ def run_hosted(env, project, governance):
                        EG_CI_ACCEPTED_BASE=identity["config_ref"])
         rc, receipt = command_json(entry + ["accepted-run"] + common + flags, run_env)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
-        plan, receipt, labels, reviewed_catalog_sha256=reviewed)
+        plan, receipt, labels, reviewed_catalog_sha256=reviewed,
+        reviewed_onboarding_evidence=onboarding)
     if inert_pins:
         consistent = consistent and receipt.get("host_declared_inert_gitlinks") == inert_pins
     try:
