@@ -5317,6 +5317,52 @@ class AcceptedRunTests(unittest.TestCase):
                 with self.assertRaisesRegex(host.HostError, "UNAPPROVED_CATALOG_PATH"):
                     host.run_pilot(args, root, ROOT, runtime, env)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX host contract fixture")
+    def test_macos_formal_v2_catalog_executes_without_shadow_runtime(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        host_spec = importlib.util.spec_from_file_location("eg_mac_native", SCRIPT.with_name("ci-host-macos.py"))
+        host = importlib.util.module_from_spec(host_spec)
+        host_spec.loader.exec_module(host)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            git, _, _, _, _ = self.fixture(root, behavior="junit-pass")
+            path = ".github/ci-capabilities-v2.json"
+            git("checkout", "-q", "refs/remotes/origin/main")
+            (root / path).write_bytes((root / ".github/ci-capabilities.json").read_bytes())
+            git("add", path)
+            git("commit", "-qm", "formal catalog")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            (root / "src/worker.py").write_text("x=3\n")
+            git("commit", "-qam", "formal candidate")
+            head = git("rev-parse", "HEAD")
+            args = SimpleNamespace(governance_sha="a"*40, default_branch="main", base=base,
+                                   head=head, stage="ready", config_path=path, allow_inert_gitlink=[],
+                                   policy_digest="", policy_adapter_digest="", policy_condition=[],
+                                   execute=False, expect_plan_sha256="", expect_pilot_sha256="")
+            runtime = {"runner_labels": ["ubuntu-latest"]}
+            env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
+            env.update(TMPDIR=d, PYTHONDONTWRITEBYTECODE="1")
+            original = host.load_module
+            def load(path, name):
+                self.assertNotEqual(path.name, "ci-host-shadow.py")
+                return original(path, name)
+            with patch.object(host, "governance_checkout"), patch.object(host, "load_module", side_effect=load):
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertEqual(result["plan"]["config_path"], path)
+                self.assertEqual(result["pilot_status"], "PLAN_REVIEW_ONLY")
+                args.execute = True
+                args.expect_plan_sha256 = result["plan"]["plan_sha256"]
+                args.expect_pilot_sha256 = result["pilot_sha256"]
+                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
+                self.assertEqual(rc, 0)
+                self.assertTrue(result["receipt_consistent"])
+                self.assertEqual(result["command_receipt"]["reported_test_status"],
+                                 "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
+                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+
     def test_macos_host_preflight_and_environment_boundaries(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -5473,19 +5519,27 @@ class AcceptedRunTests(unittest.TestCase):
         bundle = probe.digest({name: ci.hashlib.sha256((ROOT / "scripts" / name).read_bytes()).hexdigest()
                                for name in probe.ADAPTERS})
         with tempfile.TemporaryDirectory() as d:
-            for recipe in ("explicit", "dynamic"):
+            for recipe in ("formal", "explicit", "dynamic"):
                 with self.subTest(recipe=recipe):
                     project = (Path(d) / recipe).resolve()
                     project.mkdir()
                     base, head, policy = probe.fixture(project, recipe)
+                    config_path = ".github/ci-capabilities-v2.json" if recipe == "formal" else ".github/ci-capabilities.json"
                     proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "accepted-plan",
                         "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
-                        "--base", base, "--head", head, "--stage", "ready"], capture_output=True, text=True)
+                        "--base", base, "--head", head, "--stage", "ready", "--config-path", config_path],
+                        capture_output=True, text=True)
                     self.assertEqual(proc.returncode, 0, proc.stderr)
                     plan = json.loads(proc.stdout)
                     self.assertEqual(plan["selected_lane_ids"], ["unit"])
                     self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW")
                     self.assertEqual(ci._verify_accepted_checkout(project, plan), project)
+                    self.assertEqual(plan["config_path"], config_path)
+                    if recipe == "formal":
+                        self.assertIsNone(policy)
+                        self.assertFalse((project / ".github/ci-skip-policy.json").exists())
+                        self.assertNotIn("pytest.mark.skip", (project / "tests/test_probe.py").read_text())
+                        continue
                     review = ci._load_skip_policy_review(project, plan, policy, ["fixture-runtime-unavailable=true"])
                     lane = ci._policy_lane_recipe(project, plan, review, bundle)
                     self.assertEqual(lane["command"][:4],
