@@ -4080,6 +4080,9 @@ class V2HostedExecutionTests(unittest.TestCase):
         if vwl_gitlink:
             git(project, "update-index", "--add", "--cacheinfo",
                 "160000,cce58a5b59303c9bd63d12f23afe6a49a4a80c59,third_party/voxcpm")
+            # An uninitialized checkout has an empty directory; without it,
+            # git commit -a would record a deletion instead of an inert gitlink.
+            (project / "third_party/voxcpm").mkdir(parents=True)
         git(project, "commit", "-qm", "accepted")
         base = git(project, "rev-parse", "HEAD")
         git(project, "update-ref", "refs/remotes/origin/main", base)
