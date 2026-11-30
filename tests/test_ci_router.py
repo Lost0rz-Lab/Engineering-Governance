@@ -2130,6 +2130,25 @@ class DomainPlanPreviewTests(unittest.TestCase):
         self.assertEqual(self.ids(p), ["rfq-domain", "rfq-publication"])
         self.assertNotIn("full", self.ids(p))
 
+    def test_contract_edges_are_matched_once_per_path_across_integration_lanes(self):
+        from unittest.mock import patch
+        cfg = self.cfg()
+        # Use a distinct consumer glob, not shared by any lane filter.
+        pattern = "api/rf*.json"
+        cfg["domains"][0]["contract_consumers"]["publication"] = [pattern]
+        cfg["domains"][0]["public_contracts"].append(pattern)
+        original = next(x for x in cfg["tests"] if x["id"] == "rfq-publication")
+        original["integration_trigger"] = "contract_impact"
+        cfg["tests"].append({**original, "id": "rfq-publication-second"})
+        records = ci.classification_preview(cfg, ["api/rfq.json"], "a"*40, "b"*40, "digest")
+        with patch.object(ci, "match", wraps=ci.match) as calls:
+            plan = ci.domain_plan_preview(cfg, records)
+        self.assertEqual(self.ids(plan), ["rfq-domain", "rfq-publication", "rfq-publication-second"])
+        self.assertEqual(plan["path_impacts"][0]["consumer_domains"], ["publication"])
+        self.assertEqual(plan["mapping_issues"], [])
+        self.assertEqual(sum(call.args == (pattern, "api/rfq.json")
+                             for call in calls.call_args_list), 1)
+
     def test_multi_domain_integration_requires_lane_matched_evidence(self):
         cfg = self.cfg()
         integration = next(x for x in cfg["tests"] if x["id"] == "rfq-publication")
