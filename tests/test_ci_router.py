@@ -3591,6 +3591,23 @@ class NodeWorkspaceAdapterTests(unittest.TestCase):
         spec.loader.exec_module(adapter)
         return adapter
 
+    def test_relocatable_workspace_through_aliased_parent(self):
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            physical = root / "physical"
+            physical.mkdir()
+            template = physical / "template"
+            template.mkdir()
+            (template / "pkg").mkdir()
+            (template / "link").symlink_to("pkg")
+            alias = root / "alias"
+            alias.symlink_to(physical, target_is_directory=True)
+            adapter.check_relocatable(alias / "template")
+            (template / "escape").symlink_to("..")
+            with self.assertRaises(ValueError):
+                adapter.check_relocatable(alias / "template")
+
     def test_workspace_copies_do_not_mutate_template_or_each_other(self):
         from unittest.mock import patch
         adapter = self.adapter()
@@ -3755,6 +3772,33 @@ class PythonEnvironmentAdapterTests(unittest.TestCase):
                     self.assertNotIn("EG_CI_JUNIT_PATH", call.args[2])
                     self.assertNotIn("PYTHONPATH", call.args[2])
             self.assertEqual(list(shared.iterdir()), [])
+
+    def test_cli_canonicalizes_dependency_root_before_suite(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d).resolve()
+            root = outer / "project"
+            root.mkdir()
+            physical = outer / "physical"
+            physical.mkdir()
+            shared = physical / "dependencies"
+            shared.mkdir(mode=0o700)
+            alias = outer / "alias"
+            alias.symlink_to(physical, target_is_directory=True)
+            report = outer / "report"
+            report.mkdir()
+            env = {"EG_CI_DEPENDENCY_ROOT": str(alias / "dependencies"),
+                   "EG_CI_JUNIT_PATH": str(report / "junit.xml"),
+                   "EG_CI_ACCEPTED_BASE": "a"*40}
+            argv = ["adapter", "--requirements","requirements.txt",
+                    "--script","runner.py","--suite","sample"]
+            with patch.object(adapter.Path,"cwd",return_value=root), \
+                    patch.object(adapter,"git",side_effect=[str(root),""]), \
+                    patch.object(adapter,"run_suite",return_value=0) as run, \
+                    patch.dict(os.environ,env), patch.object(sys,"argv",argv):
+                self.assertEqual(adapter.main(),0)
+            self.assertEqual(run.call_args.args[1],shared.resolve())
 
     def test_failed_install_is_not_reused(self):
         from unittest.mock import patch
