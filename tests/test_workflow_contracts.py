@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -507,6 +508,10 @@ class WorkflowContractTests(unittest.TestCase):
             ({"EG_WORKFLOW_REF": "refs/heads/main"}, False),
             ({"EG_ROUTER_SHA": "invalid"}, False),
             ({"GITHUB_EVENT_NAME": "pull_request_target"}, False),
+            ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "EG_PR_DRAFT": "", "EG_HEAD_REPO": "", "EG_BASE_REPO": "", "EG_BASE_REF": ""}, True),
+            ({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/main"}, True),
+            ({"GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/feature"}, False),
+            ({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/tags/main"}, False),
         ):
             with self.subTest(overrides=overrides):
                 proc = subprocess.run(["bash", "-c", script],
@@ -523,6 +528,62 @@ class WorkflowContractTests(unittest.TestCase):
                                                    GITHUB_STEP_SUMMARY=summary),
                                           capture_output=True, text=True)
                     self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
+
+    def test_hosted_accepted_main_reuses_native_scope_and_rejects_invalid_context(self):
+        path = ROOT / "skills/ci-governance/scripts/ci-host-v2.py"
+        spec = importlib.util.spec_from_file_location("eg_hosted_main_contract", path)
+        host = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(host)
+        tested, base, pin = "a" * 40, "b" * 40, "c" * 40
+        repo = "example/project"
+        env = dict(GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY=repo,
+                   GITHUB_REF="refs/heads/main", GITHUB_SHA=tested,
+                   GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1",
+                   EG_DEFAULT_BRANCH="main", EG_ROUTER_SHA=pin,
+                   EG_WORKFLOW_REPO=host.REPOSITORY, EG_WORKFLOW_PATH=host.WORKFLOW,
+                   EG_WORKFLOW_REF=host.REPOSITORY + "/" + host.WORKFLOW + "@" + pin,
+                   EG_HOSTED_RUNNER="macos-26", RUNNER_ENVIRONMENT="github-hosted",
+                   RUNNER_OS="macOS", RUNNER_ARCH="ARM64",
+                   EG_EVENT_BEFORE=base, EG_STAGE="auto")
+
+        def fake_git(root, *args, env=None):
+            if args == ("rev-parse", "HEAD"):
+                return tested
+            if args == ("rev-parse", "--verify", "refs/remotes/origin/main^{commit}"):
+                return tested
+            if args[0] == "check-ref-format":
+                return ""
+            if args == ("merge-base", "--all", base, tested):
+                return base
+            raise AssertionError(args)
+
+        with mock.patch.object(host, "git", side_effect=fake_git), mock.patch.object(host, "governance_check"):
+            for override, stage, expected_base in (
+                ({}, "milestone", base),
+                ({"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "none"}, "none", tested),
+                ({"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "focused", "EG_FOCUSED_TEST": "smoke"}, "focused", tested),
+                ({"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "ready", "EG_COMPARISON_BASE": base}, "ready", base),
+                ({"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "release"}, "release", tested),
+            ):
+                with self.subTest(override=override):
+                    identity = host.host_identity(dict(env, **override), ROOT, ROOT, {})
+                    self.assertEqual(identity["stage"], stage)
+                    self.assertEqual(identity["base"], expected_base)
+                    self.assertEqual(identity["config_ref"], tested)
+                    self.assertEqual(identity["source_trust"], "internal")
+                    self.assertTrue(identity["accepted_main"])
+                    self.assertEqual(identity["runner_labels"], ["macos-26"])
+            for override in (
+                {"GITHUB_REF": "refs/heads/feature"},
+                {"GITHUB_REF": "refs/tags/main"},
+                {"EG_EVENT_BEFORE": "0" * 40},
+                {"EG_STAGE": "focused", "EG_FOCUSED_TEST": "smoke"},
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "focused"},
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "ready"},
+                {"GITHUB_EVENT_NAME": "workflow_dispatch", "EG_STAGE": "none", "EG_COMPARISON_BASE": base},
+            ):
+                with self.subTest(override=override), self.assertRaises(host.HostedError):
+                    host.host_identity(dict(env, **override), ROOT, ROOT, {})
 
     def test_private_mac_entry_has_fixed_repository_and_group_before_allocation(self):
         workflow = (ROOT / ".github/workflows/ci-v2-private-macos.yml").read_text(encoding="utf-8")
