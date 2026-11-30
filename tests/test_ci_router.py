@@ -3373,6 +3373,62 @@ class V2CatalogCheckTests(unittest.TestCase):
             self.assertIn("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG", proc.stderr)
 
 
+class NodeJUnitAdapterTests(unittest.TestCase):
+    def adapter(self):
+        spec = importlib.util.spec_from_file_location("eg_node_junit", SCRIPT.with_name("ci-node-junit.py"))
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_node_native_flat_and_nested_report_reuses_router_counts(self):
+        adapter = self.adapter()
+        raw = b'<testsuites><testcase name="a" classname="test"/><testsuite name="group" tests="2"><testcase name="a"/><testcase name="b"><skipped type="todo"/></testcase></testsuite><!-- tests 3 --></testsuites>'
+        rows = adapter.normalize(raw, "tests/a.test.js")
+        rows.update(adapter.normalize(b'<testsuites><testcase name="a"/></testsuites>', "tests/b.test.js"))
+        payload, passed = adapter.junit(rows)
+        counts, _ = ci._junit_counts(payload.decode())
+        self.assertFalse(passed)
+        self.assertEqual(counts, {"tests": 4, "passed": 3, "failures": 0, "errors": 0, "skipped": 1})
+
+    def test_node_native_report_rejects_empty_duplicate_and_conflicting_results(self):
+        adapter = self.adapter()
+        for raw in (b'<testsuites/>',
+                    b'<testsuites><testcase name="x"/><testcase name="x"/></testsuites>',
+                    b'<testsuites><testcase name="x" failure="oops"/></testsuites>',
+                    b'<testsuites><testcase name="x"><failure/><skipped/></testcase></testsuites>',
+                    b'<!DOCTYPE testsuites><testsuites><testcase name="a"/></testsuites>'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                adapter.normalize(raw, "tests/a.test.js")
+
+    def test_node_adapter_real_subprocess_when_node22_available(self):
+        import shutil
+        node = shutil.which("node")
+        # Keep portable Python contract tests usable without a Node runtime.
+        if not node or not subprocess.check_output([node, "--version"], text=True).startswith("v22."):
+            return
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "project"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "tests").mkdir()
+            (root / "tests/a.test.js").write_text("const {test}=require('node:test'); test('a',()=>{});")
+            (root / "tests/b.test.js").write_text("const {test}=require('node:test'); test('a',()=>{});")
+            git("add", "-A")
+            git("commit", "-qm", "fixture")
+            report = Path(d) / "junit.xml"
+            proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT.with_name("ci-node-junit.py")), "--full"],
+                                  cwd=root, env=dict(os.environ, EG_CI_JUNIT_PATH=str(report)),
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            counts, _ = ci._junit_counts(report.read_text())
+            self.assertEqual(counts["passed"], 2)
+            self.assertEqual(git("status", "--porcelain", "--ignored"), "")
+
+
 class XcodeJUnitAdapterTests(unittest.TestCase):
     def fixture(self):
         spec = importlib.util.spec_from_file_location(
