@@ -21,7 +21,7 @@ Modular AI engineering **Skills, methods, and proportional verification**—stru
 ## Risk & Verification Layering
 
 - **Action risk (`G0`–`G3`):** `G0` read-only; `G1` localized recoverable fix; `G2` cross-module/contract edit (verify caller compatibility + `V2` integration); `G3` privilege, secrets, security trust, destructive data, or irreversible prod effects (pause for explicit owner confirmation).
-- **Test cadence (`V0`–`V3`):** `ci-router.py` separates `draft` (deferred), `focused` (single lane), `milestone` (`V1`/`V2` fast feedback), `ready` (`V1`–`V3` with `supersedes` deduplication), and `release` (complete catalog).
+- **Test cadence (`V0`–`V3`):** native V2 separates explicit preview scopes (including focused and full) from accepted committed affected plans (milestone/ready). Stage, path, change status, Domain and declared prerequisites determine selection; full scope is explicit, not a fallback. `supersedes` is review evidence, not automatic execution pruning. Existing downstream V1 pins are unchanged until each project adopts V2.
 
 ## Standard Toggleable Plugin Installation
 
