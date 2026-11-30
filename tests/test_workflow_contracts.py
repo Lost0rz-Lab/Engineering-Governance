@@ -552,7 +552,8 @@ class WorkflowContractTests(unittest.TestCase):
         for overrides, success in (
             ({}, True), ({"EG_PR_DRAFT": "true"}, False),
             ({"RUNNER_ENVIRONMENT": "self-hosted"}, False),
-            ({"RUNNER_OS": "macOS"}, False), ({"EG_HEAD_REPO": "fork/project"}, False),
+            ({"RUNNER_OS": "macOS"}, False), ({"EG_HEAD_REPO": "fork/project"}, True),
+            ({"EG_HEAD_REPO": "malformed"}, False), ({"EG_BASE_REPO": "fork/project"}, False),
             ({"EG_BASE_REF": "other"}, False), ({"EG_WORKFLOW_REPO": "other/repo"}, False),
             ({"EG_WORKFLOW_PATH": ".github/workflows/other.yml"}, False),
             ({"EG_WORKFLOW_REF": "refs/heads/main"}, False),
