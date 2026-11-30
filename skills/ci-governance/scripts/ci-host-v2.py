@@ -14,7 +14,7 @@ import sys
 REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
 CATALOG = ".github/ci-capabilities-v2.json"
-LABELS = ["ubuntu-latest"]
+HOSTED_RUNNERS = {"ubuntu-latest": ("Linux", None), "macos-26": ("macOS", "ARM64")}
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_RECEIPT_BYTES = 2_000_000
@@ -36,11 +36,21 @@ def isolated_environment(env):
     return child
 
 
+def hosted_runner_labels(env):
+    """Only fixed ephemeral GitHub-hosted platforms are executable."""
+    label = env.get("EG_HOSTED_RUNNER", "")
+    platform = HOSTED_RUNNERS.get(label)
+    if (platform is None or env.get("RUNNER_ENVIRONMENT") != "github-hosted"
+            or env.get("RUNNER_OS") != platform[0]
+            or (platform[1] is not None and env.get("RUNNER_ARCH") != platform[1])):
+        raise HostedError("V2_HOST_UNAPPROVED_HOSTED_RUNNER")
+    return [label]
+
+
 def host_identity(env, project, governance, child):
     """Bind GitHub-declared facts to exact checked-out commits; not attestation."""
+    labels = hosted_runner_labels(env)
     if (env.get("GITHUB_EVENT_NAME") != "pull_request"
-            or env.get("RUNNER_ENVIRONMENT") != "github-hosted"
-            or env.get("RUNNER_OS") != "Linux"
             or env.get("EG_PR_DRAFT") != "false"):
         raise HostedError("V2_HOST_REQUIRES_HOSTED_READY_PR")
     repo = env.get("GITHUB_REPOSITORY", "")
@@ -73,7 +83,7 @@ def host_identity(env, project, governance, child):
             "source_trust": "internal" if head_repo == repo else "fork",
             "default_branch": branch, "base": base, "pr_head": head,
             "tested_merge": tested, "governance_sha": pin, "run_id": run_id,
-            "run_attempt": attempt, "runner_labels": list(LABELS), "catalog_path": CATALOG}
+            "run_attempt": attempt, "runner_labels": labels, "catalog_path": CATALOG}
 
 
 def governance_check(governance, pin, child):
@@ -123,6 +133,7 @@ def run_hosted(env, project, governance):
         raise HostedError("V2_HOST_REQUIRES_SEPARATE_CHECKOUTS")
     child = isolated_environment(env)
     identity = host_identity(env, project, governance, child)
+    labels = identity["runner_labels"]
     reviewed = reviewed_catalog_digest(env, identity) if identity["source_trust"] == "internal" else None
     path = governance / "skills/ci-governance/scripts/ci-router.py"
     if not path.is_file() or path.is_symlink():
@@ -167,13 +178,13 @@ def run_hosted(env, project, governance):
             or not router.accepted_plan_digest_valid(plan)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or not isinstance(plan.get("lane_specs"), list)
-            or any(not isinstance(lane, dict) or lane.get("runner") != LABELS
+            or any(not isinstance(lane, dict) or lane.get("runner") != labels
                    for lane in plan["lane_specs"])):
         raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
     rc, receipt = command_json(entry + ["accepted-run"] + common + [
-        "--expect-plan-sha256", digest, "--runner-label", LABELS[0], "--collect-junit"], child)
+        "--expect-plan-sha256", digest, "--runner-label", labels[0], "--collect-junit"], child)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
-        plan, receipt, LABELS, reviewed_catalog_sha256=reviewed)
+        plan, receipt, labels, reviewed_catalog_sha256=reviewed)
     try:
         governance_check(governance, identity["governance_sha"], child)
         postcheck = True

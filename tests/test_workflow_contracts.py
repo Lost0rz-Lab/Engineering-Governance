@@ -466,7 +466,9 @@ class WorkflowContractTests(unittest.TestCase):
                           "secrets:", "ci-host-shadow.py", "ci-router-reusable.yml",
                           "EG Ready verification", "continue-on-error:"):
             self.assertNotIn(forbidden, workflow)
-        self.assertEqual(workflow.count("runs-on: ubuntu-latest"), 2)
+        self.assertEqual(workflow.count("runs-on: ubuntu-latest"), 1)
+        self.assertIn("runs-on: ${{ inputs.hosted_runner == 'macos-26' && 'macos-26' || 'ubuntu-latest' }}", workflow)
+        self.assertIn("default: ubuntu-latest", workflow)
         self.assertEqual(workflow.count("persist-credentials: false"), 2)
         self.assertEqual(workflow.count("submodules: false"), 2)
         self.assertEqual(workflow.count("lfs: false"), 2)
@@ -483,7 +485,7 @@ class WorkflowContractTests(unittest.TestCase):
         workflow_repo = "Lost0rz-Lab/Engineering-Governance"
         path = ".github/workflows/ci-v2-reusable.yml"
         env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", EG_PR_DRAFT="false",
-                   RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux",
+                   RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Linux", EG_HOSTED_RUNNER="ubuntu-latest",
                    EG_HEAD_REPO=repo, EG_BASE_REPO=repo, GITHUB_REPOSITORY=repo,
                    EG_DEFAULT_BRANCH="main", EG_BASE_REF="main", EG_WORKFLOW_REPO=workflow_repo,
                    EG_WORKFLOW_PATH=path, EG_ROUTER_SHA=pin,
@@ -491,7 +493,13 @@ class WorkflowContractTests(unittest.TestCase):
         for overrides, success in (
             ({}, True), ({"EG_PR_DRAFT": "true"}, False),
             ({"RUNNER_ENVIRONMENT": "self-hosted"}, False),
-            ({"RUNNER_OS": "macOS"}, False), ({"EG_HEAD_REPO": "fork/project"}, True),
+            ({"RUNNER_OS": "macOS"}, False),
+            ({"EG_HOSTED_RUNNER": "macos-26", "RUNNER_OS": "macOS", "RUNNER_ARCH": "ARM64"}, True),
+            ({"EG_HOSTED_RUNNER": "macos-26", "RUNNER_OS": "macOS", "RUNNER_ARCH": "X64"}, False),
+            ({"EG_HOSTED_RUNNER": "macos-26"}, False),
+            ({"EG_HOSTED_RUNNER": "macmini-shared"}, False),
+            ({"EG_HOSTED_RUNNER": ""}, False),
+            ({"EG_HEAD_REPO": "fork/project"}, True),
             ({"EG_HEAD_REPO": "malformed"}, False), ({"EG_BASE_REPO": "fork/project"}, False),
             ({"EG_BASE_REF": "other"}, False), ({"EG_WORKFLOW_REPO": "other/repo"}, False),
             ({"EG_WORKFLOW_PATH": ".github/workflows/other.yml"}, False),
