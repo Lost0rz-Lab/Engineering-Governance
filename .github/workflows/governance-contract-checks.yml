@@ -322,6 +322,13 @@ jobs:
     with:
       capabilities_path: scripts/self-shadow-capabilities.json
 
+  native-v2-acceptance:
+    name: Native V2 execution acceptance
+    # One real execution of the already accepted formal V2 catalog. No
+    # legacy-plan comparison or test-selection crosswalk.
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'ci/v2-native-execution-acceptance-20261130' && github.event.pull_request.base.ref == github.event.repository.default_branch
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@90578e82cb3f54b89765115b8d2da838d0a77538
+
   ready-result:
     name: Governance Ready result
     needs: [select-engine, contracts, v2-candidate]
