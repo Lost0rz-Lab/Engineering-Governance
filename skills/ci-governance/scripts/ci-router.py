@@ -158,7 +158,7 @@ def changes(repo, base, head, include_worktree=False, *, entries=None):
     return sorted(set(paths))
 
 
-def removed_paths(repo, base, head, include_worktree=False, *, entries=None):
+def removed_paths(repo, base, head, include_worktree=False, *, entries=None, tree_reads=None):
     """Return paths deleted (or moved away via rename) that no longer exist at target."""
     candidates = []
     for status, names in (entries if entries is not None else
@@ -173,7 +173,7 @@ def removed_paths(repo, base, head, include_worktree=False, *, entries=None):
             if not (repo / p).exists() and not (repo / p).is_symlink()
         ]
     else:
-        head_tracked = set(tracked_files(repo, head))
+        head_tracked = set(tracked_entries(repo, head, tree_reads=tree_reads)[0])
         confirmed = [p for p in candidates if p not in head_tracked]
     return sorted(set(confirmed))
 
@@ -884,7 +884,7 @@ def validate_preview_catalog(config):
     return config
 
 
-def preview_executable_paths(repo, base, head, changed, include_worktree=False):
+def preview_executable_paths(repo, base, head, changed, include_worktree=False, *, tree_reads=None):
     """Preserve executable mode evidence from both ends and the local index/worktree."""
     changed = set(changed)
     if not changed:
@@ -892,7 +892,9 @@ def preview_executable_paths(repo, base, head, changed, include_worktree=False):
     compare_ref = git(repo, "merge-base", base, head).decode().strip() if base != head else base
     executable = set()
     # Use NUL-delimited metadata, not filesystem contents or shell path expansion.
-    sources = [git(repo, "ls-tree", "-r", "-z", ref) for ref in {compare_ref, head}]
+    sources = [(_committed_tree_raw(repo, ref, tree_reads) if tree_reads is not None
+                else git(repo, "ls-tree", "-r", "-z", ref))
+               for ref in {compare_ref, head}]
     if include_worktree:
         sources.append(git(repo, "ls-files", "--stage", "-z"))
     for raw in sources:
@@ -1073,6 +1075,20 @@ def domain_plan_preview(config, classification, *, stage="ready", scope="affecte
         raise RouteError("DOMAIN_PLAN_REQUIRES_V2_DOMAIN")
     return _affected_plan_preview(config, classification, stage=stage, scope=scope,
                                   domain=domain, focused=focused, source_trust=source_trust)
+
+
+def _propagate_blocked_prerequisites(lanes, reasons, blocked):
+    """Propagate along reverse edges once, preserving original block reasons."""
+    dependents = {}
+    for lid in reasons:
+        for dep in lanes[lid].get("requires", []):
+            dependents.setdefault(dep, []).append(lid)
+    pending = list(blocked)
+    for dep in pending:
+        for lid in dependents.get(dep, []):
+            if lid not in blocked:
+                blocked[lid] = "PREREQUISITE_BLOCKED"
+                pending.append(lid)
 
 
 def _affected_plan_preview(config, classification, *, stage="ready", scope="affected",
@@ -1262,13 +1278,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
                 expand(dep)
     for lid in list(reasons):
         expand(lid)
-    changed = True
-    while changed:
-        changed = False
-        for lid in reasons:
-            if lid not in blocked and any(dep in blocked for dep in lanes[lid].get("requires", [])):
-                blocked[lid] = "PREREQUISITE_BLOCKED"
-                changed = True
+    _propagate_blocked_prerequisites(lanes, reasons, blocked)
     for lid, code in sorted(blocked.items()):
         issue(code, lane=lid)
     # Do not run standalone prerequisites of a blocked root merely because
@@ -3465,11 +3475,26 @@ def select(config, changed, stage, base, head, digest, focused="",
             "config_source": "ACCEPTED_BASE" if base != "LOCAL" else "LOCAL_FILE"}
 
 
-def tracked_entries(repo, ref=""):
+def _committed_tree_raw(repo, ref, tree_reads=None):
+    """Read tree bytes; reuse only within one caller-owned immutable plan."""
+    if tree_reads is not None:
+        if not SHA.fullmatch(ref):
+            raise RouteError("INVALID_REF")
+        if ref in tree_reads:
+            return tree_reads[ref]
+    tree_sha = git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{tree}").decode().strip()
+    raw = git(repo, "ls-tree", "-r", "-z", tree_sha)
+    if tree_reads is not None:
+        if raw and not raw.endswith(b"\0"):
+            raise RouteError("TRUNCATED_MODE_EVIDENCE")
+        tree_reads[ref] = raw
+    return raw
+
+
+def tracked_entries(repo, ref="", *, tree_reads=None):
     """Return (tracked_paths, nonregular_paths) at ref or index/working tree."""
     if ref:
-        tree_sha = git(repo, "rev-parse", "--verify", "--end-of-options", ref + "^{tree}").decode().strip()
-        raw = git(repo, "ls-tree", "-r", "-z", tree_sha)
+        raw = _committed_tree_raw(repo, ref, tree_reads)
     else:
         raw = git(repo, "ls-files", "--stage", "-z")
     paths = []
@@ -4033,8 +4058,9 @@ def run_accepted_v2_plan(args):
         raise RouteError("ACCEPTED_PLAN_HEAD_REQUIRES_ACCEPTED_ANCESTOR")
     if not safe_path(args.config_path):
         raise RouteError("INVALID_CONFIG_PATH")
+    tree_reads = {}
     for ref in (base, head):
-        tracked, special = tracked_entries(repo, ref)
+        tracked, special = tracked_entries(repo, ref, tree_reads=tree_reads)
         if args.config_path not in tracked or args.config_path in special:
             raise RouteError("ACCEPTED_PLAN_REQUIRES_REGULAR_CATALOG")
     config, digest = read_catalog(repo, base, args.config_path, "base")
@@ -4069,8 +4095,8 @@ def run_accepted_v2_plan(args):
         raise RouteError("V2_CATALOG_REVIEW_REQUIRES_CHANGED_CATALOG")
     cls = classification_preview(config, changed, base, head, digest,
         nonregular_paths=nonregular_changes(repo, base, head),
-        removed_paths=removed_paths(repo, base, head, entries=entries),
-        executable_paths=preview_executable_paths(repo, base, head, changed),
+        removed_paths=removed_paths(repo, base, head, entries=entries, tree_reads=tree_reads),
+        executable_paths=preview_executable_paths(repo, base, head, changed, tree_reads=tree_reads),
         change_events=preview_change_events(repo, base, head, changed, entries=entries))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
