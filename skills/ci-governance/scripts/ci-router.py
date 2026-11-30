@@ -4140,8 +4140,9 @@ def run_accepted_v2(args):
     workspace_verified = True
     report_digests = set()
     io_lock = threading.Lock()
-    batch_groups = (_xcode_batch_groups(lanes) if args.collect_junit and skip_review is None
-                    and _xcode_adapter_matches(root, plan["base"]) else [])
+    batch_groups = _xcode_batch_groups(lanes) if args.collect_junit and skip_review is None else []
+    if batch_groups and not _xcode_adapter_matches(root, plan["base"]):
+        batch_groups = []
     batch_by_lane = {lane["id"]: group for group in batch_groups for lane in group}
     batch_results = {}
     for idx, lane in enumerate(lanes, start=1):
@@ -4150,8 +4151,9 @@ def run_accepted_v2(args):
         rows.append(row)
         if stopped:
             if lane["id"] in batch_results:
-                row["status"] = "BATCH_EXECUTED_NOT_ACCEPTED"
-                row["execution_batch"] = batch_results[lane["id"]][2]
+                outcome, report, binding = batch_results[lane["id"]]
+                row.update(status="BATCH_EXECUTED_NOT_ACCEPTED", command_exit_code=outcome["exit_code"],
+                           duration_ms=0, test_report=report, execution_batch=binding)
             row["diagnostic"] = "EARLIER_LANE_OR_CHECKOUT_FAILED"
             continue
         try:
