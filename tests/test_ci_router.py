@@ -4710,6 +4710,51 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
                 self.assertEqual(receipt["pruned_lane_ids"], [])
 
+    def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
+        import copy
+        import hashlib
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                _, _, run, plan, _ = self.fixture(Path(d)/"repo", mode, behavior="junit-pass")
+                proc = run("--collect-junit")
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                receipt = json.loads(proc.stdout)
+                labels = ["ubuntu-latest"]
+                self.assertTrue(ci.validate_accepted_v2_receipt(plan, receipt, labels))
+                for field, value in (
+                    ("base", "a"*40), ("head", "b"*40),
+                    ("config_ref", "c"*40), ("config_sha256", "d"*64),
+                    ("plan_sha256", "e"*64), ("accepted_ref", "refs/remotes/origin/other"),
+                    ("mode", "other"), ("stage", "release"), ("runner_labels", []),
+                    ("execution_authority", "REMOTE_AUTHORIZED"),
+                    ("runner_identity_verified", True), ("merge_readiness", "READY"),
+                    ("report_provenance", "VERIFIED"), ("test_status", "PASS"),
+                    ("lane_receipts", []), ("stop_reason", "failure"),
+                    ("skip_policy_review_request", {})):
+                    with self.subTest(field=field):
+                        bad = dict(receipt, **{field: value})
+                        self.assertFalse(ci.validate_accepted_v2_receipt(plan, bad, labels))
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, receipt, ["macos-latest"]))
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, receipt, [None]))
+                self.assertFalse(ci.validate_accepted_v2_receipt([], receipt, labels))
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, None, labels))
+                changed = copy.deepcopy(plan)
+                changed["lane_specs"][1]["command"] = ["false"]
+                self.assertFalse(ci.validate_accepted_v2_receipt(changed, receipt, labels))
+                # Even a recomputed digest cannot make an invalid dependency order valid.
+                changed = copy.deepcopy(plan)
+                changed["lane_specs"][0]["requires"] = ["integration"]
+                changed.pop("plan_sha256")
+                changed["plan_sha256"] = hashlib.sha256(json.dumps(
+                    changed, sort_keys=True, separators=(",", ":"),
+                    ensure_ascii=True).encode("ascii")).hexdigest()
+                self.assertFalse(ci.validate_accepted_v2_receipt(
+                    changed, dict(receipt, plan_sha256=changed["plan_sha256"]), labels))
+                duplicate = copy.deepcopy(receipt)
+                duplicate["lane_receipts"][2]["test_report"]["report_sha256"] = (
+                    duplicate["lane_receipts"][1]["test_report"]["report_sha256"])
+                self.assertFalse(ci.validate_accepted_v2_receipt(plan, duplicate, labels))
+
     def test_failure_and_checkout_drift_preserve_unexecuted_receipts(self):
         for behavior in ("fail", "dirty"):
             with self.subTest(behavior=behavior), tempfile.TemporaryDirectory() as d:

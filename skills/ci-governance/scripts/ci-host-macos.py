@@ -177,14 +177,8 @@ def run_pilot(args, project, governance, runtime, env):
     for path in args.allow_inert_gitlink:
         flags.extend(["--allow-inert-gitlink", path])
     rc, receipt = host.command_json(entry + ["accepted-run"] + common + flags + policy_flags, env)
-    same_plan = (receipt.get("contract") == router.ACCEPTED_V2_RUN
-                 and all(receipt.get(k) == plan.get(k) for k in
-                         ("base", "head", "config_ref", "config_sha256", "plan_sha256",
-                          "accepted_ref", "stage", "selected_lane_ids"))
-                 and receipt.get("runner_labels") == runtime["runner_labels"]
-                 and receipt.get("merge_readiness") == "UNVERIFIED")
-    consistent = (same_plan and rc == 0
-                  and host.successful_receipt_consistent(plan, receipt, policy_expected=expected))
+    consistent = (rc == 0 and router.validate_accepted_v2_receipt(
+        plan, receipt, runtime["runner_labels"], policy_expected=expected))
     try:
         governance_checkout(governance, args.governance_sha, env)
         postcheck = True
