@@ -4516,7 +4516,7 @@ def check_v2_catalog(args):
     if args.config_path not in tracked or args.config_path in special:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG")
     config, digest = read_catalog(repo, ref, args.config_path, "base")
-    if config.get("contract") != PREVIEW_CONTRACT:
+    if not isinstance(config, dict) or config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_V2")
     validate_preview_catalog(config)
     executable = preview_executable_paths(repo, ref, ref, tracked)
