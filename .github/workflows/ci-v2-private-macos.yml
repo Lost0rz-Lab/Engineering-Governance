@@ -25,7 +25,8 @@ jobs:
       github.event.repository.private == true &&
       ((github.repository == 'Lost0rz-Lab/LibreTV' && github.repository_id == '1187867245') ||
        (github.repository == 'Lost0rz-Lab/Merloom' && github.repository_id == '1252486184') ||
-       (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.repository_id == '1456302039')) &&
+       (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.repository_id == '1456302039') ||
+       (github.repository == 'Lost0rz-Lab/gift' && github.repository_id == '1308247585')) &&
       github.actor_id == '123608299' &&
       github.actor == 'Lost0rz' &&
       github.triggering_actor == 'Lost0rz' &&
@@ -35,12 +36,13 @@ jobs:
         github.event.pull_request.base.repo.id == github.event.repository.id &&
         github.event.pull_request.base.ref == github.event.repository.default_branch) ||
        (((github.repository == 'Lost0rz-Lab/Merloom' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
-         (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch')) &&
+         (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch') ||
+         (github.repository == 'Lost0rz-Lab/gift' && github.event_name == 'workflow_dispatch')) &&
         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on:
       group: CI-Trusted
       labels: [self-hosted, macOS, ARM64, macmini-shared]
-    timeout-minutes: ${{ github.repository == 'Lost0rz-Lab/Merloom' && 180 || github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && 120 || 60 }}
+    timeout-minutes: ${{ github.repository == 'Lost0rz-Lab/Merloom' && 180 || (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' || github.repository == 'Lost0rz-Lab/gift') && 120 || 60 }}
     steps:
       - name: Require exact V2 workflow pin and accepted context
         shell: bash
@@ -63,13 +65,15 @@ jobs:
           else
             [[ "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]]
             [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ) ||
-               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]
+               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ||
+               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/gift && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]
           fi
           [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
           [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
           [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ) ||
              ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REPOSITORY_ID" == 1252486184 ) ||
-             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_REPOSITORY_ID" == 1456302039 ) ]]
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_REPOSITORY_ID" == 1456302039 ) ||
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/gift && "$GITHUB_REPOSITORY_ID" == 1308247585 ) ]]
           [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]
           [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
           [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]]

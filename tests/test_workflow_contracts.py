@@ -594,6 +594,7 @@ class WorkflowContractTests(unittest.TestCase):
                          "github.repository_id == '1187867245'",
                          "github.repository_id == '1252486184'",
                          "github.repository_id == '1456302039'",
+                         "github.repository_id == '1308247585'",
                          "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
                          "github.event_name == 'push'", "github.event_name == 'workflow_dispatch'",
                          "github.event.repository.private == true",
@@ -603,6 +604,8 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(required, guard)
         self.assertIn("group: CI-Trusted", workflow)
         self.assertIn("github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch'", guard)
+        self.assertIn("github.repository == 'Lost0rz-Lab/gift' && github.event_name == 'workflow_dispatch'", guard)
+        self.assertIn("github.repository == 'Lost0rz-Lab/gift' && github.repository_id == '1308247585'", guard)
         self.assertIn('mkdir -m 700 "$VWL_CI_TMPDIR"', workflow)
         self.assertIn('rm -rf -- "$VWL_CI_TMPDIR"', workflow)
         self.assertNotIn('rm -rf -- "$RUNNER_TEMP/vwl-ci-venv"', workflow)
