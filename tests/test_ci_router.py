@@ -4587,6 +4587,105 @@ class V2CatalogCheckTests(unittest.TestCase):
             self.assertIn("V2_CATALOG_CHECK_REQUIRES_REGULAR_COMMITTED_CATALOG", proc.stderr)
 
 
+class V2HostedExecutionTests(unittest.TestCase):
+    def fixture(self, root, mode):
+        project = root / "project"
+        governance = root / "governance"
+        project.mkdir()
+        governance.mkdir()
+
+        def git(repo, *args):
+            return subprocess.check_output(
+                ["git", "-C", str(repo), *args], stderr=subprocess.PIPE, text=True).strip()
+
+        for repo in (project, governance):
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "user.name", "test")
+            git(repo, "config", "user.email", "test@example.invalid")
+        control = governance / "skills/ci-governance/scripts"
+        control.mkdir(parents=True)
+        for name in ("ci-router.py", "ci-host-v2.py"):
+            (control / name).write_bytes(SCRIPT.with_name(name).read_bytes())
+        git(governance, "add", "-A")
+        git(governance, "commit", "-qm", "trusted governance")
+        pin = git(governance, "rev-parse", "HEAD")
+        (project / ".github").mkdir()
+        (project / "src").mkdir()
+        cfg = AcceptedPlanTests.cfg(mode)
+        for lane in cfg["tests"][1:3]:
+            xml = '<testsuite tests="1"><testcase name="' + lane["id"] + '"/></testsuite>'
+            lane["command"] = [sys.executable, "-c",
+                "import os; from pathlib import Path; "
+                "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
+                "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]
+        (project / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
+        (project / "src/worker.py").write_text("x=1\n")
+        git(project, "add", "-A")
+        git(project, "commit", "-qm", "accepted")
+        base = git(project, "rev-parse", "HEAD")
+        git(project, "update-ref", "refs/remotes/origin/main", base)
+        git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(project, "checkout", "-qb", "feature")
+        (project / "src/worker.py").write_text("x=2\n")
+        git(project, "commit", "-qam", "candidate")
+        head = git(project, "rev-parse", "HEAD")
+        git(project, "checkout", "-q", "main")
+        git(project, "merge", "--no-ff", "-qm", "tested merge", "feature")
+        tested = git(project, "rev-parse", "HEAD")
+        repo = "example/project"
+        workflow = "Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml"
+        env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", RUNNER_ENVIRONMENT="github-hosted",
+                   RUNNER_OS="Linux", GITHUB_REPOSITORY=repo, EG_HEAD_REPO=repo, EG_BASE_REPO=repo,
+                   EG_PR_DRAFT="false", EG_DEFAULT_BRANCH="main", EG_BASE_REF="main",
+                   EG_BASE_SHA=base, EG_HEAD_SHA=head, GITHUB_SHA=tested, EG_ROUTER_SHA=pin,
+                   EG_WORKFLOW_REPO="Lost0rz-Lab/Engineering-Governance",
+                   EG_WORKFLOW_PATH=".github/workflows/ci-v2-reusable.yml",
+                   EG_WORKFLOW_REF=workflow + "@" + pin, GITHUB_RUN_ID="123",
+                   GITHUB_RUN_ATTEMPT="1", GH_TOKEN="synthetic", GITHUB_OUTPUT="synthetic")
+        cmd = [sys.executable, "-I", "-B", str(control / "ci-host-v2.py"),
+               "--project", str(project), "--governance", str(governance)]
+        def invoke(**overrides):
+            return subprocess.run(cmd, env=dict(env, **overrides), capture_output=True, text=True)
+        return invoke, project, governance, git
+
+    def test_hosted_v2_executes_accepted_recipes_in_both_modes(self):
+        for mode in ("domain", "lightweight"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                invoke, _, _, _ = self.fixture(Path(d), mode)
+                proc = invoke()
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                result = json.loads(proc.stdout)
+                self.assertEqual(result["contract"], "EG_CI_HOSTED_EXECUTION_V2")
+                self.assertEqual(result["execution_status"], "COMMANDS_REPORTED")
+                self.assertTrue(result["receipt_consistent"])
+                self.assertTrue(result["governance_postcheck"])
+                self.assertEqual(result["command_receipt"]["mode"], mode)
+                self.assertEqual(result["command_receipt"]["reported_test_status"],
+                                 "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
+                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+                self.assertFalse(result["independent_provenance_verified"])
+
+    def test_hosted_v2_refuses_untrusted_context_and_dirty_governance(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, governance, _ = self.fixture(Path(d), "lightweight")
+            for overrides in (
+                {"GITHUB_EVENT_NAME": "pull_request_target"},
+                {"EG_PR_DRAFT": "true"}, {"EG_HEAD_REPO": "fork/project"},
+                {"EG_BASE_REF": "other"}, {"RUNNER_ENVIRONMENT": "self-hosted"},
+                {"RUNNER_OS": "macOS"}, {"EG_WORKFLOW_REF": "refs/heads/main"},
+                {"EG_HEAD_SHA": "0"*40}, {"EG_ROUTER_SHA": "0"*40},
+                {"GITHUB_RUN_ATTEMPT": "0"}):
+                with self.subTest(overrides=overrides):
+                    proc = invoke(**overrides)
+                    self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                    self.assertIn("EG_V2_HOSTED_EXECUTION_FAILED", proc.stderr)
+                    self.assertFalse(proc.stdout)
+            (governance / "dirty").write_text("unexpected")
+            proc = invoke()
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+            self.assertIn("V2_HOST_GOVERNANCE_CHECKOUT_MISMATCH", proc.stderr)
+
+
 class AcceptedRunTests(unittest.TestCase):
     def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False,
                 alternate_catalog=False):
