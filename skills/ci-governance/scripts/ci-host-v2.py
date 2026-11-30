@@ -16,8 +16,10 @@ REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
 PRIVATE_WORKFLOW = ".github/workflows/ci-v2-private-macos.yml"
 PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV", "1252486184": "Lost0rz-Lab/Merloom",
-                 "1456302039": "Lost0rz-Lab/VideoWorkflowLab"}
+                 "1456302039": "Lost0rz-Lab/VideoWorkflowLab",
+                 "1308247585": "Lost0rz-Lab/gift"}
 VWL_REPO = "Lost0rz-Lab/VideoWorkflowLab"
+GIFT_REPO = "Lost0rz-Lab/gift"
 VWL_INERT_PINS = {"third_party/voxcpm": "cce58a5b59303c9bd63d12f23afe6a49a4a80c59"}
 MAIN_EXECUTION_REPO = "Lost0rz-Lab/Merloom"
 PRIVATE_LABELS = ["self-hosted", "macOS", "ARM64", "macmini-shared"]
@@ -103,7 +105,7 @@ def host_identity(env, project, governance, child):
         # Hosted execution is disposable; private Mac admission stays unchanged.
         # A branch, tag, stale main run or fork may not become accepted main.
         if ((private_mac and not (repo == MAIN_EXECUTION_REPO
-                                  or (repo == VWL_REPO and event == "workflow_dispatch")))
+                                  or (repo in (VWL_REPO, GIFT_REPO) and event == "workflow_dispatch")))
                 or env.get("GITHUB_REF") != "refs/heads/" + branch or accepted != tested):
             raise HostedError("V2_HOST_ACCEPTED_MAIN_CONTEXT_DENIED")
         head_repo, head = repo, tested
