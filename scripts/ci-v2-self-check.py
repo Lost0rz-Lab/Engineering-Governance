@@ -19,7 +19,7 @@ def check(root):
 
     workflows = sorted(p.name for p in (root / ".github/workflows").glob("*.yml"))
     require(workflows == ["ci-macos-pilot.yml", "ci-router-reusable.yml", "ci-v2-reusable.yml",
-                          "ci-v2-shadow.yml", "governance-contract-checks.yml"],
+                          "governance-contract-checks.yml"],
             "V2_SELF_WORKFLOW_INVENTORY")
     require(read_json("plugin.json").get("name") == "engineering-governance", "V2_SELF_MANIFEST")
     read_json(".agents/plugins/marketplace.json")

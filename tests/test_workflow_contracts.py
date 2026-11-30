@@ -134,7 +134,7 @@ class WorkflowContractTests(unittest.TestCase):
             for p in (ROOT / "skills/ci-governance/scripts").iterdir()
             if p.name not in ("__pycache__", ".DS_Store") and not p.name.endswith((".pyc", ".pyo"))
         )
-        self.assertEqual(scripts, ["ci-host-macos.py", "ci-host-shadow.py", "ci-host-v2.py", "ci-router.py"])
+        self.assertEqual(scripts, ["ci-host-macos.py", "ci-host-v2.py", "ci-router.py"])
 
     def test_no_self_granted_writer_permission(self):
         p = json.loads(
@@ -298,7 +298,6 @@ class WorkflowContractTests(unittest.TestCase):
             ROOT / ".github/workflows/ci-macos-pilot.yml",
             ROOT / ".github/workflows/ci-router-reusable.yml",
             ROOT / ".github/workflows/ci-v2-reusable.yml",
-            ROOT / ".github/workflows/ci-v2-shadow.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
             ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml",
         )
@@ -576,24 +575,12 @@ class WorkflowContractTests(unittest.TestCase):
                                           capture_output=True, text=True)
                     self.assertEqual(proc.returncode == 0, result == "success", proc.stderr)
 
-    def test_v2_shadow_does_not_impersonate_required_ready_check(self):
-        workflow = (ROOT / ".github/workflows/ci-v2-shadow.yml").read_text(encoding="utf-8")
-        self.assertIn("on:\n  workflow_call:", workflow)
-        self.assertNotIn("workflow_dispatch:", workflow)
-        self.assertNotIn("pull_request_target:", workflow)
-        self.assertNotIn("EG Ready verification", workflow)
-        self.assertEqual(workflow.count("runs-on: ubuntu-latest"), 2)
-        self.assertEqual(workflow.count("persist-credentials: false"), 2)
-        self.assertIn("job.workflow_sha", workflow)
-        self.assertIn("job.workflow_repository", workflow)
-        self.assertIn("job.workflow_file_path", workflow)
-        self.assertIn("::stop-commands::", workflow)
-        self.assertIn("if-no-files-found: error", workflow)
-        self.assertIn("needs.shadow.result", workflow)
-        self.assertIn("NOT_READY_VERIFICATION / MERGE_READINESS_UNVERIFIED", workflow)
-        legacy = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        self.assertNotIn("ci-v2-shadow.yml", legacy)
-        self.assertIn("EG Ready verification", legacy)
+    def test_retired_v2_shadow_runtime_is_absent(self):
+        for path in (".github/workflows/ci-v2-shadow.yml",
+                     "skills/ci-governance/scripts/ci-host-shadow.py",
+                     "scripts/self-shadow-capabilities.json"):
+            with self.subTest(path=path):
+                self.assertFalse((ROOT / path).exists())
 
     def test_native_v2_is_the_only_ready_entry(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")

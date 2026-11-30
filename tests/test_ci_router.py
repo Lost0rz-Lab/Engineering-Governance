@@ -5522,37 +5522,34 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(all_pass["reported_test_status"], "ALL_TEST_LANES_REPORT_POLICY_ACCEPTED")
             self.assertEqual(all_pass["lane_receipts"][1]["policy_gate_status"], "POLICY_NONEMPTY_PASS_ACCEPTED")
-            host_spec = importlib.util.spec_from_file_location("eg_policy_host", SCRIPT.with_name("ci-host-shadow.py"))
-            host = importlib.util.module_from_spec(host_spec)
-            host_spec.loader.exec_module(host)
-            self.assertFalse(host.successful_receipt_consistent(plan, receipt))
-            self.assertFalse(host.successful_receipt_consistent(plan, all_pass))
+            self.assertFalse(ci.successful_receipt_consistent(plan, receipt))
+            self.assertFalse(ci.successful_receipt_consistent(plan, all_pass))
             expected = {"lane_id": "unit", "accepted_ref": plan["base"],
                         "accepted_policy_blob_sha256": digest, "adapter_bundle_sha256": bundle,
                         "policy_sha256": ci.hashlib.sha256(json.dumps(review["policy"], sort_keys=True,
                             separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest(),
                         "host_conditions_sha256": ci.hashlib.sha256(json.dumps(review["conditions"], sort_keys=True,
                             separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()}
-            self.assertTrue(host.successful_receipt_consistent(plan, receipt, policy_expected=expected))
+            self.assertTrue(ci.successful_receipt_consistent(plan, receipt, policy_expected=expected))
             passed_expected = dict(expected, host_conditions_sha256=ci.hashlib.sha256(json.dumps(
                 {"runtime-unavailable": False}, sort_keys=True, separators=(",", ":"),
                 ensure_ascii=True).encode("ascii")).hexdigest())
-            self.assertTrue(host.successful_receipt_consistent(plan, all_pass, policy_expected=passed_expected))
-            self.assertFalse(host.successful_receipt_consistent(plan, all_pass, policy_expected=expected))
+            self.assertTrue(ci.successful_receipt_consistent(plan, all_pass, policy_expected=passed_expected))
+            self.assertFalse(ci.successful_receipt_consistent(plan, all_pass, policy_expected=expected))
             for field in ("accepted_policy_blob_sha256", "adapter_bundle_sha256",
                           "policy_sha256", "host_conditions_sha256"):
-                self.assertFalse(host.successful_receipt_consistent(
+                self.assertFalse(ci.successful_receipt_consistent(
                     plan, receipt, policy_expected=dict(expected, **{field: "0" * 64})))
             for field, value in (("allowed_skip_count", 0), ("missing_policy_case_count", 1),
                                  ("unknown_condition_count", 1), ("report_sha256", "0" * 64),
                                  ("command_exit_code", False)):
                 corrupted = copy.deepcopy(receipt)
                 corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"][field] = value
-                self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
+                self.assertFalse(ci.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
 
             corrupted = copy.deepcopy(receipt)
             corrupted["lane_receipts"][1]["test_report"]["skip_policy_preview"]["counts"]["passed"] = True
-            self.assertFalse(host.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
+            self.assertFalse(ci.successful_receipt_consistent(plan, corrupted, policy_expected=expected))
             for bad_xml, code, condition in ((xml, 0, "false"), (xml, 1, "true"),
                     (xml.replace("pytest.skip", "pytest.xfail"), 0, "true"),
                     ("<testsuite>" + good + "</testsuite>", 0, "true"),
@@ -5766,11 +5763,8 @@ class AcceptedRunTests(unittest.TestCase):
             with self.assertRaisesRegex(host.HostError, "UNSAFE_PATH"):
                 host.child_environment({"PATH": str(project)}, project, governance, runner_temp)
 
-    def test_shadow_success_requires_per_lane_report_consistency(self):
+    def test_v2_success_requires_per_lane_report_consistency(self):
         import copy
-        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
-        host = importlib.util.module_from_spec(host_spec)
-        host_spec.loader.exec_module(host)
         plan = {"selected_lane_ids": ["lint", "unit", "integration"],
                 "lane_specs": [{"id": "lint", "tier": "V0"}, {"id": "unit", "tier": "V1"},
                                {"id": "integration", "tier": "V2"}]}
@@ -5787,7 +5781,7 @@ class AcceptedRunTests(unittest.TestCase):
                    "command_status": "ALL_SELECTED_COMMANDS_EXIT_ZERO",
                    "reported_test_status": "ALL_TEST_LANES_REPORT_NONEMPTY_PASS",
                    "test_report_collected": True}
-        self.assertTrue(host.successful_receipt_consistent(plan, receipt))
+        self.assertTrue(ci.successful_receipt_consistent(plan, receipt))
         for key, value in (("reported_test_status", "NO_TEST_LANES_SELECTED"),
                            ("retained_lane_ids", []), ("stop_reason", "failure"),
                            ("report_collection_requested", False), ("test_report_collected", False),
@@ -5795,13 +5789,13 @@ class AcceptedRunTests(unittest.TestCase):
             with self.subTest(key=key):
                 bad = copy.deepcopy(receipt)
                 bad[key] = value
-                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+                self.assertFalse(ci.successful_receipt_consistent(plan, bad))
         for key, value in (("tier", "V0"), ("status", "NOT_RUN"),
                            ("command_exit_code", False), ("test_report", None)):
             with self.subTest(row_key=key):
                 bad = copy.deepcopy(receipt)
                 bad["lane_receipts"][1][key] = value
-                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+                self.assertFalse(ci.successful_receipt_consistent(plan, bad))
         for key, value in (("status", "PARTIAL_SKIP_REPORTED"), ("counts", None),
                            ("counts", {"tests": 0, "passed": 0, "failures": 0, "errors": 0, "skipped": 0}),
                            ("counts", {"tests": 2, "passed": 1, "failures": 0, "errors": 0, "skipped": 1}),
@@ -5809,61 +5803,15 @@ class AcceptedRunTests(unittest.TestCase):
             with self.subTest(report_key=key, value=value):
                 bad = copy.deepcopy(receipt)
                 bad["lane_receipts"][1]["test_report"][key] = value
-                self.assertFalse(host.successful_receipt_consistent(plan, bad))
+                self.assertFalse(ci.successful_receipt_consistent(plan, bad))
         for selected in ([], ["lint"]):
             with self.subTest(non_test=selected):
                 no_tests = copy.deepcopy(receipt)
                 no_tests.update(lane_receipts=rows[:len(selected)], retained_lane_ids=selected,
                                 command_status="ALL_SELECTED_COMMANDS_EXIT_ZERO" if selected else "NO_SELECTED_LANES",
                                 reported_test_status="NO_TEST_LANES_SELECTED", test_report_collected=False)
-                self.assertTrue(host.successful_receipt_consistent(
+                self.assertTrue(ci.successful_receipt_consistent(
                     {"selected_lane_ids": selected, "lane_specs": plan["lane_specs"][:len(selected)]}, no_tests))
-
-    def test_self_preflight_scope_and_compile_obligations(self):
-        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
-        host = importlib.util.module_from_spec(host_spec)
-        host_spec.loader.exec_module(host)
-        identity = {"base": "a"*40, "tested_merge": "b"*40}
-        v1 = {"contract": "EG_CI_PLAN_V1", "config_source": "ACCEPTED_BASE",
-              "base": identity["base"], "head": identity["tested_merge"],
-              "config_ref": identity["base"], "worktree_included": False,
-              "stage": "ready", "source_trust": "internal", "review_required": False,
-              "capabilities_changed": False, "unmapped_paths": [], "fork_blocked_tests": [],
-              "nonregular_paths": [], "coverage": "SELECTED_PENDING",
-              "changed_paths": ["tests/test_ci_router.py"],
-              "selected_test_ids": ["full-governance-suite"], "run_tests": True}
-        v2 = {"changed_paths": v1["changed_paths"],
-              "selected_lane_ids": ["workflow-contracts", "packaging-contracts", "router-contracts"],
-              "pruned_lane_ids": []}
-        self.assertTrue(host.self_scope_obligations(v1, v2, identity))
-        for key, value in (("review_required", True), ("capabilities_changed", True),
-                           ("head", "c"*40), ("unmapped_paths", ["bad.xyz"]),
-                           ("run_tests", False), ("selected_test_ids", ["other"]),
-                           ("config_ref", "c"*40), ("worktree_included", True),
-                           ("coverage", "NO_TESTS_REQUIRED")):
-            bad = dict(v1, **{key: value})
-            with self.subTest(key=key), self.assertRaises(host.ShadowError):
-                host.self_scope_obligations(bad, v2, identity)
-        for key, value in (("selected_lane_ids", []), ("selected_lane_ids", ["workflow-contracts"]),
-                           ("pruned_lane_ids", ["router-contracts"]), ("changed_paths", ["README.md"])):
-            bad = dict(v2, **{key: value})
-            with self.subTest(key=key), self.assertRaises(host.ShadowError):
-                host.self_scope_obligations(v1, bad, identity)
-        for selected, coverage in ((["workflow-contracts"], "SELECTED_PENDING"), ([], "NO_TESTS_REQUIRED")):
-            old = dict(v1, selected_test_ids=selected, run_tests=bool(selected), coverage=coverage)
-            new = dict(v2, selected_lane_ids=selected)
-            self.assertFalse(host.self_scope_obligations(old, new, identity))
-        with tempfile.TemporaryDirectory() as d:
-            project = Path(d)
-            for directory in ("skills/ci-governance/scripts", "scripts", "tests"):
-                (project / directory).mkdir(parents=True)
-                (project / directory / "valid.py").write_text("x = 1\n")
-            host.self_compile_sources(project, dict(os.environ))
-            self.assertEqual(list(project.rglob("__pycache__")), [])
-            (project / "tests/invalid.py").write_text("def invalid(\n")
-            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_COMPILE_FAILED"):
-                host.self_compile_sources(project, dict(os.environ))
-            self.assertEqual(list(project.rglob("__pycache__")), [])
 
     def test_real_macos_probe_fixture_has_accepted_plan_and_policy_recipe(self):
         probe_spec = importlib.util.spec_from_file_location(
@@ -5902,217 +5850,7 @@ class AcceptedRunTests(unittest.TestCase):
                         self.assertIn(base, lane["command"])
                         self.assertNotIn("@accepted-base", lane["command"])
 
-    def test_self_preflight_static_contract(self):
-        import shutil
-        host_spec = importlib.util.spec_from_file_location("eg_host_shadow", SCRIPT.with_name("ci-host-shadow.py"))
-        host = importlib.util.module_from_spec(host_spec)
-        host_spec.loader.exec_module(host)
-        paths = [".github/workflows/ci-macos-pilot.yml",
-                 ".github/workflows/ci-router-reusable.yml", ".github/workflows/ci-v2-shadow.yml",
-                 ".github/workflows/governance-contract-checks.yml", "plugin.json",
-                 ".agents/plugins/marketplace.json", "skills/engineering-workflow/assets/control-policy.json",
-                 "rules/AGENTS.md", ".github/ISSUE_TEMPLATE/task-plan.md"]
-        with tempfile.TemporaryDirectory() as d:
-            project = Path(d)
-            for path in paths:
-                dest = project / path
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / path, dest)
-            host.self_static_checks(project)
-            (project / ".github/workflows/extra.yml").write_text("")
-            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_WORKFLOW_INVENTORY"):
-                host.self_static_checks(project)
-            (project / ".github/workflows/extra.yml").unlink()
-            policy = project / "skills/engineering-workflow/assets/control-policy.json"
-            data = json.loads(policy.read_text())
-            data["require_host_authority_for_writes"] = False
-            policy.write_text(json.dumps(data))
-            with self.assertRaisesRegex(host.ShadowError, "SELF_PREFLIGHT_HOST_POLICY"):
-                host.self_static_checks(project)
-
-    def test_host_shadow_binds_merge_tree_pin_run_and_receipts(self):
-        import shutil
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            project = root / "project"
-            git, _, _, plan, _ = self.fixture(project, behavior="junit-host")
-            git("checkout", "--detach", plan["base"])
-            git("merge", "--no-ff", plan["head"], "-m", "synthetic merge")
-            tested = git("rev-parse", "HEAD")
-            governance = root / "governance"
-            scripts = governance / "skills/ci-governance/scripts"
-            scripts.mkdir(parents=True)
-            shutil.copyfile(SCRIPT, scripts / SCRIPT.name)
-            host = scripts / "ci-host-shadow.py"
-            shutil.copyfile(SCRIPT.with_name(host.name), host)
-            def gov(*args):
-                return subprocess.check_output(["git", "-C", str(governance), *args], text=True).strip()
-            gov("init", "-q")
-            gov("config", "user.name", "test")
-            gov("config", "user.email", "test@example.invalid")
-            gov("add", "-A")
-            gov("commit", "-qm", "pinned router")
-            pin = gov("rev-parse", "HEAD")
-            workflow_repo = "Lost0rz-Lab/Engineering-Governance"
-            workflow_path = ".github/workflows/ci-v2-shadow.yml"
-            repo = "example/project"
-            env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", GITHUB_REPOSITORY=repo,
-                       EG_HEAD_REPO=repo, EG_BASE_REPO=repo, EG_BASE_REF="main",
-                       EG_DEFAULT_BRANCH="main", EG_PR_DRAFT="false", EG_BASE_SHA=plan["base"],
-                       EG_HEAD_SHA=plan["head"], GITHUB_SHA=tested, EG_ROUTER_SHA=pin,
-                       EG_WORKFLOW_REPO=workflow_repo, EG_WORKFLOW_PATH=workflow_path,
-                       EG_WORKFLOW_REF=workflow_repo+"/"+workflow_path+"@"+pin,
-                       GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2",
-                       GITHUB_ENV="not-forwarded", GITHUB_OUTPUT="not-forwarded",
-                       GH_TOKEN="not-forwarded", ACTIONS_RUNTIME_TOKEN="not-forwarded")
-            def invoke(**changes):
-                return subprocess.run([sys.executable, "-I", "-B", str(host),
-                                       "--project", str(project), "--governance", str(governance)],
-                                      env=dict(env, **changes), capture_output=True, text=True)
-            for changes in ({"EG_PR_DRAFT": "true"}, {"EG_HEAD_REPO": "fork/project"},
-                            {"EG_BASE_REF": "feature"}, {"GITHUB_EVENT_NAME": "workflow_dispatch"},
-                            {"EG_WORKFLOW_REF": workflow_repo+"/"+workflow_path+"@main"},
-                            {"EG_ROUTER_SHA": "0"*40}, {"GITHUB_RUN_ATTEMPT": "0"},
-                            {"GITHUB_SHA": plan["head"]}, {"EG_HEAD_SHA": plan["base"]},
-                            {"EG_CAPABILITIES_PATH": "scripts/self-shadow-capabilities.json"},
-                            {"EG_CAPABILITIES_PATH": "unaccepted.json"}):
-                p = invoke(**changes)
-                self.assertEqual(p.returncode, 2, (changes, p.stdout, p.stderr))
-            p = invoke()
-            self.assertEqual(p.returncode, 0, p.stderr)
-            result = json.loads(p.stdout)
-            self.assertEqual(result["contract"], "EG_CI_GITHUB_SHADOW_RECEIPT_V1")
-            self.assertEqual(result["host_context"]["tested_merge"], tested)
-            self.assertEqual(result["host_context"]["pr_head"], plan["head"])
-            self.assertEqual(result["host_context"]["governance_sha"], pin)
-            self.assertEqual(result["host_context"]["run_attempt"], "2")
-            self.assertEqual(result["command_receipt"]["head"], tested)
-            self.assertEqual(result["command_receipt"]["reported_test_status"], "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
-            self.assertEqual(result["shadow_status"], "SHADOW_COMMANDS_REPORTED")
-            self.assertFalse(result["independent_provenance_verified"])
-            self.assertEqual(result["merge_readiness"], "UNVERIFIED")
-            self.assertTrue(result["review_required"])
-            git("update-ref", "refs/remotes/origin/main", plan["head"])
-            self.assertIn("SHADOW_MERGE_TREE_OR_ACCEPTED_REF_MISMATCH", invoke().stderr)
-
-
-class SelfShadowBaselineTests(unittest.TestCase):
-    def test_pilot_catalog_retains_all_disjoint_suites_for_critical_change(self):
-        path = "scripts/self-shadow-capabilities.json"
-        cfg = json.loads((ROOT / path).read_text())
-        ci.validate_preview_catalog(cfg)
-        self.assertEqual(cfg["mode"], "lightweight")
-        for changed in (".github/workflows/governance-contract-checks.yml",
-                        "tests/test_ci_router.py", "scripts/ci-unittest-junit.py"):
-            with self.subTest(changed=changed):
-                cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
-                    change_events={changed: [{"status": "modified", "git_status": "M"}]})
-                plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
-                self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW", plan["mapping_issues"])
-                expected = ["workflow-contracts", "packaging-contracts", "router-contracts"]
-                self.assertEqual(plan["selected_lane_ids"], expected)
-                for lane in plan["lane_specs"]:
-                    self.assertTrue(set(lane["requires"]) <= set(expected[:expected.index(lane["id"])]))
-                self.assertEqual(plan["pruned_lane_ids"], [])
-                self.assertEqual({lane["command"][-1] for lane in plan["lane_specs"]},
-                    {"test_workflow_contracts.py", "test_plugin_packaging.py", "test_ci_router.py"})
-        self.assertEqual(json.loads((ROOT / ".github/ci-capabilities.json").read_text())["contract"], ci.CONTRACT)
-
-    def test_pilot_catalog_preserves_v1_prerequisites_and_scoped_selection(self):
-        path = "scripts/self-shadow-capabilities.json"
-        cfg = json.loads((ROOT / path).read_text())
-        legacy = json.loads((ROOT / ".github/ci-capabilities.json").read_text())
-        old = {lane["id"]: lane for lane in legacy["tests"]}
-        for lane in cfg["tests"]:
-            self.assertEqual(lane.get("requires", []), old[lane["id"]].get("requires", []))
-        # Critical test-path selection and ordering are covered by the preceding
-        # critical-change test; do not repeat the identical committed-path plan here.
-        cases = {
-            "README.md": ["workflow-contracts"],
-            "plugin.json": ["workflow-contracts", "packaging-contracts"],
-            "rules/AGENTS.md": ["workflow-contracts", "packaging-contracts"],
-            ".github/ci-capabilities.json": ["workflow-contracts", "router-contracts"],
-        }
-        for changed, expected in cases.items():
-            with self.subTest(changed=changed):
-                cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
-                    change_events={changed: [{"status": "modified", "git_status": "M"}]})
-                plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
-                self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW", plan["mapping_issues"])
-                self.assertEqual(plan["selected_lane_ids"], expected)
-                self.assertEqual(plan["pruned_lane_ids"], [])
-                for lane in plan["lane_specs"]:
-                    self.assertTrue(set(lane["requires"]) <= set(expected[:expected.index(lane["id"])]))
-        changed = "unclassified-probe.xyz"
-        cls = ci.classification_preview(cfg, [changed], "a"*40, "b"*40, "c"*64,
-            change_events={changed: [{"status": "modified", "git_status": "M"}]})
-        plan = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
-        self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
-        self.assertEqual(plan["lane_specs"], [])
-
-    def test_self_ready_migration_preserves_legacy_suite_scope_and_recipes(self):
-        """Self-only migration guard, not a claim of runtime equivalence."""
-        legacy = json.loads((ROOT / ".github/ci-capabilities.json").read_text())
-        path = "scripts/self-shadow-capabilities.json"
-        cfg = json.loads((ROOT / path).read_text())
-        suites = {"workflow-contracts": "test_workflow_contracts.py",
-                  "packaging-contracts": "test_plugin_packaging.py",
-                  "router-contracts": "test_ci_router.py"}
-        old = {lane["id"]: lane for lane in legacy["tests"]}
-        new = {lane["id"]: lane for lane in cfg["tests"]}
-        self.assertEqual(set(old), set(suites) | {"full-governance-suite"})
-        self.assertEqual(set(new), set(suites))
-        full = old["full-governance-suite"]
-        self.assertEqual(set(full["supersedes"]), set(suites))
-        self.assertEqual(full["command"],
-                         ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"])
-        # Full V1 also compiles sources. V2 test-scope parity does not discharge it.
-        self.assertEqual(full["setup"], [["python3", "-m", "compileall", "-q",
-                                         "skills/ci-governance/scripts", "scripts", "tests"]])
-        for lid, filename in suites.items():
-            with self.subTest(lane=lid):
-                self.assertEqual(old[lid]["command"],
-                                 ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", filename, "-v"])
-                self.assertEqual(new[lid]["command"],
-                                 ["python3", "-B", "scripts/ci-unittest-junit.py", "--pattern", filename])
-                for key in ("tier", "runner", "timeout_minutes", "fork_safe"):
-                    self.assertEqual(old[lid][key], new[lid][key])
-                for key, default in (("setup", []), ("requires", []), ("cwd", ".")):
-                    self.assertEqual(old[lid].get(key, default), new[lid].get(key, default))
-        cases = [
-            ["README.md"], ["plugin.json"], ["rules/AGENTS.md"],
-            [".github/ci-capabilities.json"], ["skills/ci-governance/scripts/ci-router.py"],
-            ["tests/test_ci_router.py"], ["scripts/ci-unittest-junit.py"],
-            [".github/workflows/governance-contract-checks.yml"],
-            ["README.md", "plugin.json"], ["README.md", "tests/test_ci_router.py"],
-            ["archive/README.md"],
-        ]
-        for paths in cases:
-            with self.subTest(paths=paths):
-                v1 = ci.select(legacy, paths, "ready", "a"*40, "b"*40, "c"*64)
-                cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "d"*64,
-                    change_events={p: [{"status": "modified", "git_status": "M"}] for p in paths})
-                v2 = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
-                self.assertFalse(v1["review_required"], v1)
-                self.assertIn(v2["plan_status"], ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES"),
-                              v2["mapping_issues"])
-                required = set(v1["selected_test_ids"])
-                if "full-governance-suite" in required:
-                    required.remove("full-governance-suite")
-                    required.update(suites)
-                self.assertEqual(set(v2["selected_lane_ids"]), required)
-                self.assertEqual(v2["pruned_lane_ids"], [])
-                self.assertFalse(v2["execution_allowed"])
-                self.assertTrue(v2["review_required"])
-        unknown = ["unclassified-probe.xyz"]
-        v1 = ci.select(legacy, unknown, "ready", "a"*40, "b"*40, "c"*64)
-        cls = ci.classification_preview(cfg, unknown, "a"*40, "b"*40, "d"*64,
-            change_events={p: [{"status": "modified", "git_status": "M"}] for p in unknown})
-        v2 = ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main", path)
-        self.assertTrue(v1["review_required"])
-        self.assertEqual(v2["plan_status"], "BLOCKED_REVIEW")
-        self.assertEqual(v2["lane_specs"], [])
-
+class UnittestReportAdapterTests(unittest.TestCase):
     def test_unittest_adapter_full_discovery_collects_multiple_suites(self):
         wrapper = ROOT / "scripts/ci-unittest-junit.py"
         with tempfile.TemporaryDirectory() as d:
