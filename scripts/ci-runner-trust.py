@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Central first-party manual-dispatch trust contract.
 
-The accepted Governance pilot is the only executable target. A VWL shadow
-profile checks identity without issuing any runner authorization. The
+The accepted Governance pilot is the only target.
 GitHub runner-group policy remains the external enforcement boundary.
 """
 from __future__ import annotations
@@ -26,11 +25,6 @@ WORKFLOW_REF = REPO + "/.github/workflows/ci-macos-pilot.yml@" + REF
 # A new executable profile requires a separate reviewed migration.
 _TARGETS = {
     REPO_ID: (REPO, WORKFLOW_REF, "pilot"),
-    "1456302039": (
-        "Lost0rz-Lab/VideoWorkflowLab",
-        "Lost0rz-Lab/VideoWorkflowLab/.github/workflows/vwl-runner-trust-shadow.yml@" + REF,
-        "shadow",
-    ),
 }
 
 
@@ -83,19 +77,10 @@ def authorize(env, event):
     return _validate_dispatch(env, event, mode="pilot")
 
 
-def check_shadow(env, event):
-    """Check identity only; never return a SHA or execution authority."""
-    _validate_dispatch(env, event, mode="shadow")
-
-
 def main():
     try:
         payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
         args = sys.argv[1:]
-        if args == ["--shadow"]:
-            check_shadow(os.environ, payload)
-            print("EG_RUNNER_TRUST_SHADOW_PASS / EXECUTION_NOT_AUTHORIZED")
-            return 0
         if args:
             raise ValueError("TRUST_MODE_INVALID")
         sha = authorize(os.environ, payload)
