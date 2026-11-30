@@ -4728,7 +4728,9 @@ class AcceptedRunTests(unittest.TestCase):
                             "from pathlib import Path; Path(" + repr(str(outside)) + ").touch()"]})
             (root / "nas").mkdir()
             (root / "nas" / "engine.py").write_text("VALUE = 1\n")
-            git("add", "nas/engine.py")
+            (root / "nas" / "compose.yml").write_text("services: {}\n")
+            proposal["classification"] = {"BUILD_CONFIG": ["nas/compose.yml"]}
+            git("add", "nas/engine.py", "nas/compose.yml")
             head, reviewed = commit(proposal)
             proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
@@ -4747,7 +4749,11 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertFalse(outside.exists())
             scope = plan["catalog_onboarding"]
             self.assertEqual(scope["review_status"], "EVIDENCE_REQUIRED")
-            self.assertEqual([row["path"] for row in scope["scope"]["paths"]], ["nas/engine.py"])
+            self.assertEqual([row["path"] for row in scope["scope"]["paths"]],
+                             ["nas/compose.yml", "nas/engine.py"])
+            self.assertEqual(scope["scope"]["paths"][0]["candidate_kind"], "BUILD_CONFIG")
+            # Changing the classification must not make a command-only lane
+            # or a lower test tier sufficient for the original path obligation.
             tree = git("rev-parse", head + "^{tree}")
             evidence = tree + ":123:1:456:" + scope["scope_sha256"]
             for bad in ("invalid", "0"*40 + evidence[40:], evidence[:-64] + "0"*64):
@@ -4779,6 +4785,15 @@ class AcceptedRunTests(unittest.TestCase):
             git("commit", "-qam", "changed candidate")
             head = git("rev-parse", "HEAD")
             self.assertEqual(invoke("accepted-plan", *flags).returncode, 2)
+            self.assertFalse(outside.exists())
+            proposal["tests"][-1]["tier"] = "V1"
+            proposal["tests"][-1]["evidence_kind"] = "command"
+            head, reviewed = commit(proposal)
+            proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            denied_plan = json.loads(proc.stdout)
+            self.assertEqual(denied_plan["plan_status"], "BLOCKED_REVIEW")
+            self.assertNotIn("catalog_onboarding", denied_plan)
             self.assertFalse(outside.exists())
 
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):

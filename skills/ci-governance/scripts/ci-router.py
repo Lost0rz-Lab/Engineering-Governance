@@ -3745,8 +3745,8 @@ def _reviewed_onboarding(repo, base, head, config, filters, cls, proposed, revie
                 continue
         elif (not lanes or any(lid not in new_lanes for lid in lanes)
               or any(new_lanes[lid].get("requires") for lid in lanes)
-              or target["minimum_level"] < old_impact["minimum_level"]
-              or not any(int(new_lanes[lid]["tier"][1]) >= int(target["minimum_level"][1])
+              or not any(int(new_lanes[lid]["tier"][1]) >= max(
+                             int(target["minimum_level"][1]), int(old_impact["minimum_level"][1]))
                          and not _is_command_only(new_lanes[lid]) for lid in lanes)):
             continue
         path_issues = {issue["code"] for issue in result["mapping_issues"] if issue.get("path") == p}
