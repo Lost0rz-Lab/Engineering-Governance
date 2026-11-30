@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import argparse
 import ast
-import concurrent.futures
 import hashlib
 import json
 import os
 import re
-import shlex
 import stat
 import subprocess
 import sys
@@ -19,8 +17,6 @@ import time
 import unicodedata
 from pathlib import Path
 
-CONTRACT = "EG_CI_CAPABILITIES_V1"
-PLAN = "EG_CI_PLAN_V1"
 PREVIEW_CONTRACT = "EG_CI_CAPABILITIES_V2"
 PREVIEW_REPORT = "EG_CI_CLASSIFICATION_V1"
 DOMAIN_PLAN_PREVIEW = "EG_CI_DOMAIN_PLAN_PREVIEW_V1"
@@ -57,7 +53,6 @@ SHA = re.compile(r"[0-9a-f]{40,64}\Z")
 ID = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z")
 STAGES = ("draft", "focused", "milestone", "ready", "release", "none")
 VALID_LANE_STAGES = ("milestone", "ready", "release")
-TIER_ORDER = {"V1": 1, "V2": 2, "V3": 3}
 
 
 class RouteError(ValueError):
@@ -392,7 +387,7 @@ def effective_stages(test):
     return ("milestone", "ready", "release") if test["tier"] in ("V1", "V2") else ("ready", "release")
 
 
-def _validate_lane_declarations(tests, docs, *, legacy=False):
+def _validate_lane_declarations(tests, docs):
     """Shared lane safety, dependency and command checks, independent of catalog version."""
     if not isinstance(tests, list) or not 1 <= len(tests) <= 48:
         raise RouteError("INVALID_TEST_CATALOG")
@@ -406,7 +401,7 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
             raise RouteError("DUPLICATE_OR_INVALID_TEST_ID")
         names.add(name)
         by_id[name] = t
-        if t.get("tier") not in (("V1", "V2", "V3") if legacy else ("V0", "V1", "V2", "V3")):
+        if t.get("tier") not in ("V0", "V1", "V2", "V3"):
             raise RouteError("INVALID_TEST_TIER")
         if "stages" in t:
             stages_val = t.get("stages")
@@ -439,13 +434,6 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
             raise RouteError("INVALID_SETUP")
         for args in setup:
             arguments(args)
-        if legacy:
-            alternatives = t.get("import_only_alternatives", [])
-            if (not isinstance(alternatives, list) or
-                    len(alternatives) > 12 or
-                    any(not isinstance(name, str) for name in alternatives) or
-                    len(set(alternatives)) != len(alternatives)):
-                raise RouteError("INVALID_IMPORT_ONLY_ALTERNATIVES")
         pats = t.get("paths")
         if not isinstance(pats, list) or not pats:
             raise RouteError("MISSING_PATHS")
@@ -465,14 +453,6 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
         raise RouteError("INVALID_DOCUMENTATION_PATHS")
     for pattern in docs:
         validate_doc_pattern(pattern)
-    # Legacy-only import substitution; never used by native V2.
-    if legacy:
-        for t in tests:
-            alternatives = t.get("import_only_alternatives", [])
-            if any(name not in by_id or name == t["id"] for name in alternatives):
-                raise RouteError("UNKNOWN_IMPORT_ONLY_ALTERNATIVE")
-            if alternatives and t["tier"] == "V1":
-                raise RouteError("IMPORT_ONLY_REQUIRES_BROAD_LANE")
     # A domain/integration test may declare its prerequisite test lanes.
     for t in tests:
         required = t.get("requires", [])
@@ -484,7 +464,7 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
         for name in required:
             if int(by_id[name]["tier"][1]) > int(t["tier"][1]):
                 # Preserve the established V2 diagnostic for the V0 boundary.
-                raise RouteError("V2_TIER_ORDER" if not legacy and t["tier"] == "V0"
+                raise RouteError("V2_TIER_ORDER" if t["tier"] == "V0"
                                  and by_id[name]["tier"] == "V1" else "DEPENDENCY_TIER_ORDER")
     def visit(name, active, done):
         if name in active:
@@ -510,7 +490,7 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
             raise RouteError("INVALID_SUPERSEDES")
         for name in sup:
             if int(t["tier"][1]) < int(by_id[name]["tier"][1]):
-                raise RouteError("V2_TIER_ORDER" if not legacy and t["tier"] == "V0"
+                raise RouteError("V2_TIER_ORDER" if t["tier"] == "V0"
                                  and by_id[name]["tier"] == "V1" else "INVALID_SUPERSEDES")
     def visit_sup(name, active, sup_done):
         if name in active:
@@ -527,25 +507,6 @@ def _validate_lane_declarations(tests, docs, *, legacy=False):
         visit_sup(name, set(), sup_done)
 
     return names
-
-
-def validate(config):
-    """Legacy catalog wrapper; native V2 does not call this entry."""
-    if not isinstance(config, dict) or config.get("contract") != CONTRACT:
-        raise RouteError("INVALID_CAPABILITIES_CONTRACT")
-    names = _validate_lane_declarations(config.get("tests"), config.get("documentation_paths", []),
-                                        legacy=True)
-    if type(config.get("fallback_satisfies_ready", False)) is not bool:
-        raise RouteError("INVALID_FALLBACK_COVERAGE_POLICY")
-    fallback = config.get("fallback_tests", [])
-    if config.get("fallback_satisfies_ready") and not fallback:
-        raise RouteError("FALLBACK_COVERAGE_WITHOUT_TESTS")
-    if (not isinstance(fallback, list)
-            or any(not isinstance(name, str) for name in fallback)
-            or len(set(fallback)) != len(fallback)
-            or any(name not in names for name in fallback)):
-        raise RouteError("INVALID_FALLBACK")
-    return config
 
 
 def read_catalog(repo, base, path, source):
@@ -573,14 +534,6 @@ def read_catalog(repo, base, path, source):
 
 
 
-def load(repo, base, path, source):
-    cfg, digest = read_catalog(repo, base, path, source)
-    if isinstance(cfg, dict) and cfg.get("contract") == PREVIEW_CONTRACT:
-        raise RouteError("V2_PREVIEW_ONLY_USE_PREVIEW")
-    return validate(cfg), digest
-
-
-# EG-CI01: inspection only. No new execution authority or replacement plan.
 def _preview_patterns(value, *, docs=False, required=False):
     if (not isinstance(value, list) or len(value) > 256
             or (required and not value)
@@ -763,11 +716,9 @@ def _committed_name_status_snapshot(repo, base, head):
 
 
 def validate_preview_catalog(config):
-    """Validate V1 unchanged, or V2 draft declarations strictly as data."""
+    """Validate native V2 declarations strictly as data."""
     if not isinstance(config, dict):
         raise RouteError("INVALID_CAPABILITIES_CONTRACT")
-    if config.get("contract") == CONTRACT:
-        return validate(config)
     if config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("INVALID_CAPABILITIES_CONTRACT")
     mode = config.get("mode")
@@ -979,9 +930,8 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
         raise RouteError("UNSAFE_PATH")
     name = path.rsplit("/", 1)[-1].lower()
     parts = path.lower().split("/")
-    v2 = config.get("contract") == PREVIEW_CONTRACT
     owners, boundaries = [], []
-    if v2 and config["mode"] == "domain":
+    if config["mode"] == "domain":
         for domain in config["domains"]:
             if any(match(p, path) for p in domain["paths"]):
                 owners.append(domain["id"])
@@ -989,7 +939,7 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
                 boundaries.append(domain["id"])
     candidates = sorted(set(owners) | set(boundaries))
     explicit = sorted(kind for kind, patterns in config.get("classification", {}).items()
-                      if any(match(p, path) for p in patterns)) if v2 else []
+                      if any(match(p, path) for p in patterns))
     builtin, builtin_reason = _preview_builtin_kind(path, name, parts)
     flags = set(explicit) - {"DOCUMENTATION"}
     if builtin:
@@ -1032,7 +982,7 @@ def classify_preview_path(config, path, *, nonregular=False, executable=False, r
                            r"(?:[-_.]|$)", name):
         kind, reason = "UNKNOWN", "semantic_document_requires_classification"
     elif doc and (any(match(p, path) for p in config.get("documentation_paths", []))
-                  or (v2 and "/" not in path and name in ROOT_DOCS)):
+                  or ("/" not in path and name in ROOT_DOCS)):
         kind, reason = "DOCUMENTATION", "descriptive_document_candidate"
     elif name.endswith((".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".swift",
                         ".go", ".rs", ".java", ".kt", ".sh", ".c", ".h", ".cpp")):
@@ -1062,7 +1012,7 @@ def classification_preview(config, changed, base, head, digest, *, nonregular_pa
         record["statuses"] = sorted({event["status"] for event in events}) or [
             "deleted" if record["removed"] else "unknown"]
     return {"contract": PREVIEW_REPORT, "catalog_contract": config["contract"],
-            "mode": config.get("mode") if config["contract"] == PREVIEW_CONTRACT else "legacy-v1",
+            "mode": config["mode"],
             "base": base, "head": head, "config_sha256": digest,
             "changes": records, "coverage": "PREVIEW_ONLY", "test_status": "NOT_RUN",
             "execution_allowed": False, "review_required": True,
@@ -3303,185 +3253,6 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
 
 
 
-def shell(t):
-    lines = ["set -euo pipefail", 'workspace_root="$(pwd -P)"']
-    if t.get("cwd", ".") != ".":
-        lines.append("cd -- " + shlex.quote(t["cwd"]))
-        lines.append('case "$(pwd -P)/" in "$workspace_root/"*) ;; '
-                     '*) echo "CI_CWD_OUTSIDE_WORKSPACE" >&2; exit 2;; esac')
-    for argv in t.get("setup", []) + [t["command"]]:
-        lines.append(shlex.join(argv))
-    return "\n".join(lines)
-
-
-def select(config, changed, stage, base, head, digest, focused="",
-           config_path=".github/ci-capabilities.json", source_trust="internal",
-           nonregular_paths=None, import_only_paths=None, removed_paths=None):
-    validate(config)
-    if stage not in STAGES:
-        raise RouteError("INVALID_STAGE")
-    if source_trust not in ("internal", "fork"):
-        raise RouteError("INVALID_SOURCE_TRUST")
-    by_id = {t["id"]: t for t in config["tests"]}
-    if stage == "focused" and focused not in by_id:
-        raise RouteError("UNKNOWN_FOCUSED_TEST")
-    unknown = []
-    retired_docs = []
-    substitutions = {}
-    import_only = set(import_only_paths or []) & set(changed)
-    nonregular = set(nonregular_paths or [])
-    removed = set(removed_paths or [])
-    doc_patterns = config.get("documentation_paths", [])
-
-    def is_doc_exempt(path):
-        return (path != config_path and path not in nonregular
-                and descriptive_doc(path)
-                and any(match(pat, path) for pat in doc_patterns))
-
-    def is_retired_doc(path):
-        return (path != config_path and path in removed
-                and path not in nonregular and descriptive_doc(path))
-
-    if stage in ("draft", "none"):
-        selected = []
-    elif stage == "focused":
-        selected = [by_id[focused]]
-    elif stage == "release":
-        selected = [t for t in config["tests"] if "release" in effective_stages(t)]
-    else:
-        hits = set()
-        any_catalog_covered = set()
-        stage_covered = set()
-        for test in config["tests"]:
-            excludes = test.get("exclude_paths", [])
-            include_docs = test.get("include_docs", False)
-            matching = [
-                path for path in changed
-                if (include_docs or not is_doc_exempt(path))
-                and any(match(pattern, path) for pattern in test["paths"])
-                and not any(match(ex, path) for ex in excludes)
-            ]
-            if not matching:
-                continue
-            any_catalog_covered.update(matching)
-            if stage not in effective_stages(test):
-                continue
-            stage_covered.update(matching)
-            alternatives = test.get("import_only_alternatives", [])
-            # Fork PRs must never downgrade a fork_safe=False lane via import-only substitution.
-            if (source_trust == "internal" and alternatives
-                    and all(path in import_only for path in matching)):
-                substitutions[test["id"]] = {
-                    "paths": matching, "alternatives": alternatives,
-                }
-                hits.update(alternatives)
-            else:
-                hits.add(test["id"])
-        covered_basis = stage_covered if stage == "ready" else any_catalog_covered
-        retired_docs = [
-            path for path in changed
-            if path != config_path and path not in covered_basis
-            and not is_doc_exempt(path) and is_retired_doc(path)
-        ]
-        unknown = [
-            path for path in changed
-            if path != config_path and path not in covered_basis
-            and not is_doc_exempt(path) and not is_retired_doc(path)
-        ]
-        if unknown:
-            hits.update(
-                fb for fb in config.get("fallback_tests", [])
-                if stage in effective_stages(by_id[fb])
-            )
-        selected = [t for t in config["tests"] if t["id"] in hits]
-    ids = {t["id"] for t in selected}
-    by_id = {t["id"]: t for t in config["tests"]}
-    def include_dependencies(name):
-        for dependency in by_id[name].get("requires", []):
-            if dependency not in ids:
-                ids.add(dependency)
-                include_dependencies(dependency)
-    for item in list(ids):
-        include_dependencies(item)
-    selected = [t for t in config["tests"] if t["id"] in ids]
-    # Another selected lane may still require a costly lane. Report only
-    # substitutions that actually reduced the final selected test set.
-    substitutions = {name: data for name, data in substitutions.items() if name not in ids}
-    fork_blocked = []
-    if source_trust == "fork":
-        candidate_ids = {t["id"] for t in selected}
-        safe_ids = set()
-        # Resolve safe prerequisites independent of catalog display order.
-        for _ in selected:
-            for t in selected:
-                if t.get("fork_safe", False) and all(
-                        dep in safe_ids for dep in t.get("requires", [])):
-                    safe_ids.add(t["id"])
-        fork_blocked = sorted(candidate_ids - safe_ids)
-        selected = [t for t in selected if t["id"] in safe_ids]
-    superseded_ids = []
-    if stage in ("milestone", "ready", "release") and selected:
-        def _collect_superseded(tid, acc):
-            for sub in by_id[tid].get("supersedes", []):
-                if sub not in acc:
-                    acc.add(sub)
-                    _collect_superseded(sub, acc)
-
-        raw_superseded = set()
-        for t in selected:
-            _collect_superseded(t["id"], raw_superseded)
-        kept_after_sup = [t for t in selected if t["id"] not in raw_superseded]
-        needed = {t["id"] for t in kept_after_sup}
-        changed_needed = True
-        while changed_needed:
-            changed_needed = False
-            for tid in list(needed):
-                for dep in by_id[tid].get("requires", []):
-                    if dep not in needed:
-                        needed.add(dep)
-                        changed_needed = True
-        dropped = {t["id"] for t in selected if t["id"] not in needed}
-        superseded_ids = [t["id"] for t in config["tests"] if t["id"] in dropped]
-        selected = [t for t in selected if t["id"] in needed]
-    matrix = [{"id": t["id"], "runner": t["runner"], "script": shell(t),
-               "tier": t["tier"], "timeout_minutes": t.get("timeout_minutes", 20)}
-              for t in selected]
-    if len(json.dumps({"include": matrix}, separators=(",", ":"))) > 180000:
-        raise RouteError("TEST_MATRIX_TOO_LARGE")
-    config_changed = config_path in changed
-    coverage = ("DEFERRED" if stage in ("draft", "none") else
-                "FORK_PARTIAL" if fork_blocked else
-                "FOCUSED_ONLY" if stage == "focused" else
-                "FALLBACK_COVERED" if unknown and config.get("fallback_satisfies_ready", False) else
-                "PARTIAL_UNMAPPED" if unknown else
-                "BASELINE_CAPABILITIES_USED" if config_changed and stage == "ready" else
-                "NO_TESTS_REQUIRED" if not matrix else "SELECTED_PENDING")
-    return {"contract": PLAN, "base": base, "head": head, "stage": stage,
-            "config_sha256": digest, "changed_paths": changed,
-            "import_only_paths": sorted(import_only), "import_only_substitutions": substitutions,
-            "selected_test_ids": [t["id"] for t in selected],
-            "superseded_test_ids": superseded_ids,
-            "unmapped_paths": unknown, "retired_doc_paths": retired_docs,
-            "nonregular_paths": nonregular_paths or [],
-            "coverage": coverage,
-            # A fallback can prove readiness only if the accepted catalog
-            # explicitly declares it sufficient for unknown paths.
-            "review_required": ((stage not in ("draft", "none") and bool(fork_blocked)) or
-                                (stage == "ready" and bool(unknown) and
-                                 not config.get("fallback_satisfies_ready", False))),
-            "fork_blocked_tests": fork_blocked,
-            "source_trust": source_trust,
-            "capabilities_changed": config_changed,
-            "effective_tier": max(
-                (t["tier"] for t in selected),
-                key=lambda tier: TIER_ORDER[tier],
-                default="V0",
-            ),
-            "run_tests": bool(matrix), "test_status": "NOT_RUN",
-            "full_suite_claim": False, "matrix": {"include": matrix},
-            "config_source": "ACCEPTED_BASE" if base != "LOCAL" else "LOCAL_FILE"}
-
-
 def _committed_tree_raw(repo, ref, tree_reads=None):
     """Read tree bytes; reuse only within one caller-owned immutable plan."""
     if tree_reads is not None:
@@ -3537,59 +3308,6 @@ def tracked_files(repo, ref=""):
     return paths
 
 
-def inspect_catalog_coverage(config, tracked, config_path=".github/ci-capabilities.json", nonregular_paths=None):
-    """Detect dead globs, symlinks masquerading as docs, and unmapped tracked files."""
-    validate(config)
-    nonregular = set(nonregular_paths or [])
-    doc_patterns = config.get("documentation_paths", [])
-    dead_patterns = []
-    dead_exclude_patterns = []
-    for test in config["tests"]:
-        for pat in test["paths"]:
-            if not any(match(pat, p) for p in tracked):
-                dead_patterns.append({"test_id": test["id"], "pattern": pat})
-        for pat in test.get("exclude_paths", []):
-            if not any(match(pat, p) for p in tracked):
-                dead_exclude_patterns.append({"test_id": test["id"], "pattern": pat})
-
-    dead_doc_patterns = [
-        pat for pat in doc_patterns
-        if not any(match(pat, p) and descriptive_doc(p) and p not in nonregular for p in tracked)
-    ]
-
-    def is_doc_exempt(path):
-        return (path != config_path and path not in nonregular
-                and descriptive_doc(path)
-                and any(match(pat, path) for pat in doc_patterns))
-
-    any_covered = set()
-    ready_covered = set()
-    for path in tracked:
-        doc_exempt = is_doc_exempt(path)
-        for test in config["tests"]:
-            if ((test.get("include_docs", False) or not doc_exempt)
-                    and any(match(pat, path) for pat in test["paths"])
-                    and not any(match(ex, path) for ex in test.get("exclude_paths", []))):
-                any_covered.add(path)
-                if "ready" in effective_stages(test):
-                    ready_covered.add(path)
-    unmapped = [
-        path for path in tracked
-        if path != config_path and path not in ready_covered and not is_doc_exempt(path)
-    ]
-    return {
-        "contract": CONTRACT,
-        "tracked_file_count": len(tracked),
-        "covered_file_count": len(ready_covered),
-        "dead_patterns": dead_patterns,
-        "dead_exclude_patterns": dead_exclude_patterns,
-        "dead_doc_patterns": dead_doc_patterns,
-        "nonregular_tracked_paths": sorted(nonregular),
-        "release_only_tracked_paths": sorted(any_covered - ready_covered),
-        "unmapped_tracked_paths": unmapped,
-    }
-
-
 def discover(repo):
     # Scan tracked paths, not the full filesystem: node_modules and model
     # caches can be enormous on a developer workstation.
@@ -3628,124 +3346,8 @@ def discover(repo):
         "detected": sorted(languages),
         "manifests": sorted(manifests)[:32],
         "workflows": sorted(workflows),
-        "action": "Review actual test commands and runner labels; commit accepted .github/ci-capabilities.json",
+        "action": "Review actual test commands and runner labels; commit accepted .github/ci-capabilities-v2.json",
     }
-
-
-def scaffold(repo):
-    """Generate a starter EG_CI_CAPABILITIES_V1 draft from tracked repository manifests."""
-    tracked = tracked_files(repo)
-    doc_candidates = []
-    for candidate in ("README.md", "docs/**", "archive/**", "examples/**"):
-        if any(match(candidate, p) and descriptive_doc(p) for p in tracked):
-            doc_candidates.append(candidate)
-
-    manifest_specs = (
-        ("Package.swift", "swift", "swift", "V2", ["macos-latest"], ["swift", "test"]),
-        ("package.json", "node", "node", "V2", ["ubuntu-latest"], ["npm", "test"]),
-        ("pytest.ini", "python", "pytest", "V2", ["ubuntu-latest"], ["python3", "-m", "pytest", "-q"]),
-        ("pyproject.toml", "python", "python", "V2", ["ubuntu-latest"], ["python3", "-m", "unittest"]),
-        ("Cargo.toml", "rust", "rust", "V2", ["ubuntu-latest"], ["cargo", "test"]),
-        ("go.mod", "go", "go", "V2", ["ubuntu-latest"], ["go", "test", "./..."]),
-        ("build.gradle", "jvm", "gradle", "V2", ["ubuntu-latest"], ["./gradlew", "test"]),
-        ("build.gradle.kts", "jvm", "gradle", "V2", ["ubuntu-latest"], ["./gradlew", "test"]),
-        ("pom.xml", "jvm", "maven", "V2", ["ubuntu-latest"], ["mvn", "test"]),
-        ("Gemfile", "ruby", "ruby", "V2", ["ubuntu-latest"], ["bundle", "exec", "rake", "test"]),
-    )
-    tests = []
-    used_ids = set()
-    seen_dir_ecosystems = set()
-    for filename, ecosystem, base_id, tier, runner, cmd in manifest_specs:
-        matches = sorted(
-            (p for p in tracked if p == filename or p.endswith("/" + filename)),
-            key=lambda p: (0 if "/" not in p else 1, p),
-        )
-        for manifest_path in matches:
-            parent = manifest_path.rsplit("/", 1)[0] if "/" in manifest_path else "."
-            if (parent, ecosystem) in seen_dir_ecosystems:
-                continue
-            seen_dir_ecosystems.add((parent, ecosystem))
-            lane_cmd = list(cmd)
-            if filename == "pyproject.toml" and (repo / manifest_path).is_file():
-                try:
-                    if "[tool.pytest" in (repo / manifest_path).read_text(encoding="utf-8", errors="ignore"):
-                        lane_cmd = ["python3", "-m", "pytest", "-q"]
-                except OSError:
-                    pass
-            lane_id = base_id if parent == "." else re.sub(r"[^a-z0-9]+", "-", f"{parent}-{base_id}".lower()).strip("-")[:48]
-            if not lane_id or not ID.fullmatch(lane_id) or lane_id in used_ids:
-                idx = 2
-                candidate_id = f"{base_id}-{idx}"
-                while candidate_id in used_ids:
-                    idx += 1
-                    candidate_id = f"{base_id}-{idx}"
-                lane_id = candidate_id
-            used_ids.add(lane_id)
-            lane = {
-                "id": lane_id,
-                "tier": tier,
-                "paths": ["**"] if parent == "." else [f"{parent}/**"],
-                "runner": runner,
-                "fork_safe": True,
-                "command": lane_cmd,
-                "timeout_minutes": 20,
-            }
-            if parent != ".":
-                lane["cwd"] = parent
-            tests.append(lane)
-
-    child_globs = sorted({f"{t['cwd']}/**" for t in tests if t.get("cwd", ".") != "."})
-    if child_globs:
-        for lane in tests:
-            if lane.get("cwd", ".") == "." and lane["paths"] == ["**"]:
-                lane["exclude_paths"] = child_globs
-
-    if not tests:
-        tests.append({
-            "id": "repo-smoke",
-            "tier": "V1",
-            "paths": ["**"],
-            "runner": ["ubuntu-latest"],
-            "fork_safe": True,
-            "command": ["echo", "Replace with project verification command"],
-            "timeout_minutes": 10,
-        })
-
-    root_ids = [t["id"] for t in tests if t.get("cwd", ".") == "."]
-    cfg = {
-        "contract": CONTRACT,
-        "documentation_paths": doc_candidates,
-        "fallback_tests": [root_ids[0] if root_ids else tests[0]["id"]],
-        "fallback_satisfies_ready": False,
-        "tests": tests,
-    }
-    validate(cfg)
-    return cfg
-
-
-def topological_order(selected_tests, config):
-    """Order selected tests so prerequisites and lighter tiers run before heavy dependents."""
-    by_id = {t["id"]: t for t in selected_tests}
-    catalog_index = {t["id"]: idx for idx, t in enumerate(config["tests"])}
-    deps = {
-        t["id"]: {d for d in t.get("requires", []) if d in by_id}
-        for t in selected_tests
-    }
-    dependents = {t["id"]: [] for t in selected_tests}
-    for tid, reqs in deps.items():
-        for dep in reqs:
-            dependents[dep].append(tid)
-    ready = {tid for tid, reqs in deps.items() if not reqs}
-    ordered = []
-    while ready:
-        nxt = min(ready, key=lambda tid: (TIER_ORDER[by_id[tid]["tier"]], catalog_index[tid]))
-        ready.remove(nxt)
-        ordered.append(by_id[nxt])
-        for child in dependents[nxt]:
-            deps[child].discard(nxt)
-            if not deps[child]:
-                ready.add(child)
-    return ordered
 
 
 def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock, *,
@@ -3817,119 +3419,6 @@ def _run_single_lane(idx, total, test, repo_resolved, capture_output, io_lock, *
         "exit_code": code,
         "duration_ms": duration_ms,
     }
-
-
-def execute_local(result, config, repo, keep_going=False, jobs=1):
-    """Explicit local execution only; plan mode never runs commands."""
-    selected = set(result["selected_test_ids"])
-    ordered = topological_order(
-        [t for t in config["tests"] if t["id"] in selected],
-        config,
-    )
-    repo_resolved = repo.resolve()
-    total = len(ordered)
-    io_lock = threading.Lock()
-    outcomes_by_id = {}
-    failed_ids = set()
-
-    if ordered and jobs <= 1:
-        for idx, test in enumerate(ordered, start=1):
-            if keep_going and any(dep in failed_ids for dep in test.get("requires", [])):
-                outcomes_by_id[test["id"]] = {
-                    "id": test["id"],
-                    "outcome": "DEPENDENCY_FAILED",
-                    "exit_code": 2,
-                    "duration_ms": 0,
-                }
-                failed_ids.add(test["id"])
-                print(f"[eg-ci {idx}/{total}] DEPENDENCY_FAILED {test['id']} (0ms)", file=sys.stderr, flush=True)
-                continue
-            outcome = _run_single_lane(idx, total, test, repo_resolved, capture_output=False, io_lock=io_lock)
-            outcomes_by_id[test["id"]] = outcome
-            if outcome["exit_code"]:
-                failed_ids.add(test["id"])
-                if not keep_going:
-                    break
-    elif ordered:
-        by_id = {t["id"]: t for t in ordered}
-        order_index = {t["id"]: idx for idx, t in enumerate(ordered, start=1)}
-        remaining_deps = {
-            t["id"]: {d for d in t.get("requires", []) if d in by_id}
-            for t in ordered
-        }
-        started_ids = set()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            inflight = {}
-            while len(outcomes_by_id) < total:
-                if keep_going:
-                    progressed = True
-                    while progressed:
-                        progressed = False
-                        for test in ordered:
-                            tid = test["id"]
-                            if tid in started_ids or tid in outcomes_by_id:
-                                continue
-                            if any(dep in failed_ids for dep in test.get("requires", [])):
-                                started_ids.add(tid)
-                                outcomes_by_id[tid] = {
-                                    "id": tid,
-                                    "outcome": "DEPENDENCY_FAILED",
-                                    "exit_code": 2,
-                                    "duration_ms": 0,
-                                }
-                                failed_ids.add(tid)
-                                print(
-                                    f"[eg-ci {order_index[tid]}/{total}] DEPENDENCY_FAILED {tid} (0ms)",
-                                    file=sys.stderr,
-                                    flush=True,
-                                )
-                                progressed = True
-                if keep_going or not failed_ids:
-                    ready = [
-                        test for test in ordered
-                        if test["id"] not in started_ids
-                        and test["id"] not in outcomes_by_id
-                        and not remaining_deps[test["id"]]
-                    ]
-                    for test in ready:
-                        if len(inflight) >= jobs:
-                            break
-                        tid = test["id"]
-                        started_ids.add(tid)
-                        fut = pool.submit(
-                            _run_single_lane,
-                            order_index[tid],
-                            total,
-                            test,
-                            repo_resolved,
-                            True,
-                            io_lock,
-                        )
-                        inflight[fut] = tid
-                if not inflight:
-                    break
-                done, _ = concurrent.futures.wait(
-                    inflight.keys(), return_when=concurrent.futures.FIRST_COMPLETED
-                )
-                for fut in done:
-                    tid = inflight.pop(fut)
-                    outcome = fut.result()
-                    outcomes_by_id[tid] = outcome
-                    if outcome["exit_code"]:
-                        failed_ids.add(tid)
-                    for pending_deps in remaining_deps.values():
-                        pending_deps.discard(tid)
-
-    outcomes = [outcomes_by_id[t["id"]] for t in ordered if t["id"] in outcomes_by_id]
-    result["executed_tests"] = outcomes
-    if any(item["exit_code"] for item in outcomes):
-        result["test_status"] = "FAILED"
-        return 1
-    if result["review_required"]:
-        result["test_status"] = "PARTIAL_REVIEW_REQUIRED"
-        return 3
-    result["test_status"] = "PASS" if outcomes else "NOT_RUN"
-    return 0
 
 
 def _resolve_commit_arg(repo, ref):
@@ -4878,7 +4367,7 @@ def _check_v2_catalog_inventory(repo, ref, config_path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=("plan", "discover", "scaffold", "run", "import-only", "check-catalog", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan", "accepted-run", "check-v2-catalog"))
+    p.add_argument("mode", choices=("discover", "import-only", "preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit", "accepted-plan", "accepted-run", "check-v2-catalog"))
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
@@ -4927,8 +4416,6 @@ def main():
             raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")
         if args.mode == "discover":
             result = discover(args.repo_root)
-        elif args.mode == "scaffold":
-            result = scaffold(args.repo_root)
         elif args.mode in ("preview", "domain-plan", "lightweight-plan", "lightweight-targets", "coverage-audit", "runtime-audit", "line-audit", "redundancy-audit"):
             result = run_classification_preview(args, domain_plan=args.mode == "domain-plan",
                                                 lightweight_plan=args.mode == "lightweight-plan",
@@ -4943,36 +4430,6 @@ def main():
             result, exit_code = run_accepted_v2(args)
         elif args.mode == "check-v2-catalog":
             result, exit_code = check_v2_catalog(args)
-        elif args.mode == "check-catalog":
-            if args.config_ref:
-                resolved_ref = git(
-                    args.repo_root, "rev-parse", "--verify", "--end-of-options",
-                    args.config_ref + "^{commit}",
-                ).decode().strip()
-                cfg, digest = load(args.repo_root, resolved_ref, args.config_path, "base")
-                tracked, nonregular = tracked_entries(args.repo_root, resolved_ref)
-            else:
-                cfg, digest = load(args.repo_root, "", args.config_path, "file")
-                tracked, nonregular = tracked_entries(args.repo_root)
-            summary = inspect_catalog_coverage(
-                cfg, tracked, args.config_path, nonregular_paths=nonregular
-            )
-            summary["config_sha256"] = digest
-            if summary["dead_patterns"] or summary["dead_exclude_patterns"]:
-                raise RouteError(
-                    "DEAD_TEST_PATH_PATTERN: "
-                    + json.dumps(summary["dead_patterns"] + summary["dead_exclude_patterns"])
-                )
-            if summary["dead_doc_patterns"]:
-                raise RouteError(
-                    "DEAD_DOCUMENTATION_PATTERN: " + json.dumps(summary["dead_doc_patterns"])
-                )
-            if args.require_complete_mapping and summary["unmapped_tracked_paths"]:
-                raise RouteError(
-                    "UNMAPPED_TRACKED_PATHS: " + json.dumps(summary["unmapped_tracked_paths"])
-                )
-            summary["status"] = "VALID"
-            result = summary
         elif args.mode == "import-only":
             # Read-only Git evidence for trusted specialist selectors. Do not
             # load project-owned commands or execute candidate repository code.
@@ -4985,124 +4442,10 @@ def main():
                 "import_only_paths": python_import_only_paths(
                     args.repo_root, args.base, args.head),
             }
-        else:
-            include_worktree = args.worktree or args.mode == "run"
-            if include_worktree and args.github_output:
-                raise RouteError("WORKTREE_NOT_ALLOWED_IN_GITHUB")
-            if args.github_output and args.config_source != "base":
-                raise RouteError("GITHUB_OUTPUT_REQUIRES_ACCEPTED_BASE")
-            if args.mode == "run" and args.config_source != "base":
-                raise RouteError("LOCAL_EXECUTION_REQUIRES_ACCEPTED_BASE")
-
-            trusted_sha = ""
-            if args.mode == "run":
-                # Do not treat the task branch/--base as trusted command authority.
-                # The host chooses an already accepted remote-tracking branch.
-                prefix = "refs/remotes/origin/"
-                if not args.trusted_ref:
-                    raise RouteError("LOCAL_RUN_REQUIRES_TRUSTED_REMOTE_REF")
-                declared_default = _resolve_default_remote_ref(args.repo_root, args.default_branch)
-                if args.trusted_ref == "auto":
-                    effective_trusted_ref = declared_default
-                else:
-                    if not args.trusted_ref.startswith(prefix) or not safe_path(
-                            args.trusted_ref[len(prefix):]):
-                        raise RouteError("LOCAL_RUN_REQUIRES_TRUSTED_REMOTE_REF")
-                    if args.trusted_ref != declared_default:
-                        raise RouteError("TRUSTED_REF_NOT_DEFAULT_BRANCH")
-                    effective_trusted_ref = args.trusted_ref
-                trusted_sha = git(args.repo_root, "rev-parse", "--verify",
-                                  "--end-of-options", effective_trusted_ref + "^{commit}").decode().strip()
-                if args.config_ref and args.config_ref != trusted_sha:
-                    raise RouteError("TRUSTED_CONFIG_REF_MISMATCH")
-
-            if args.github_output:
-                base_sha = args.base
-                head_sha = args.head
-            else:
-                head_sha = _resolve_commit_arg(
-                    args.repo_root, args.head if args.head else "HEAD"
-                )
-                if args.base:
-                    base_sha = _resolve_commit_arg(args.repo_root, args.base)
-                else:
-                    baseline_commit = trusted_sha
-                    if not baseline_commit:
-                        for candidate in (
-                            ["refs/remotes/origin/HEAD"]
-                            + ([prefix_ref for prefix_ref in (f"refs/remotes/origin/{args.default_branch}",) if args.default_branch])
-                        ):
-                            try:
-                                baseline_commit = git(
-                                    args.repo_root, "rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"
-                                ).decode().strip()
-                                break
-                            except RouteError:
-                                continue
-                    if baseline_commit:
-                        base_sha = git(args.repo_root, "merge-base", baseline_commit, head_sha).decode().strip()
-                    else:
-                        base_sha = head_sha
-
-            changed = changes(args.repo_root, base_sha, head_sha,
-                              include_worktree=include_worktree)
-            special = nonregular_changes(args.repo_root, base_sha, head_sha,
-                                         include_worktree=include_worktree)
-            removed = removed_paths(args.repo_root, base_sha, head_sha,
-                                    include_worktree=include_worktree)
-            if args.mode == "run":
-                config_ref = trusted_sha
-            elif args.config_source == "head":
-                config_ref = head_sha
-            elif args.config_ref and not args.github_output:
-                config_ref = _resolve_commit_arg(args.repo_root, args.config_ref)
-            else:
-                config_ref = args.config_ref or base_sha
-            cfg, digest = load(args.repo_root, config_ref, args.config_path, args.config_source)
-            import_only = []
-            if (args.stage in ("ready", "milestone") and any(
-                    t.get("import_only_alternatives") for t in cfg["tests"])):
-                import_only = python_import_only_paths(
-                    args.repo_root, base_sha, head_sha, include_worktree)
-            result = select(cfg, changed, args.stage,
-                            base_sha if args.config_source in ("base", "head") else "LOCAL",
-                            head_sha, digest, args.focused, args.config_path,
-                            args.source_trust, special, import_only, removed_paths=removed)
-            if args.config_source == "head":
-                result["config_source"] = "HEAD_COMMIT"
-                result["config_ref"] = head_sha
-            else:
-                result["config_ref"] = config_ref if args.config_source == "base" else "LOCAL_FILE"
-            result["worktree_included"] = include_worktree
-            if args.mode == "run":
-                result["tested_checkout_head"] = head_sha
-            if args.config_source == "base" and args.config_path in changed:
-                # Validate the candidate as data, never run its new commands.
-                # Local worktree changes may not yet be committed.
-                proposed, proposed_digest = load(
-                    args.repo_root, head_sha if not include_worktree else "",
-                    args.config_path, "file" if include_worktree else "base")
-                result["proposed_catalog_status"] = "VALIDATED_NOT_EXECUTED"
-                result["proposed_config_sha256"] = proposed_digest
-            if args.mode == "run":
-                exit_code = execute_local(
-                    result, cfg, args.repo_root, keep_going=args.keep_going, jobs=args.jobs
-                )
         if args.output:
             args.output.write_text(
                 json.dumps(result, sort_keys=True, indent=2) + "\n", encoding="utf-8"
             )
-        if args.github_output and args.mode == "plan":
-            with args.github_output.open("a", encoding="utf-8") as out:
-                values = {"matrix": json.dumps(result["matrix"], separators=(",", ":")),
-                          "run_tests": str(result["run_tests"]).lower(),
-                          "review_required": str(result["review_required"]).lower(),
-                          "coverage": result["coverage"],
-                          "selected": ",".join(result["selected_test_ids"]),
-                          "stage": result["stage"],
-                          "capabilities_changed": str(result["capabilities_changed"]).lower()}
-                for key, value in values.items():
-                    out.write(key + "=" + value + "\n")
         print(json.dumps(result, sort_keys=True))
         return exit_code
     except (RouteError, OSError) as exc:
