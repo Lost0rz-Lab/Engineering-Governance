@@ -103,9 +103,7 @@ def governance_checkout(governance, pin, env):
         raise HostError("MAC_HOST_GOVERNANCE_CHECKOUT_MISMATCH")
 
 
-ACCEPTED_CATALOG_PATHS = (".github/ci-capabilities.json",
-                          ".github/ci-capabilities-v2.preview.json",
-                          ".github/ci-capabilities-v2.json")
+ACCEPTED_CATALOG_PATHS = (".github/ci-capabilities-v2.json",)
 
 
 def run_pilot(args, project, governance, runtime, env):

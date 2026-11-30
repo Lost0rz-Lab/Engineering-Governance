@@ -57,7 +57,7 @@ def fixture(root, recipe):
     policy = {"contract": "EG_SKIP_POLICY_V1", "lane_id": "unit",
               "rules": [{"classname": "tests.test_probe", "name": "test_optional",
                          "condition": "fixture-runtime-unavailable"}]}
-    catalog_path = ".github/ci-capabilities-v2.json" if recipe == "formal" else ".github/ci-capabilities.json"
+    catalog_path = ".github/ci-capabilities-v2.json"
     write(root, catalog_path, json.dumps(catalog))
     if recipe != "formal":
         write(root, ".github/ci-skip-policy.json", json.dumps(policy))
@@ -121,8 +121,7 @@ def main():
                       "--base", base, "--head", head, "--default-branch", "main"]
             for label in LABELS:
                 common.extend(["--runner-label", label])
-            if recipe == "formal":
-                common.extend(["--config-path", ".github/ci-capabilities-v2.json"])
+            common.extend(["--config-path", ".github/ci-capabilities-v2.json"])
             modes = (("strict",) if recipe == "formal" else
                      ("strict", "allowed", "denied") if recipe == "explicit" else ("allowed",))
             for mode in modes:

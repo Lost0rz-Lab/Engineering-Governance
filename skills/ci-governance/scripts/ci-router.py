@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable CI router. Plan by default; run only when explicitly requested."""
+"""Native V2 CI router with explicit accepted-plan and accepted-run boundaries."""
 from __future__ import annotations
 
 import argparse
@@ -617,7 +617,7 @@ def preview_lane_filters(config, lane):
 
 
 def preview_lane_patterns(config, lane):
-    """Return all positive patterns for legacy validation, not routing."""
+    """Return all positive patterns for lane declaration validation, not routing."""
     filters = preview_lane_filters(config, lane)
     return sorted({p for rule in filters["include"] for p in rule["patterns"]})
 
@@ -3164,16 +3164,14 @@ def run_classification_preview(args, *, domain_plan=False, lightweight_plan=Fals
                                coverage_audit=False, runtime_audit=False, line_audit=False,
                                redundancy_audit=False):
     # No GitHub outputs, artifact writes, or execution-related knobs in inspection mode.
-    if (args.github_output or args.output or args.trusted_ref or args.focused
-            or args.keep_going or args.jobs != 1):
+    if args.output or args.trusted_ref:
         raise RouteError("PREVIEW_READ_ONLY")
     if lightweight_targets and (args.worktree or args.preview_scope not in (None, "affected")
                                 or args.preview_lane or args.preview_domain):
         raise RouteError("TARGET_PREVIEW_REQUIRES_COMMITTED_AFFECTED_SCOPE")
     coverage_audit = coverage_audit or runtime_audit or line_audit or redundancy_audit
     if coverage_audit and (args.worktree or args.config_source == "file"
-                           or args.preview_scope or args.preview_domain or args.preview_lane
-                           or args.require_complete_mapping):
+                           or args.preview_scope or args.preview_domain or args.preview_lane):
         raise RouteError("COVERAGE_AUDIT_REQUIRES_COMMITTED_AFFECTED_SCOPE")
     if not args.base:
         raise RouteError("PREVIEW_REQUIRES_EXPLICIT_BASE")
@@ -3547,9 +3545,8 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
 
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
-    if (args.worktree or args.output or args.github_output or args.focused or args.keep_going
-            or args.jobs != 1 or args.preview_scope or args.preview_domain or args.preview_lane
-            or args.require_complete_mapping or args.config_source != "base"
+    if (args.worktree or args.output or args.preview_scope or args.preview_domain or args.preview_lane
+            or args.config_source != "base"
             or args.source_trust not in ("internal", "fork") or args.stage not in ("ready", "milestone")
             or (args.source_trust == "fork" and args.config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_OR_FORMAL_FORK_SCOPE")
@@ -4311,9 +4308,8 @@ def check_v2_catalog(args):
     The inventory probe uses a synthetic modification of each tracked path.
     It does not establish actual change selection, runtime or merge authority.
     """
-    if (args.base or args.head or args.worktree or args.output or args.github_output
-            or args.trusted_ref or args.default_branch or args.focused or args.keep_going
-            or args.jobs != 1 or args.config_source != "base"
+    if (args.base or args.head or args.worktree or args.output
+            or args.trusted_ref or args.default_branch or args.config_source != "base"
             or args.source_trust != "internal" or args.stage != "ready"):
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_COMMITTED_READY_INVENTORY")
     repo = args.repo_root
@@ -4371,23 +4367,18 @@ def main():
     p.add_argument("--repo-root", type=Path, default=Path("."))
     p.add_argument("--base", default="")
     p.add_argument("--head", default="")
-    p.add_argument("--config-path", default=".github/ci-capabilities.json")
+    p.add_argument("--config-path", default=".github/ci-capabilities-v2.json")
     p.add_argument("--config-source", choices=("base", "head", "file"), default="base")
     p.add_argument("--config-ref", default="", help="Accepted config commit (independent of comparison base)")
     p.add_argument("--trusted-ref", default="", help="Accepted origin default branch ref (or 'auto') for local run")
     p.add_argument("--default-branch", default="", help="Host-declared default branch when origin/HEAD is unavailable")
     p.add_argument("--stage", choices=STAGES, default="ready")
     p.add_argument("--worktree", action="store_true", help="Include staged, unstaged and untracked changes in local mode")
-    p.add_argument("--keep-going", action="store_true", help="Continue running independent lanes after a local test failure")
-    p.add_argument("--jobs", type=int, default=1, help="Max parallel local lanes per dependency wave (1-16)")
-    p.add_argument("--require-complete-mapping", action="store_true", help="Fail check-catalog if any tracked non-doc file is unmapped")
     p.add_argument("--source-trust", choices=("internal", "fork"), default="internal")
-    p.add_argument("--focused", default="")
     p.add_argument("--preview-scope", choices=DOMAIN_PREVIEW_SCOPES)
     p.add_argument("--preview-domain", default="")
     p.add_argument("--preview-lane", default="")
     p.add_argument("--output", type=Path)
-    p.add_argument("--github-output", type=Path)
     p.add_argument("--reviewed-catalog-sha256", default="",
                    help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
     p.add_argument("--expect-plan-sha256", default="")
@@ -4410,8 +4401,6 @@ def main():
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
-        if not 1 <= args.jobs <= 16:
-            raise RouteError("INVALID_JOBS")
         if args.mode not in ("domain-plan", "lightweight-plan", "lightweight-targets") and (args.preview_scope or args.preview_domain or args.preview_lane):
             raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")
         if args.mode == "discover":
@@ -4433,7 +4422,7 @@ def main():
         elif args.mode == "import-only":
             # Read-only Git evidence for trusted specialist selectors. Do not
             # load project-owned commands or execute candidate repository code.
-            if args.worktree or args.github_output or args.output:
+            if args.worktree or args.output:
                 raise RouteError("IMPORT_ONLY_EVIDENCE_READ_ONLY")
             paths = changes(args.repo_root, args.base, args.head)
             result = {

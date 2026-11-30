@@ -599,7 +599,7 @@ class DualModePreviewTests(unittest.TestCase):
             (repo / ".github").mkdir()
             cfg = self.domain_catalog()
             cfg["tests"][0]["command"] = [sys.executable, "-c", "open('EXECUTED','w').close()"]
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "docs").mkdir()
             (repo / "docs/plan.md").write_text("# old")
             git("add", "-A")
@@ -939,7 +939,7 @@ class DomainPlanPreviewTests(unittest.TestCase):
             (repo / ".github").mkdir()
             cfg = self.cfg()
             cfg["tests"][0]["command"] = [sys.executable, "-c", "open('EXECUTED','w').close()"]
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "src/rfq").mkdir(parents=True)
             (repo / "src/rfq/service.py").write_text("x = 1\n")
             git("add", "-A")
@@ -1075,7 +1075,7 @@ class LightweightFoundationTests(unittest.TestCase):
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(self.cfg()))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(self.cfg()))
             (repo / "src").mkdir()
             (repo / "tests").mkdir()
             (repo / "src/old.py").write_text("x = 1\n")
@@ -1468,7 +1468,7 @@ class LightweightTargetPreviewTests(unittest.TestCase):
                 git("config", "user.name", "test")
                 git("config", "user.email", "test@example.invalid")
                 (repo / ".github").mkdir()
-                (repo / ".github/ci-capabilities.json").write_text(
+                (repo / ".github/ci-capabilities-v2.json").write_text(
                     json.dumps(LightweightFoundationTests.cfg("node")))
                 source = repo / f"src/worker.{ext}"
                 candidate = repo / f"tests/worker.test.{ext}"
@@ -1522,7 +1522,7 @@ class LightweightTargetPreviewTests(unittest.TestCase):
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
             cfg = LightweightFoundationTests.cfg()
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "src").mkdir()
             (repo / "tests").mkdir()
             (repo / "src/worker.py").write_text("x = 1\n")
@@ -1625,7 +1625,7 @@ class LightweightTargetPreviewTests(unittest.TestCase):
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(LightweightFoundationTests.cfg("node")))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(LightweightFoundationTests.cfg("node")))
             (repo / "src").mkdir()
             (repo / "tests").mkdir()
             manifest = repo / "package.json"
@@ -1760,7 +1760,7 @@ let package = Package(
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
             cfg = LightweightFoundationTests.cfg("swift-package")
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             source = repo / "Sources/Worker/Worker.swift"
             source.parent.mkdir(parents=True)
             source.write_text("struct Worker {}\n")
@@ -1935,7 +1935,7 @@ BuildableName="WorkerTests.xctest" ReferencedContainer="container:Worker.xcodepr
             cfg = LightweightFoundationTests.cfg("swift-xcode")
             cfg["adapter_options"] = {"project": "Worker.xcodeproj", "scheme": "Worker",
                                       "test_target": "WorkerTests"}
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             source = repo / "Sources/Worker.swift"
             candidate = repo / "Tests/WorkerTests.swift"
             project_path = repo / "Worker.xcodeproj/project.pbxproj"
@@ -2101,7 +2101,7 @@ BuildableName="WorkerTests.xctest" ReferencedContainer="container:Worker.xcodepr
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(self.shell_cfg()))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(self.shell_cfg()))
             source = repo / "src/worker.sh"
             target = repo / "tests/test_worker.sh"
             source.parent.mkdir()
@@ -2285,7 +2285,7 @@ class CoverageAuditPreviewTests(unittest.TestCase):
                 "paths": ["src/**"], "runner": ["ubuntu-latest"],
                 "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
             (repo / ".github").mkdir()
-            config_path = repo / ".github/ci-capabilities.json"
+            config_path = repo / ".github/ci-capabilities-v2.json"
             config_path.write_text(json.dumps(cfg))
             (repo / "src").mkdir()
             (repo / "src/worker.py").write_text("x = 1\n")
@@ -2559,7 +2559,7 @@ class RuntimeAuditPreviewTests(unittest.TestCase):
             cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
                 "paths": ["src/**"], "runner": ["ubuntu-latest"],
                 "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "src").mkdir()
             (repo / "src/worker.py").write_text("x = 1\n")
             git("add", "-A")
@@ -2577,7 +2577,7 @@ class RuntimeAuditPreviewTests(unittest.TestCase):
             audit = json.loads(proc.stdout)
             self.assertEqual(audit["audit_sha256"], ci._runtime_binding(audit))
             report = self.evidence(audit, [self.lane("unit", '<testsuite tests="1"><testcase name="a"/></testsuite>')])
-            (repo / ".github/ci-capabilities.json").write_text("dirty invalid JSON")
+            (repo / ".github/ci-capabilities-v2.json").write_text("dirty invalid JSON")
             proc = invoke("runtime-audit", payload=json.dumps(report))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             p = json.loads(proc.stdout)
@@ -2732,7 +2732,7 @@ class LineAuditPreviewTests(unittest.TestCase):
             cfg["tests"] = [{"id": "unit", "tier": "V1", "scope": "module",
                 "paths": ["src/**"], "runner": ["ubuntu-latest"],
                 "command": ["python3", "-c", "open('EXECUTED','w').close()"]}]
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "src").mkdir()
             (repo / "src/worker.py").write_bytes(b"a=1\nb=1\nc=1\n")
             (repo / "src/old.py").write_bytes(b"rename_me = 123456789\n")
@@ -2921,7 +2921,7 @@ class RedundancyAuditPreviewTests(unittest.TestCase):
                 return {"id": lid, "tier": "V1", "scope": "module", "paths": ["src/**"],
                         "runner": ["ubuntu-latest"], "command": ["python3", "-c", "open('EXECUTED','w').close()"], **extra}
             cfg["tests"] = [lane("small"), lane("large", supersedes=["small"])]
-            (repo / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
+            (repo / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
             (repo / "src").mkdir()
             (repo / "src/worker.py").write_bytes(b"a=1\n")
             git("add", "-A")
@@ -2989,7 +2989,7 @@ class AcceptedPlanTests(unittest.TestCase):
         events = {p: [{"status": (statuses or {}).get(p, "modified"), "git_status": "M"}] for p in paths}
         cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "c"*64, change_events=events)
         return ci.accepted_v2_plan(cfg, cls, "refs/remotes/origin/main",
-                                   ".github/ci-capabilities.json", stage=stage)
+                                   ".github/ci-capabilities-v2.json", stage=stage)
 
     def test_committed_v2_routes_read_name_status_once_and_preserve_evidence(self):
         from types import SimpleNamespace
@@ -3029,9 +3029,8 @@ class AcceptedPlanTests(unittest.TestCase):
                 change_events=events)
             args = SimpleNamespace(repo_root=repo, base=base, head=head, config_path=path,
                 config_source="base", config_ref="", trusted_ref="auto", default_branch="main",
-                worktree=False, output=None, github_output=None, focused="", keep_going=False,
-                jobs=1, preview_scope=None, preview_domain="", preview_lane="",
-                require_complete_mapping=False, source_trust="internal", stage="ready")
+                worktree=False, output=None, preview_scope=None, preview_domain="", preview_lane="",
+                source_trust="internal", stage="ready")
             with patch.object(ci, "_diff_name_status_entries", wraps=ci._diff_name_status_entries) as read, \
                     patch.object(ci, "git", wraps=ci.git) as git_calls:
                 plan = ci.run_accepted_v2_plan(args)
@@ -3163,7 +3162,7 @@ class AcceptedPlanTests(unittest.TestCase):
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
-            path = repo / ".github/ci-capabilities.json"
+            path = repo / ".github/ci-capabilities-v2.json"
             cfg = self.cfg()
             cfg["tests"][1]["command"] = ["python3", "-c", "open('EXECUTED','w').close()"]
             path.write_text(json.dumps(cfg))
@@ -3197,7 +3196,8 @@ class AcceptedPlanTests(unittest.TestCase):
                           ["--trusted-ref", "auto", "--config-source", "head"],
                           ["--trusted-ref", "auto", "--config-source", "file"],
                           ["--trusted-ref", "auto", "--worktree"],
-                          ["--trusted-ref", "auto", "--source-trust", "fork"],
+                          ["--trusted-ref", "auto", "--source-trust", "fork",
+                           "--config-path", ".github/ci-capabilities-v2.preview.json"],
                           ["--trusted-ref", "auto", "--stage", "draft"],
                           ["--trusted-ref", "auto", "--output", d+"/out"],
                           ["--trusted-ref", "auto", "--github-output", d+"/out"]):
@@ -3229,7 +3229,7 @@ class V2CatalogCheckTests(unittest.TestCase):
                 (repo / ".github").mkdir()
                 (repo / "src").mkdir()
                 (repo / "docs").mkdir()
-                path = repo / ".github/ci-capabilities.json"
+                path = repo / ".github/ci-capabilities-v2.json"
                 path.write_text(json.dumps(cfg))
                 (repo / "src/worker.py").write_text("x=1\n")
                 (repo / "docs/guide.md").write_text("guide\n")
@@ -3279,7 +3279,7 @@ class V2CatalogCheckTests(unittest.TestCase):
             git("config", "user.name", "test")
             git("config", "user.email", "test@example.invalid")
             (repo / ".github").mkdir()
-            path = repo / ".github/ci-capabilities.json"
+            path = repo / ".github/ci-capabilities-v2.json"
             path.write_text(json.dumps(catalog()))
             git("add", "-A")
             git("commit", "-qm", "legacy")
@@ -3471,8 +3471,7 @@ class V2HostedExecutionTests(unittest.TestCase):
 
 
 class AcceptedRunTests(unittest.TestCase):
-    def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False,
-                alternate_catalog=False):
+    def fixture(self, root, mode="lightweight", behavior="pass", gitlink=False):
         def git(*args):
             return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
         root.mkdir()
@@ -3535,9 +3534,7 @@ class AcceptedRunTests(unittest.TestCase):
         if behavior == "junit-policy-gate":
             cfg["tests"][1]["command"] = ["python3", "scripts/ci-python-junit.py", "pytest",
                                            "--reject-xpass", "tests/test_probe.py"]
-        (root / ".github/ci-capabilities.json").write_text(json.dumps(cfg))
-        if alternate_catalog:
-            (root / ".github/ci-capabilities-v2.preview.json").write_text(json.dumps(cfg))
+        (root / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
         if behavior in ("junit-policy", "junit-policy-missing", "junit-policy-gate"):
             (root / ".github/ci-skip-policy.json").write_text(json.dumps({
                 "contract": "EG_SKIP_POLICY_V1", "lane_id": "unit", "rules": [
@@ -4171,7 +4168,7 @@ class AcceptedRunTests(unittest.TestCase):
             _, _, _, plan, _ = self.fixture(root, behavior="junit-pass")
             args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
                                    base=plan["base"], head=plan["head"], stage="ready",
-                                   config_path=".github/ci-capabilities.json",
+                                   config_path=".github/ci-capabilities-v2.json",
                                    allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
                                    policy_condition=[], execute=False, expect_plan_sha256="",
                                    expect_pilot_sha256="")
@@ -4207,46 +4204,16 @@ class AcceptedRunTests(unittest.TestCase):
                 with self.assertRaisesRegex(host.HostError, "LABEL_MISMATCH"):
                     host.run_pilot(args, root, ROOT, {"runner_labels": ["other"]}, env)
 
-    @unittest.skipUnless(os.name == "posix", "POSIX host pilot fixture")
-    def test_macos_pilot_explicit_alternate_accepted_catalog_binding(self):
+    def test_macos_rejects_retired_and_unapproved_catalog_paths(self):
         from types import SimpleNamespace
-        from unittest.mock import patch
-        host_spec = importlib.util.spec_from_file_location("eg_mac_host_alt", SCRIPT.with_name("ci-host-macos.py"))
+        host_spec = importlib.util.spec_from_file_location("eg_mac_host_paths", SCRIPT.with_name("ci-host-macos.py"))
         host = importlib.util.module_from_spec(host_spec)
         host_spec.loader.exec_module(host)
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d) / "repo"
-            _, _, _, legacy_plan, _ = self.fixture(root, behavior="junit-pass", alternate_catalog=True)
-            args = SimpleNamespace(governance_sha="a" * 40, default_branch="main",
-                                   base=legacy_plan["base"], head=legacy_plan["head"], stage="ready",
-                                   config_path=".github/ci-capabilities-v2.preview.json",
-                                   allow_inert_gitlink=[], policy_digest="", policy_adapter_digest="",
-                                   policy_condition=[], execute=False, expect_plan_sha256="",
-                                   expect_pilot_sha256="")
-            runtime = {"runner_labels": ["ubuntu-latest"]}
-            env = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}
-            env.update(TMPDIR=d, PYTHONDONTWRITEBYTECODE="1")
-            with patch.object(host, "governance_checkout"):
-                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
-                self.assertEqual(rc, 0)
-                self.assertEqual(result["pilot_status"], "PLAN_REVIEW_ONLY")
-                plan = result["plan"]
-                self.assertEqual(plan["config_path"], args.config_path)
-                self.assertEqual(plan["config_sha256"], legacy_plan["config_sha256"])
-                self.assertNotEqual(plan["plan_sha256"], legacy_plan["plan_sha256"])
-                args.execute = True
-                args.expect_plan_sha256 = legacy_plan["plan_sha256"]
-                args.expect_pilot_sha256 = result["pilot_sha256"]
-                with self.assertRaisesRegex(host.HostError, "REVIEWED_PLAN_DIGEST"):
-                    host.run_pilot(args, root, ROOT, runtime, env)
-                args.expect_plan_sha256 = plan["plan_sha256"]
-                result, rc = host.run_pilot(args, root, ROOT, runtime, env)
-                self.assertEqual(rc, 0)
-                self.assertTrue(result["receipt_consistent"])
-                self.assertEqual(result["merge_readiness"], "UNVERIFIED")
-                args.config_path = "unreviewed.json"
-                with self.assertRaisesRegex(host.HostError, "UNAPPROVED_CATALOG_PATH"):
-                    host.run_pilot(args, root, ROOT, runtime, env)
+        self.assertEqual(host.ACCEPTED_CATALOG_PATHS, (".github/ci-capabilities-v2.json",))
+        for path in (".github/ci-capabilities.json", ".github/ci-capabilities-v2.preview.json",
+                     "unreviewed.json"):
+            with self.subTest(path=path), self.assertRaisesRegex(host.HostError, "UNAPPROVED_CATALOG_PATH"):
+                host.run_pilot(SimpleNamespace(config_path=path), ROOT, ROOT, {}, {})
 
     @unittest.skipUnless(os.name == "posix", "POSIX host contract fixture")
     def test_macos_formal_v2_catalog_executes_without_shadow_runtime(self):
@@ -4257,17 +4224,9 @@ class AcceptedRunTests(unittest.TestCase):
         host_spec.loader.exec_module(host)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "repo"
-            git, _, _, _, _ = self.fixture(root, behavior="junit-pass")
+            _, _, _, plan, _ = self.fixture(root, behavior="junit-pass")
             path = ".github/ci-capabilities-v2.json"
-            git("checkout", "-q", "refs/remotes/origin/main")
-            (root / path).write_bytes((root / ".github/ci-capabilities.json").read_bytes())
-            git("add", path)
-            git("commit", "-qm", "formal catalog")
-            base = git("rev-parse", "HEAD")
-            git("update-ref", "refs/remotes/origin/main", base)
-            (root / "src/worker.py").write_text("x=3\n")
-            git("commit", "-qam", "formal candidate")
-            head = git("rev-parse", "HEAD")
+            base, head = plan["base"], plan["head"]
             args = SimpleNamespace(governance_sha="a"*40, default_branch="main", base=base,
                                    head=head, stage="ready", config_path=path, allow_inert_gitlink=[],
                                    policy_digest="", policy_adapter_digest="", policy_condition=[],
@@ -4406,7 +4365,7 @@ class AcceptedRunTests(unittest.TestCase):
                     project = (Path(d) / recipe).resolve()
                     project.mkdir()
                     base, head, policy = probe.fixture(project, recipe)
-                    config_path = ".github/ci-capabilities-v2.json" if recipe == "formal" else ".github/ci-capabilities.json"
+                    config_path = ".github/ci-capabilities-v2.json"
                     proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "accepted-plan",
                         "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
                         "--base", base, "--head", head, "--stage", "ready", "--config-path", config_path],
