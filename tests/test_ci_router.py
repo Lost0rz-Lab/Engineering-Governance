@@ -3467,6 +3467,46 @@ class PythonEnvironmentAdapterTests(unittest.TestCase):
                 adapter.prepare_environment(root, requirement, {})
         self.assertFalse(root.exists())
 
+    def test_each_suite_uses_exact_checkout_and_isolated_process(self):
+        from unittest.mock import patch
+        adapter = self.adapter()
+        with tempfile.TemporaryDirectory() as d:
+            outer = Path(d)
+            root = outer / "project"
+            shared = outer / "dependencies"
+            root.mkdir()
+            shared.mkdir(mode=0o700)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+            git("init", "-q")
+            git("config", "user.name", "fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            (root / "requirements.txt").write_text("pytest\n")
+            (root / "runner.py").write_text(
+                "import os, pathlib, sys\n"
+                "assert sys.argv[2:] == ['--junit']\n"
+                "assert not pathlib.Path('scratch.txt').exists()\n"
+                "pathlib.Path('scratch.txt').write_text('lane-only')\n"
+                "pathlib.Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
+                "sys.argv[1] + ':' + os.environ['EG_CI_ACCEPTED_BASE'])\n")
+            git("add", ".")
+            git("commit", "-qm", "fixture")
+            base = git("rev-parse", "HEAD")
+            with patch.object(adapter, "prepare_environment", return_value=Path(sys.executable)) as prepare:
+                for name in ("first", "second"):
+                    folder = outer / name
+                    folder.mkdir()
+                    report = folder / "junit.xml"
+                    self.assertEqual(adapter.run_suite(root, shared, "requirements.txt",
+                                                       "runner.py", name, report, base), 0)
+                    self.assertEqual(report.read_text(), name + ":" + base)
+                    self.assertEqual(git("status", "--porcelain", "--ignored"), "")
+                self.assertEqual(prepare.call_count, 2)
+                for call in prepare.call_args_list:
+                    self.assertNotIn("EG_CI_JUNIT_PATH", call.args[2])
+                    self.assertNotIn("PYTHONPATH", call.args[2])
+            self.assertEqual(list(shared.iterdir()), [])
+
     def test_failed_install_is_not_reused(self):
         from unittest.mock import patch
         adapter = self.adapter()
