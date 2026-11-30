@@ -84,6 +84,10 @@ def run_suite(root, shared, requirements, script, suite, report, base):
     tracked_file(root, script)
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=".",
                EG_CI_ACCEPTED_BASE=base, EG_CI_JUNIT_PATH=str(report))
+    # Dependency installation is not a report-producing test command.
+    setup_env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "TMP", "TEMP",
+                                           "LANG", "LC_ALL", "TZ", "CI") if k in os.environ}
+    setup_env["PYTHONDONTWRITEBYTECODE"] = "1"
     with tempfile.TemporaryDirectory(prefix="python-lane-", dir=shared) as directory:
         mirror = Path(directory) / "project"
         subprocess.run(["git", "clone", "--no-hardlinks", "--no-checkout", "--local",
@@ -93,7 +97,7 @@ def run_suite(root, shared, requirements, script, suite, report, base):
         require(git(mirror, "rev-parse", "HEAD") == head, "lane checkout identity mismatch")
         require(git(mirror, "rev-parse", "--verify", base + "^{commit}") == base,
                 "lane accepted base missing")
-        python = prepare_environment(shared, tracked_file(mirror, requirements), env)
+        python = prepare_environment(shared, tracked_file(mirror, requirements), setup_env)
         result = subprocess.run([str(python), str(tracked_file(mirror, script)), suite, "--junit"],
                                 cwd=mirror, env=env, check=False)
         require(not git(mirror, "diff", "--name-only", "HEAD"), "tracked test workspace changed")
