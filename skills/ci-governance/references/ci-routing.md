@@ -7,12 +7,155 @@ This is the current operational reference. Historical design decisions, migratio
 Use one accepted catalog and one ordinary CI execution owner per repository. Keep product tests, report adapters, release jobs and actual runtime obligations project-owned. Do not copy Merloom's number of lanes or its private runner profile into every consumer.
 
 1. Inventory actual tracked paths, workflows, resolved test targets, prerequisites, test reports, push/manual/release obligations and runner constraints. `python3 <SKILL_DIR>/scripts/ci-router.py discover --repo-root PROJECT` supplies manifest hints; it is not execution evidence.
-2. Choose [Lightweight](../assets/examples/ci-capabilities.example.json) for a simple single application/tool or [Domain](../assets/examples/ci-capabilities.domain.example.json) when genuine independent ownership and contract consumers justify it. Both are starter declarations, not drop-in executable projects: supply the named project-owned scripts, paths and native report adapters. Use only the lanes and minimum depth justified by actual obligations. Path overlap alone does not justify merging or deleting tests.
+2. Choose [Lightweight](../assets/examples/ci-capabilities.example.json) for a simple single application/tool or Domain (see the starter below) when genuine independent ownership and contract consumers justify it. Both are starter declarations, not drop-in executable projects: supply the named project-owned scripts, paths and native report adapters. Use only the lanes and minimum depth justified by actual obligations. Path overlap alone does not justify merging or deleting tests.
 3. Accept the reviewed `.github/ci-capabilities-v2.json` on the default branch first. Run `check-v2-catalog --repo-root PROJECT --config-ref COMMIT` against the exact committed inventory. Compare old/new affected selections at Ready/milestone and explicit scopes where applicable, including additions/deletions, shared contracts and test infrastructure. Verify real native reports for affected commands, not just plan parity. Synthetic path inventory is not actual runtime coverage.
 4. Choose the execution profile. The [SHA-pinned Hosted caller](../assets/examples/ci-caller.example.yml) supports internal default-branch Ready PRs with one fixed runner platform (Linux by default or reviewed `with: hosted_runner: macos-26`); external forks are plan-only. It does not implement existing push/manual/release obligations. For private macOS consumers, use the separately reviewed private profile below; repository identity, runner-group admission and supported events must be established before cutover. Do not silently substitute a different platform or broaden runner permissions.
 5. Switch the ordinary CI caller and retire the superseded executor/catalog/Shadow in one reviewed cutover after the V2 catalog is accepted. Keep independent provider, cross-repository, platform acceptance and publish/release jobs where they protect distinct obligations. Preserve existing required checks where available; when not available, apply the established reviewed CI-before-merge process. Verify actual Ready execution and the preserved main/manual paths. Remove migration-only jobs after their evidence is recorded. Never use green plan-only/collection-only results as proof of executed tests.
 
 Catalog changes require independent review of candidate bytes; commands come from the accepted baseline. An immutable workflow source pin is not a packaged plugin release. Onboarding does not create a second CI router, permanent Shadow, new recurring approval, or additional routine audit jobs.
+
+### Domain catalog starter
+
+Copy the JSON below to the project's `.github/ci-capabilities-v2.json` and replace example paths and commands with the real project contract. It is a routing fixture, not a drop-in runnable project. The existing Lightweight JSON starter remains the default for single applications and template projects.
+
+<!-- DOMAIN_CATALOG_START -->
+```json
+{
+  "contract": "EG_CI_CAPABILITIES_V2",
+  "mode": "domain",
+  "documentation_paths": [
+    "docs/**",
+    "README.md"
+  ],
+  "classification": {
+    "GOVERNANCE_CONTRACT": [
+      "scripts/**"
+    ],
+    "PUBLIC_CONTRACT": [
+      "src/catalog/contracts.py"
+    ]
+  },
+  "domains": [
+    {
+      "id": "repository",
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "public_contracts": [
+        "scripts/ci-unittest-junit.py"
+      ],
+      "contract_consumers": {
+        "catalog": [
+          "scripts/ci-unittest-junit.py"
+        ],
+        "orders": [
+          "scripts/ci-unittest-junit.py"
+        ]
+      }
+    },
+    {
+      "id": "catalog",
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py"
+      ],
+      "public_contracts": [
+        "src/catalog/contracts.py"
+      ],
+      "contract_consumers": {
+        "orders": [
+          "src/catalog/contracts.py"
+        ]
+      }
+    },
+    {
+      "id": "orders",
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py"
+      ]
+    }
+  ],
+  "tests": [
+    {
+      "id": "repo-contracts",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "repository"
+      ],
+      "paths": [
+        ".github/**",
+        "scripts/**",
+        "tests/test_ci_*.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_ci_*.py"
+      ],
+      "timeout_minutes": 10
+    },
+    {
+      "id": "catalog-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "catalog"
+      ],
+      "paths": [
+        "src/catalog/**",
+        "tests/test_catalog_*.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_catalog_*.py"
+      ],
+      "timeout_minutes": 15
+    },
+    {
+      "id": "orders-unit",
+      "tier": "V2",
+      "scope": "domain",
+      "domains": [
+        "orders"
+      ],
+      "paths": [
+        "src/orders/**",
+        "tests/test_orders_*.py",
+        "src/catalog/contracts.py",
+        "scripts/ci-unittest-junit.py"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_orders_*.py"
+      ],
+      "timeout_minutes": 15
+    }
+  ]
+}
+```
+<!-- DOMAIN_CATALOG_END -->
 
 ### Redundancy retirement checklist
 

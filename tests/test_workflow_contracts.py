@@ -691,7 +691,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("fallback_tests", example)
 
     def test_standard_domain_example_routes_only_actual_consumers(self):
-        example = json.loads((ROOT / "skills/ci-governance/assets/examples/ci-capabilities.domain.example.json").read_text())
+        example = json.loads((ROOT / "skills/ci-governance/references/ci-routing.md").read_text(encoding="utf-8").split("<!-- DOMAIN_CATALOG_START -->", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])
         self.assertEqual(ci.validate_preview_catalog(example), example)
         self.assertEqual(example["mode"], "domain")
         for path, expected in (

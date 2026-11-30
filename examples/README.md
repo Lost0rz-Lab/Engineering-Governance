@@ -22,17 +22,17 @@ Read-only default-branch tree and workflow inspection; this is a migration snaps
 | --- | --- | --- |
 | Engineering-Governance | Native V2 | Standardize examples and remove obsolete active guidance; retain independent pilot for now. |
 | Merloom | Native V2, cutover merged | Main Push passed; review two legacy deletion-path declarations only if they no longer protect reintroduction. |
-| VideoWorkflowLab | V1 caller, V2 preview | Accept native Domain catalog and retire trust Shadow, crosswalk, V2 migration pilot and old ordinary executor together; assess independent runner smoke. |
-| gift | V1 caller | Accept Domain catalog; retire V1 and domain-preview workflow at cutover. |
-| LibreTV | Standalone CI, V2 preview/Shadow | Accept native catalog; preserve main push and deploy obligations; retire migration Shadow and superseded ordinary CI. |
-| FloatTabs | V1 and duplicated push route | Complete existing V2 Lightweight work; preserve release/DMG and benchmark obligations. |
-| RemoteOrbit | V1 and duplicated push route | Replace old personal-repository pin with reviewed organization caller; preserve push/manual obligations. |
-| CIrunner | Standalone CI, V2 preview/Shadow | Unify the project manifest/template with central adoption guidance; retire Shadow at cutover. |
-| BasicMemory-Deploy | Two standalone workflows | Reconcile actual targets and event coverage, including open V2 preview work. |
-| MacsyZones | Standalone macOS acceptance | Preserve native build and regression obligations through a Lightweight catalog. |
-| VoxCPM-VoiceHub | No workflow in main tree | Confirm active standalone maintenance before adding CI. |
-| Local-Agent-Bench | No workflow in main tree | Inventory real test commands and active PRs before adding Lightweight CI. |
+| VideoWorkflowLab | V1 caller, V2 preview | Priority: full Domain V2. Retire migration-only Shadow/crosswalk/pilot and old ordinary executor at verified cutover. |
+| gift | V1 caller | Priority: Lightweight V2; future template frontend, not another full Domain integration. Retire V1/preview at verified cutover. |
+| LibreTV | Standalone CI, V2 preview/Shadow | Keep working independent CI and deploy obligations; no mandatory central migration. Review unused migration-only Shadow separately. |
+| FloatTabs | V1 and duplicated push route | Priority: Lightweight V2; preserve native macOS tests, release/DMG and benchmark obligations. |
+| RemoteOrbit | V1 and duplicated push route | Priority: Lightweight V2; replace old personal-repository pin and preserve necessary push/manual obligations. |
+| CIrunner | Standalone CI, V2 preview/Shadow | Keep working independent CI; no mandatory central migration. Review unused migration-only Shadow separately. |
+| BasicMemory-Deploy | Two standalone workflows | Keep independent CI if sufficient; no mandatory central migration. |
+| MacsyZones | Standalone macOS acceptance | Keep working independent CI; no mandatory central migration. |
+| VoxCPM-VoiceHub | No workflow in main tree | Defer; confirm active standalone maintenance before adding Lightweight CI. |
+| Local-Agent-Bench | No workflow in main tree | Lightweight only if needed; not a priority cutover. |
 
 A normalized declared runner/cwd/setup/command comparison across nine main-branch formal or preview catalogs (4 central, 39 Merloom, 21 + 21 VWL, 17 Gift, 1 LibreTV, 15 FloatTabs, 14 RemoteOrbit, 1 CIrunner lane entries) found no identical invocation tuples within a catalog. This is not proof of non-overlapping resolved test targets. Merloom retains two explicit retired-catalog path references; the file and old executor are absent. Keep deletion/reintroduction coverage until actual route review establishes it is redundant. Remaining V1 fallback declarations are consumer migration obligations, not a new central fallback.
 
-Batch by verified runtime profile and existing accepted catalog, not repository count. Do not delete historical pins or migration workflows before their consumers have an accepted replacement. Do not merge unrelated open product PRs for governance rollout.
+Owner scope decision (2026-11-30): prioritize VideoWorkflowLab (Domain), FloatTabs and RemoteOrbit (Lightweight), and gift (Lightweight as a template frontend). Merloom is already complete. Other repositories default to Lightweight only if governance integration is useful; a sufficient independent CI does not need to migrate. Do not expand the rollout simply to make every repository identical. Batch by verified runtime profile and existing accepted catalog, not repository count. Do not delete historical pins or migration workflows before their consumers have an accepted replacement. Do not merge unrelated open product PRs for governance rollout.
