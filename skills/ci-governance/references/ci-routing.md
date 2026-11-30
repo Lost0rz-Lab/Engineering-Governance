@@ -1,5 +1,7 @@
 # Portable CI routing
 
+**Current installation:** use native V2 only. The V1 reusable workflow and central V1 catalog have been retired from current main. The older sections below record historical behavior and must not be used as installation instructions. See the current [Skill entry](../SKILL.md), [V2 catalog example](../assets/examples/ci-capabilities.example.json), and [immutable caller example](../assets/examples/ci-caller.example.yml). The sample requires project-owned static and JUnit scripts; review actual commands and runner authority before adoption. Existing immutable consumer pins are not rewritten.
+
 The `ci-governance` Skill guides test selection and onboarding. The bundled [ci-router.py](../scripts/ci-router.py) accepts any Git repository to discover manifests, scaffold a starter catalog, validate path hygiene, plan affected lanes, or execute local accepted-base tests.
 
 ## First adoption without a bootstrap deadlock
@@ -431,3 +433,9 @@ RA-09/10: centralize accepted V2 plan hashing and fail-closed digest verificatio
 ## Central V2 redundancy audit — batch D1: retire V2 Shadow
 
 Remove the obsolete V2 Shadow reusable workflow, host comparison executor and Governance self-shadow catalog from the active tree. Retain all accepted V2 report and policy verification tests by calling the router directly; keep the two unittest adapter tests independent of the historical pilot. Remove comparison-only, Shadow-host-only and obsolete preflight tests; the formal static check continues to compile tracked Python, validate the manifest, host policy, exact workflow inventory and V2 catalog. Historical experiment receipts remain in Git and the historical sections above. Do not repoint prior immutable consumer pins. The separate VWL runner-trust shadow preflight is not this execution engine; review its downstream dependency before removal. V1 reusable workflow, V1 Catalog, native V2 runtime, manual Mac authorization and current formal Catalog remain unchanged in D1. Remove the stale self-shadow path classification when the formal catalog is reviewed in a later batch.
+
+## Central V2 redundancy audit — batch D2: retire V1 installation entries
+
+Physically remove the central V1 catalog and reusable Actions workflow. Replace the distributed example caller and catalog with native V2 examples, and route the active Skill entry to supported V2 commands. Remove tests dedicated to the retired workflow and central V1 catalog, retaining release/marketplace ancestry checks and independent V2 host trust and native Ready tests. Add absence checks and exact-SHA V2 caller checks. The remaining V1 Python implementation, migration comparison tool and historical CLI behavior are staged for separate removal after dependency inspection. The currently accepted formal V2 catalog and Ready workflow pin are unchanged; existing immutable consumer revisions are unaffected. Historical documentation will be consolidated in D4.
+
+D2 review correction: preserve stable Skill-level `SELECT_AND_RUN`, `VALIDATE_CATALOG`, and `ONBOARD_OR_CONFIGURE` routing identifiers and the `Fast route` section independently of the retired CLI implementation. Update the three golden CI prompts to native V2 committed planning and onboarding. No changes to test assertions or extra-read budgets.

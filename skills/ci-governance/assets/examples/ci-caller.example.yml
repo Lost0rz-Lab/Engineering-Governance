@@ -1,44 +1,20 @@
-# Install as .github/workflows/governed-ci.yml in the consumer repository.
-# Change the tag only after publishing that version in Engineering Governance.
-name: Project CI (Governance router)
+# Install only after reviewing and accepting .github/ci-capabilities-v2.json.
+# This example uses an immutable accepted V2 revision. Re-pin only after review.
+# Fork PRs are read-only review evidence, not automatic Ready authorization.
+name: Project CI (Governance native V2)
 
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
-  workflow_dispatch:
-    inputs:
-      stage:
-        description: "Default: plan only. Select focused and enter a test ID to execute a specific lane."
-        type: choice
-        required: true
-        default: none
-        options: [focused, milestone, ready, release, none]
-      focused_test:
-        description: "Catalog ID (required when stage=focused)"
-        type: string
-        required: false
-      comparison_base:
-        description: "Required accepted-branch commit SHA for manual ready/milestone scope"
-        type: string
-        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: governed-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: governed-ci-${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   governed:
-    # Draft changes do not launch tests or consume self-hosted runner time.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-router-reusable.yml@v0.11.2
-    with:
-      capabilities_path: .github/ci-capabilities.json
-      # Replace the labels below with your project Runner labels. Fork PRs
-      # retain the hosted control Runner; only same-repo work uses self-hosted.
-      control_runner: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && '["ubuntu-latest"]' || '["self-hosted","macOS","ARM64","project-ci"]' }}
-      stage: ${{ github.event_name == 'workflow_dispatch' && inputs.stage || 'auto' }}
-      focused_test: ${{ inputs.focused_test || '' }}
-      comparison_base: ${{ inputs.comparison_base || '' }}
+    if: github.event.pull_request.draft == false
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@131667aa3bcf921fa45ede9ef784689e75792559

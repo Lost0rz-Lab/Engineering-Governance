@@ -837,47 +837,6 @@ class GeneralRouterTests(unittest.TestCase):
         self.assertEqual(plan["fork_blocked_tests"], [])
         self.assertFalse(plan["review_required"])
 
-    def test_reusable_caller_separates_manual_and_pr_required_checks(self):
-        workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text()
-        self.assertIn("EG Ready verification", workflow)
-        self.assertIn("EG Manual scoped verification", workflow)
-        self.assertIn('PR verification must select the Ready scope via auto.', workflow)
-        self.assertIn('STAGE" != "ready"', workflow)
-        self.assertIn('capabilities_changed:', workflow)
-        self.assertIn('comparison_base:', workflow)
-        self.assertIn('explicit accepted comparison_base SHA', workflow)
-        self.assertIn('merge-base --is-ancestor', workflow)
-        self.assertIn('--source-trust "$source_trust"', workflow)
-        self.assertEqual(workflow.count('ref: ${{ github.sha }}'), 2)
-        self.assertIn('--config-ref "$CONFIG_REF"', workflow)
-        self.assertIn('TRUSTED_DEFAULT="refs/remotes/origin/$DEFAULT_BRANCH"', workflow)
-        self.assertNotIn('git -C project fetch --no-tags', workflow)
-        self.assertIn('EG_CI_NO_TESTS_EXECUTED', workflow)
-        caller = (ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml").read_text()
-        self.assertIn("default: none", caller)
-
-    def test_reusable_workflow_is_pinned_and_delegates_execution(self):
-        flow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text()
-        self.assertIn("workflow_call:", flow)
-        published_version = json.loads((ROOT / "plugin.json").read_text())["version"]
-        self.assertNotIn("github.workflow_ref", flow)
-        for value in (
-            "${{ job.workflow_ref }}",
-            "${{ job.workflow_sha }}",
-            "${{ job.workflow_repository }}",
-            "${{ job.workflow_file_path }}",
-            "ref: ${{ steps.router_ref.outputs.sha }}",
-        ):
-            with self.subTest(value=value):
-                self.assertIn(value, flow)
-        caller = (ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml").read_text()
-        self.assertIn(f"@v{published_version}", caller)
-        self.assertIn("--config-source base", flow)
-        self.assertIn("fromJSON(needs.route.outputs.matrix)", flow)
-        self.assertIn("matrix.runner", flow)
-        self.assertIn("EG_CI_SELECTED_VERIFICATION_COMPLETE", flow)
-
-
 class RouterOptimizationTests(unittest.TestCase):
     def test_documentation_paths_exempt_inside_module_wildcards_unless_include_docs(self):
         cfg = catalog()
