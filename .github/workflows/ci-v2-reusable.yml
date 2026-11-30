@@ -9,6 +9,18 @@ on:
         type: string
         required: false
         default: ubuntu-latest
+      stage:
+        type: string
+        required: false
+        default: auto
+      focused_test:
+        type: string
+        required: false
+        default: ''
+      comparison_base:
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -19,7 +31,7 @@ jobs:
     runs-on: ${{ inputs.hosted_runner == 'macos-26' && 'macos-26' || 'ubuntu-latest' }}
     timeout-minutes: ${{ inputs.hosted_runner == 'macos-26' && 120 || 30 }}
     steps:
-      - name: Require exact V2 workflow pin and Ready context
+      - name: Require exact V2 workflow pin and accepted context
         shell: bash
         env:
           EG_HOSTED_RUNNER: ${{ inputs.hosted_runner }}
@@ -34,21 +46,27 @@ jobs:
           EG_PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_EVENT_NAME" == pull_request && "$EG_PR_DRAFT" == false ]]
+          case "$GITHUB_EVENT_NAME" in
+            pull_request)
+              [[ "$EG_PR_DRAFT" == false ]]
+              [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
+              [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]] ;;
+            push|workflow_dispatch)
+              [[ -n "$EG_DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]] ;;
+            *) exit 2 ;;
+          esac
           [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
           case "$EG_HOSTED_RUNNER" in
             ubuntu-latest) [[ "$RUNNER_OS" == Linux ]] ;;
             macos-26) [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] ;;
             *) exit 2 ;;
           esac
-          [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
-          [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
           [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
           [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-reusable.yml ]]
           [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]]
 
-      - name: Checkout tested merge tree
+      - name: Checkout exact tested tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
@@ -68,7 +86,7 @@ jobs:
           lfs: false
           path: governance
 
-      - name: Evaluate V2 plan; execute internal Ready only
+      - name: Evaluate and execute accepted hosted plan
         shell: bash
         env:
           EG_HOSTED_RUNNER: ${{ inputs.hosted_runner }}
@@ -84,6 +102,10 @@ jobs:
           EG_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           EG_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EG_V2_CATALOG_REVIEW: ${{ vars.EG_V2_CATALOG_REVIEW }}
+          EG_STAGE: ${{ inputs.stage }}
+          EG_FOCUSED_TEST: ${{ inputs.focused_test }}
+          EG_COMPARISON_BASE: ${{ inputs.comparison_base }}
+          EG_EVENT_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/eg-v2-execution-receipt.json"
