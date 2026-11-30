@@ -3374,7 +3374,7 @@ class V2CatalogCheckTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode, catalog_change=False, fork_safe=None):
+    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest"):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -3404,6 +3404,8 @@ class V2HostedExecutionTests(unittest.TestCase):
                 "import os; from pathlib import Path; "
                 "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
                 "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]
+        for lane in cfg["tests"]:
+            lane["runner"] = [hosted_runner]
         if fork_safe is not None:
             for lane in cfg["tests"]:
                 lane["fork_safe"] = fork_safe
@@ -3437,7 +3439,9 @@ class V2HostedExecutionTests(unittest.TestCase):
         repo = "example/project"
         workflow = "Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml"
         env = dict(os.environ, GITHUB_EVENT_NAME="pull_request", RUNNER_ENVIRONMENT="github-hosted",
-                   RUNNER_OS="Linux", GITHUB_REPOSITORY=repo, EG_HEAD_REPO=repo, EG_BASE_REPO=repo,
+                   RUNNER_OS="macOS" if hosted_runner == "macos-26" else "Linux",
+                   RUNNER_ARCH="ARM64" if hosted_runner == "macos-26" else "X64",
+                   EG_HOSTED_RUNNER=hosted_runner, GITHUB_REPOSITORY=repo, EG_HEAD_REPO=repo, EG_BASE_REPO=repo,
                    EG_PR_DRAFT="false", EG_DEFAULT_BRANCH="main", EG_BASE_REF="main",
                    EG_BASE_SHA=base, EG_HEAD_SHA=head, GITHUB_SHA=tested, EG_ROUTER_SHA=pin,
                    EG_WORKFLOW_REPO="Lost0rz-Lab/Engineering-Governance",
@@ -3468,6 +3472,27 @@ class V2HostedExecutionTests(unittest.TestCase):
                                  "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
                 self.assertEqual(result["merge_readiness"], "UNVERIFIED")
                 self.assertFalse(result["independent_provenance_verified"])
+
+    def test_hosted_macos_declared_platform_binds_receipt_and_rejects_mismatch(self):
+        # Linux contract simulation: this is not a native macOS acceptance run.
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", hosted_runner="macos-26")
+            proc = invoke()
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["host_context"]["runner_labels"], ["macos-26"])
+            self.assertEqual(result["command_receipt"]["runner_labels"], ["macos-26"])
+            self.assertTrue(result["receipt_consistent"])
+            for overrides in ({"RUNNER_ARCH": "X64"}, {"RUNNER_ENVIRONMENT": "self-hosted"},
+                              {"EG_HOSTED_RUNNER": "ubuntu-latest", "RUNNER_OS": "Linux"},
+                              {"EG_HOSTED_RUNNER": "macmini-shared"}):
+                with self.subTest(overrides=overrides):
+                    denied = invoke(**overrides)
+                    self.assertEqual(denied.returncode, 2, denied.stderr + denied.stdout)
+                    self.assertFalse(denied.stdout)
+            fork = invoke(EG_HEAD_REPO="fork/project")
+            self.assertEqual(fork.returncode, 3, fork.stderr + fork.stdout)
+            self.assertFalse(json.loads(fork.stdout)["execution_allowed"])
 
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:
