@@ -12,19 +12,23 @@ description: >-
 
 Route committed changes against the accepted V2 catalog. Candidate recipes never grant execution authority.
 
+## Fast route
+
 | Task need | Mode | Next reading |
 | --- | --- | --- |
-| Formal committed plan / explicitly authorized execution | `accepted-plan` / `accepted-run` | [ci-routing.md](references/ci-routing.md) |
+| Formal committed plan / explicitly authorized execution | `SELECT_AND_RUN` (`accepted-plan` / `accepted-run`) | **NONE (this file)** |
 | Domain or Lightweight inspection | `domain-plan` / `lightweight-plan` | [ci-routing.md](references/ci-routing.md) |
 | Static candidate recipes | `lightweight-targets` | [ci-routing.md](references/ci-routing.md) |
 | Classification | `preview` | [ci-routing.md](references/ci-routing.md) |
-| Committed catalog inventory | `check-v2-catalog` | [ci-routing.md](references/ci-routing.md) |
+| Committed catalog inventory | `VALIDATE_CATALOG` (`check-v2-catalog`) | **NONE (this file)** |
+| Adopt or configure native V2 | `ONBOARD_OR_CONFIGURE` | [ci-routing.md](references/ci-routing.md) |
 | Coverage, runtime, line or redundancy evidence | corresponding `*-audit` mode | [ci-routing.md](references/ci-routing.md) |
 
 `<SKILL_DIR>` means this Skill's directory.
 
 - `python3 <SKILL_DIR>/scripts/ci-router.py check-v2-catalog --repo-root PROJECT --config-path .github/ci-capabilities-v2.json`
 - `python3 <SKILL_DIR>/scripts/ci-router.py accepted-plan --repo-root PROJECT --trusted-ref auto --head HEAD --config-path .github/ci-capabilities-v2.json --stage ready`
-- Use `accepted-run` only with an exact reviewed commit SHA, expected plan SHA256, host-approved runner labels, and explicit execution authority. Request JUnit evidence with `--collect-junit`; never interpret local receipts as merge authorization.
+- Use `accepted-run` only with an exact reviewed commit SHA, expected plan SHA256, host-approved runner labels, and explicit execution authority. Example: `python3 <SKILL_DIR>/scripts/ci-router.py accepted-run --repo-root PROJECT --trusted-ref auto --head HEAD_SHA --config-path .github/ci-capabilities-v2.json --stage ready --expect-plan-sha256 PLAN_SHA256 --runner-label ubuntu-latest --collect-junit`. Replace labels with the exact host-approved catalog labels. Never interpret local receipts as merge authorization.
+- Uncommitted changes are preview-only; do not commit or execute them automatically. Obtain an accepted committed plan before authorized execution.
 - For new callers use the SHA-pinned native V2 example; review and accept the catalog first. The sample catalog requires project-owned static and JUnit adapter scripts: customize paths and commands, then validate the committed inventory.
 - Former V1 and Shadow installation instructions in historical records are not active onboarding guidance. Immutable existing consumer pins are not changed by central cleanup.
