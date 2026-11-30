@@ -4074,6 +4074,7 @@ class V2HostedExecutionTests(unittest.TestCase):
                             paths=["src/**", ".github/**"], requires=[])]}
         if catalog_change and vwl_gitlink:
             cfg["tests"][0]["paths"].append(".gitmodules")
+            cfg["classification"] = {"DEPENDENCY": [".gitmodules"]}
         catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
         if vwl_gitlink:
