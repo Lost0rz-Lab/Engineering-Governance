@@ -24,7 +24,8 @@ jobs:
     if: >-
       github.event.repository.private == true &&
       ((github.repository == 'Lost0rz-Lab/LibreTV' && github.repository_id == '1187867245') ||
-       (github.repository == 'Lost0rz-Lab/Merloom' && github.repository_id == '1252486184')) &&
+       (github.repository == 'Lost0rz-Lab/Merloom' && github.repository_id == '1252486184') ||
+       (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.repository_id == '1456302039')) &&
       github.actor_id == '123608299' &&
       github.actor == 'Lost0rz' &&
       github.triggering_actor == 'Lost0rz' &&
@@ -33,13 +34,13 @@ jobs:
         github.event.pull_request.head.repo.id == github.event.repository.id &&
         github.event.pull_request.base.repo.id == github.event.repository.id &&
         github.event.pull_request.base.ref == github.event.repository.default_branch) ||
-       (github.repository == 'Lost0rz-Lab/Merloom' &&
-        (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+       (((github.repository == 'Lost0rz-Lab/Merloom' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')) ||
+         (github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && github.event_name == 'workflow_dispatch')) &&
         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
     runs-on:
       group: CI-Trusted
       labels: [self-hosted, macOS, ARM64, macmini-shared]
-    timeout-minutes: ${{ github.repository == 'Lost0rz-Lab/Merloom' && 180 || 60 }}
+    timeout-minutes: ${{ github.repository == 'Lost0rz-Lab/Merloom' && 180 || github.repository == 'Lost0rz-Lab/VideoWorkflowLab' && 120 || 60 }}
     steps:
       - name: Require exact V2 workflow pin and accepted context
         shell: bash
@@ -60,13 +61,15 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             [[ "$EG_PR_DRAFT" == false && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
           else
-            [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]]
-            [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
+            [[ "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]]
+            [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ) ||
+               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]
           fi
           [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
           [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
           [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ) ||
-             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REPOSITORY_ID" == 1252486184 ) ]]
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REPOSITORY_ID" == 1252486184 ) ||
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_REPOSITORY_ID" == 1456302039 ) ]]
           [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]
           [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
           [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]]
@@ -76,7 +79,8 @@ jobs:
           [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
           [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]]
 
-      - name: Set up Node.js for initial private consumer
+      - name: Set up Node.js for Node consumers
+        if: github.repository != 'Lost0rz-Lab/VideoWorkflowLab'
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: '22'
@@ -92,6 +96,23 @@ jobs:
           test -x "$python_bin"
           "$python_bin" -I -c 'import platform, sqlite3, sys, venv; assert sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" and hasattr(sqlite3.Connection, "autocommit"); print(sys.version); print(sqlite3.sqlite_version)'
           printf '%s\n' "$prefix/bin" "$prefix/libexec/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare run-local VideoWorkflowLab Python dependencies
+        if: github.repository == 'Lost0rz-Lab/VideoWorkflowLab'
+        shell: bash
+        env:
+          VWL_CI_TMPDIR: ${{ runner.temp }}/vwl-ci-tmp-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python_bin=/opt/homebrew/opt/python@3.12/bin/python3.12
+          test -x "$python_bin"
+          "$python_bin" -I -c 'import platform, sys, venv; assert sys.version_info[:2] == (3, 12) and platform.machine() == "arm64"'
+          mkdir -m 700 "$VWL_CI_TMPDIR"
+          "$python_bin" -m venv "$VWL_CI_TMPDIR/venv"
+          "$VWL_CI_TMPDIR/venv/bin/python" -m pip install --disable-pip-version-check --no-input \
+            "mcp==2.3.0" "pytest>=8,<10" "Pillow>=11,<13" "numpy>=2,<3"
+          "$VWL_CI_TMPDIR/venv/bin/python" -c "import anyio, mcp, pytest, PIL, numpy; print('CI_DEPENDENCIES=PASS')"
+          printf '%s\n' "$VWL_CI_TMPDIR/venv/bin" >> "$GITHUB_PATH"
 
       - name: Checkout exact tested tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -134,6 +155,7 @@ jobs:
           EG_STAGE: ${{ inputs.stage }}
           EG_FOCUSED_TEST: ${{ inputs.focused_test }}
           EG_COMPARISON_BASE: ${{ inputs.comparison_base }}
+          VWL_CI_TMPDIR: ${{ runner.temp }}/vwl-ci-tmp-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           export TMPDIR="$RUNNER_TEMP"
@@ -142,6 +164,11 @@ jobs:
           if [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom ]]; then
             python_bin=/opt/homebrew/opt/python@3.12/bin/python3.12
             "$python_bin" -I -c 'import platform, sqlite3, sys; assert sys.version_info[:2] == (3, 12) and platform.machine() == "arm64" and hasattr(sqlite3.Connection, "autocommit")'
+          fi
+          if [[ "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab ]]; then
+            export TMPDIR="$VWL_CI_TMPDIR"
+            python_bin="$VWL_CI_TMPDIR/venv/bin/python"
+            test -x "$python_bin"
           fi
           receipt="$RUNNER_TEMP/eg-v2-private-mac-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
           [[ ! -e "$receipt" && ! -L "$receipt" ]]
@@ -163,6 +190,103 @@ jobs:
           path: ${{ runner.temp }}/eg-v2-private-mac-${{ github.run_id }}-${{ github.run_attempt }}.json
           if-no-files-found: error
           retention-days: 7
+
+      - name: Clean temporary CI environment and cancelled narration workers
+        if: always() && github.repository == 'Lost0rz-Lab/VideoWorkflowLab'
+        shell: bash
+        env:
+          VWL_CI_TMPDIR: ${{ runner.temp }}/vwl-ci-tmp-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set +e
+          /opt/homebrew/opt/python@3.12/bin/python3.12 - "$VWL_CI_TMPDIR" <<'PY'
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          temp_root = str(Path(sys.argv[1]).resolve()) + os.sep
+
+          def processes():
+              result = subprocess.run(
+                  ["ps", "-axo", "pid=,pgid=,command="],
+                  capture_output=True, text=True, check=False,
+              )
+              if result.returncode:
+                  return []
+              rows = []
+              for line in result.stdout.splitlines():
+                  fields = line.strip().split(None, 2)
+                  if len(fields) != 3:
+                      continue
+                  try:
+                      pid, pgid = int(fields[0]), int(fields[1])
+                  except ValueError:
+                      continue
+                  rows.append((pid, pgid, fields[2]))
+              return rows
+
+          worker_groups = {
+              pid for pid, pgid, command in processes()
+              if pid == pgid
+              and "-m vwl_mcp.narration_worker " in command
+              and temp_root in command
+          }
+          for pgid in worker_groups:
+              try:
+                  os.killpg(pgid, signal.SIGTERM)
+              except OSError:
+                  pass
+          deadline = time.monotonic() + 2.0
+          while worker_groups and time.monotonic() < deadline:
+              live_groups = {pgid for _, pgid, _ in processes() if pgid in worker_groups}
+              if not live_groups:
+                  worker_groups.clear()
+                  break
+              time.sleep(0.1)
+          for pgid in worker_groups:
+              if any(group == pgid for _, group, _ in processes()):
+                  try:
+                      os.killpg(pgid, signal.SIGKILL)
+                  except OSError:
+                      pass
+          PY
+          # Immutable fixture directories are intentionally 0555 during tests.
+          # Restore owner access only inside this run's isolated temp tree,
+          # never following symlinks or modifying production assets.
+          set -e
+          /opt/homebrew/opt/python@3.12/bin/python3.12 - "$VWL_CI_TMPDIR" "$RUNNER_TEMP" <<'PY'
+          import os
+          import stat
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          parent = Path(sys.argv[2]).resolve(strict=True)
+          expected = f"vwl-ci-tmp-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          if root.name != expected or root.parent.resolve(strict=True) != parent or root.is_symlink():
+              raise SystemExit("refusing cleanup outside this CI attempt")
+          if root.exists():
+              root = root.resolve(strict=True)
+              if root.parent != parent or not root.is_dir():
+                  raise SystemExit("invalid CI temp root")
+              def restore_directory(current):
+                  info = current.lstat()
+                  if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                      raise SystemExit(f"unexpected CI temp directory ownership: {current}")
+                  current.chmod(stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+              restore_directory(root)
+              for current, dirs, _ in os.walk(root, topdown=True, followlinks=False):
+                  current = Path(current)
+                  for name in tuple(dirs):
+                      child = current / name
+                      if child.is_symlink():
+                          dirs.remove(name)
+                      else:
+                          restore_directory(child)
+          PY
+          rm -rf -- "$VWL_CI_TMPDIR"
 
   execution-result:
     name: V2 execution result
