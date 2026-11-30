@@ -5451,11 +5451,19 @@ class PythonReportAdapterTests(unittest.TestCase):
             tests = project / "tests"
             tests.mkdir(parents=True)
             (tests / "test_one.py").write_text("def test_one(): pass\n")
+            # Exercise the compatibility entry point's real call into pytest
+            # without requiring an installed pytest in Governance self CI.
+            (project / "_pytest").mkdir()
+            (project / "_pytest" / "__init__.py").write_text("")
             (project / "pytest.py").write_text(
-                "import sys\nfrom pathlib import Path\n"
-                "args=sys.argv[1:]\nassert args[:3]==['-q','-p','no:cacheprovider']\n"
-                "assert args[3]=='--junitxml' and args[5:]==['--','tests/test_one.py']\n"
-                "Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"test_one\"/></testsuite>')\n")
+                "from pathlib import Path\n"
+                "def hookimpl(**kw): return lambda fn: fn\n"
+                "def main(args, *, plugins):\n"
+                " assert len(plugins)==1\n"
+                " assert args[:3]==['-q','-p','no:cacheprovider']\n"
+                " assert args[3]=='--junitxml' and args[5:]==['--','tests/test_one.py']\n"
+                " Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"test_one\"/></testsuite>')\n"
+                " return 0\n")
             report_dir = root / "reports"
             report_dir.mkdir()
             report = report_dir / "junit.xml"
@@ -5485,14 +5493,19 @@ class PythonReportAdapterTests(unittest.TestCase):
             for name in names + ["test_unrelated.py"]:
                 (tests / name).write_text("def test_one(): pass\n")
             (examples / "one.json").write_text("{}")
+            (project / "_pytest").mkdir()
+            (project / "_pytest" / "__init__.py").write_text("")
             (project / "pytest.py").write_text(
-                "import sys\nfrom pathlib import Path\n"
-                "args=sys.argv[1:]\n"
-                "assert args[:3]==['-q','-p','no:cacheprovider']\n"
-                "expected=['tests/test_bridge.py','tests/test_remotion.py','tests/test_remotion_bridge.py']\n"
-                "if Path('tests/test_new_bridge.py').is_file(): expected.append('tests/test_new_bridge.py')\n"
-                "assert args[5:]==['--',*sorted(expected)]\n"
-                "Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"one\"/></testsuite>')\n")
+                "from pathlib import Path\n"
+                "def hookimpl(**kw): return lambda fn: fn\n"
+                "def main(args, *, plugins):\n"
+                " assert len(plugins)==1\n"
+                " assert args[:3]==['-q','-p','no:cacheprovider']\n"
+                " expected=['tests/test_bridge.py','tests/test_remotion.py','tests/test_remotion_bridge.py']\n"
+                " if Path('tests/test_new_bridge.py').is_file(): expected.append('tests/test_new_bridge.py')\n"
+                " assert args[5:]==['--',*sorted(expected)]\n"
+                " Path(args[4]).write_text('<testsuite tests=\"1\"><testcase name=\"one\"/></testsuite>')\n"
+                " return 0\n")
             def git(*args):
                 subprocess.run(["git", *args], cwd=project, check=True, capture_output=True)
             git("init", "-q")
