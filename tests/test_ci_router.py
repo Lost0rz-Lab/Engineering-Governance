@@ -4514,6 +4514,26 @@ class AcceptedPlanTests(unittest.TestCase):
             self.assertEqual(digest, hashlib.sha256(json.dumps(p, sort_keys=True, separators=(",", ":"),
                                                              ensure_ascii=True).encode("ascii")).hexdigest())
 
+    def test_canonical_plan_digest_is_stable_and_rejects_malformed_evidence(self):
+        import hashlib
+        p = self.plan(self.cfg(), ["src/worker.py"])
+        expected = hashlib.sha256(json.dumps(
+            {k: v for k, v in p.items() if k != "plan_sha256"},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        self.assertEqual(ci.accepted_plan_digest(p), expected)
+        self.assertTrue(ci.accepted_plan_digest_valid(p))
+        self.assertTrue(ci.accepted_plan_digest_valid(dict(reversed(list(p.items())))))
+        for invalid in (None, [], {}, dict(p, plan_sha256=None),
+                        dict(p, plan_sha256="f"*64), dict(p, stage="release"),
+                        dict(p, invalid=float("nan")), dict(p, invalid=object())):
+            self.assertFalse(ci.accepted_plan_digest_valid(invalid))
+        # Even a digest computed with permissive JSON must not accept NaN.
+        malformed = dict(p, invalid=float("nan"))
+        malformed["plan_sha256"] = hashlib.sha256(json.dumps(
+            {k: v for k, v in malformed.items() if k != "plan_sha256"},
+            sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        self.assertFalse(ci.accepted_plan_digest_valid(malformed))
+
     def test_gaps_block_all_specs_and_no_implicit_full(self):
         cfg = self.cfg()
         invalid = self.cfg()

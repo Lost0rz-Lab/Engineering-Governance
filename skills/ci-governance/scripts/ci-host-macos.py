@@ -129,7 +129,7 @@ def run_pilot(args, project, governance, runtime, env):
             or plan.get("stage") != args.stage
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or plan.get("pruned_lane_ids") != []
-            or plan.get("plan_sha256") != digest({k: v for k, v in plan.items() if k != "plan_sha256"})):
+            or not router.accepted_plan_digest_valid(plan)):
         raise HostError("MAC_HOST_PLAN_BLOCKED")
     if any(sorted(lane["runner"]) != runtime["runner_labels"] for lane in plan["lane_specs"]):
         raise HostError("MAC_HOST_PLAN_LABEL_MISMATCH")
