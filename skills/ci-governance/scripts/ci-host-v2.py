@@ -13,6 +13,9 @@ import sys
 
 REPOSITORY = "Lost0rz-Lab/Engineering-Governance"
 WORKFLOW = ".github/workflows/ci-v2-reusable.yml"
+PRIVATE_WORKFLOW = ".github/workflows/ci-v2-private-macos.yml"
+PRIVATE_REPOS = {"1187867245": "Lost0rz-Lab/LibreTV"}
+PRIVATE_LABELS = ["self-hosted", "macOS", "ARM64", "macmini-shared"]
 CATALOG = ".github/ci-capabilities-v2.json"
 HOSTED_RUNNERS = {"ubuntu-latest": ("Linux", None), "macos-26": ("macOS", "ARM64")}
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -47,9 +50,27 @@ def hosted_runner_labels(env):
     return [label]
 
 
+def private_runner_labels(env):
+    """First-party private consumer profile; runner-group policy is external."""
+    if (env.get("RUNNER_ENVIRONMENT") != "self-hosted"
+            or env.get("RUNNER_OS") != "macOS" or env.get("RUNNER_ARCH") != "ARM64"
+            or PRIVATE_REPOS.get(env.get("GITHUB_REPOSITORY_ID")) != env.get("GITHUB_REPOSITORY")
+            or env.get("EG_REPO_PRIVATE") != "true"
+            or env.get("EG_HEAD_REPO") != env.get("GITHUB_REPOSITORY")
+            or env.get("EG_HEAD_REPO_ID") != env.get("GITHUB_REPOSITORY_ID")
+            or env.get("GITHUB_ACTOR_ID") != "123608299"
+            or env.get("GITHUB_ACTOR") != "Lost0rz"
+            or env.get("GITHUB_TRIGGERING_ACTOR") != "Lost0rz"):
+        raise HostedError("V2_PRIVATE_MAC_CONTEXT_DENIED")
+    return list(PRIVATE_LABELS)
+
+
 def host_identity(env, project, governance, child):
     """Bind GitHub-declared facts to exact checked-out commits; not attestation."""
-    labels = hosted_runner_labels(env)
+    workflow_path = env.get("EG_WORKFLOW_PATH")
+    private_mac = workflow_path == PRIVATE_WORKFLOW
+    labels = private_runner_labels(env) if private_mac else hosted_runner_labels(env)
+    workflow = PRIVATE_WORKFLOW if private_mac else WORKFLOW
     if (env.get("GITHUB_EVENT_NAME") != "pull_request"
             or env.get("EG_PR_DRAFT") != "false"):
         raise HostedError("V2_HOST_REQUIRES_HOSTED_READY_PR")
@@ -66,8 +87,8 @@ def host_identity(env, project, governance, child):
     if not all(SHA.fullmatch(v) for v in (base, head, tested, pin)):
         raise HostedError("V2_HOST_INVALID_COMMIT_IDENTITY")
     if (env.get("EG_WORKFLOW_REPO") != REPOSITORY
-            or env.get("EG_WORKFLOW_PATH") != WORKFLOW
-            or env.get("EG_WORKFLOW_REF") != REPOSITORY + "/" + WORKFLOW + "@" + pin):
+            or workflow_path != workflow
+            or env.get("EG_WORKFLOW_REF") != REPOSITORY + "/" + workflow + "@" + pin):
         raise HostedError("V2_HOST_REQUIRES_PINNED_WORKFLOW")
     run_id, attempt = env.get("GITHUB_RUN_ID", ""), env.get("GITHUB_RUN_ATTEMPT", "")
     if not all(re.fullmatch(r"[1-9][0-9]{0,19}", v) for v in (run_id, attempt)):
@@ -83,7 +104,8 @@ def host_identity(env, project, governance, child):
             "source_trust": "internal" if head_repo == repo else "fork",
             "default_branch": branch, "base": base, "pr_head": head,
             "tested_merge": tested, "governance_sha": pin, "run_id": run_id,
-            "run_attempt": attempt, "runner_labels": labels, "catalog_path": CATALOG}
+            "run_attempt": attempt, "runner_labels": labels, "catalog_path": CATALOG,
+            "execution_profile": "PRIVATE_MAC" if private_mac else "HOSTED"}
 
 
 def governance_check(governance, pin, child):
@@ -178,11 +200,13 @@ def run_hosted(env, project, governance):
             or not router.accepted_plan_digest_valid(plan)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or not isinstance(plan.get("lane_specs"), list)
-            or any(not isinstance(lane, dict) or lane.get("runner") != labels
+            or any(not isinstance(lane, dict) or sorted(lane.get("runner", [])) != sorted(labels)
                    for lane in plan["lane_specs"])):
         raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
-    rc, receipt = command_json(entry + ["accepted-run"] + common + [
-        "--expect-plan-sha256", digest, "--runner-label", labels[0], "--collect-junit"], child)
+    flags = ["--expect-plan-sha256", digest, "--collect-junit"]
+    for label in labels:
+        flags.extend(["--runner-label", label])
+    rc, receipt = command_json(entry + ["accepted-run"] + common + flags, child)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
         plan, receipt, labels, reviewed_catalog_sha256=reviewed)
     try:
@@ -190,7 +214,8 @@ def run_hosted(env, project, governance):
         postcheck = True
     except (HostedError, OSError, subprocess.CalledProcessError):
         postcheck = False
-    result = {"contract": "EG_CI_HOSTED_EXECUTION_V2", "host_context": identity,
+    result = {"contract": ("EG_CI_PRIVATE_MAC_EXECUTION_V2" if identity["execution_profile"] == "PRIVATE_MAC"
+                           else "EG_CI_HOSTED_EXECUTION_V2"), "host_context": identity,
               "plan_sha256": digest, "command_receipt": receipt,
               "catalog_review_source": ("REPOSITORY_VARIABLE_DECLARATION"
                                         if reviewed is not None else "NONE"),
