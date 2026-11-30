@@ -165,59 +165,15 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("V2_SELF_STATIC_CHECK_PASS", result.stdout)
 
-    def test_repo_catalog_completeness_tiering_and_supersedes_routing(self):
-        cfg, digest = ci.load(ROOT, "", ".github/ci-capabilities.json", "file")
-        tracked, nonregular = ci.tracked_entries(ROOT)
-        coverage = ci.inspect_catalog_coverage(
-            cfg, tracked, ".github/ci-capabilities.json", nonregular_paths=nonregular
-        )
-        self.assertEqual(coverage["dead_patterns"], [])
-        self.assertEqual(coverage["dead_exclude_patterns"], [])
-        self.assertEqual(coverage["dead_doc_patterns"], [])
-        self.assertEqual(coverage["unmapped_tracked_paths"], [])
-
-        doc_only = ci.select(cfg, ["archive/README.md"], "ready", "a" * 40, "b" * 40, digest)
-        self.assertEqual(doc_only["selected_test_ids"], [])
-        self.assertEqual(doc_only["coverage"], "NO_TESTS_REQUIRED")
-        self.assertFalse(doc_only["review_required"])
-
-        readme = ci.select(cfg, ["README.md"], "ready", "a" * 40, "b" * 40, digest)
-        self.assertEqual(readme["selected_test_ids"], ["workflow-contracts"])
-
-        milestone = ci.select(
-            cfg,
-            ["README.md", "skills/ci-governance/scripts/ci-router.py"],
-            "milestone",
-            "a" * 40,
-            "b" * 40,
-            digest,
-        )
-        self.assertEqual(milestone["selected_test_ids"], ["workflow-contracts", "router-contracts"])
-        self.assertEqual(milestone["unmapped_paths"], [])
-
-        ready_superseded = ci.select(
-            cfg,
-            ["README.md", "skills/ci-governance/scripts/ci-router.py"],
-            "ready",
-            "a" * 40,
-            "b" * 40,
-            digest,
-        )
-        self.assertEqual(ready_superseded["selected_test_ids"], ["full-governance-suite"])
-        self.assertEqual(
-            ready_superseded["superseded_test_ids"],
-            ["workflow-contracts", "router-contracts"],
-        )
-        self.assertFalse(ready_superseded["review_required"])
-
     def test_portable_router_contract_is_discoverable(self):
         skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("ci-routing.md", skill)
         self.assertTrue(ROUTER_SCRIPT.is_file())
         example = ROOT / "skills/ci-governance/assets/examples/ci-capabilities.example.json"
         capabilities = json.loads(example.read_text(encoding="utf-8"))
-        self.assertEqual(capabilities["contract"], "EG_CI_CAPABILITIES_V1")
-        self.assertGreaterEqual(len(capabilities["tests"]), 3)
+        self.assertEqual(capabilities["contract"], "EG_CI_CAPABILITIES_V2")
+        self.assertEqual(ci.validate_preview_catalog(capabilities), capabilities)
+        self.assertGreaterEqual(len(capabilities["tests"]), 2)
 
     def test_no_live_skill_or_reference_contains_obsolete_control_markers(self):
         obsolete = (
@@ -296,7 +252,6 @@ class WorkflowContractTests(unittest.TestCase):
             self.skipTest("Ruby YAML parser is unavailable on this host")
         paths = (
             ROOT / ".github/workflows/ci-macos-pilot.yml",
-            ROOT / ".github/workflows/ci-router-reusable.yml",
             ROOT / ".github/workflows/ci-v2-reusable.yml",
             ROOT / ".github/workflows/governance-contract-checks.yml",
             ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml",
@@ -611,35 +566,8 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertEqual(proc.returncode == 0, ok, proc.stdout + proc.stderr)
                     self.assertEqual("READY_ENGINE_V2_NATIVE" in proc.stdout, ok)
 
-    def test_scoped_ci_prevents_empty_comparison_and_offers_router_test(self):
-        workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        self.assertIn('[[ "$BASE_SHA" == "$HEAD_SHA" ]]', workflow)
-        self.assertIn("Affected verification requires comparison_base different", workflow)
-        self.assertIn("MERGE_P2", workflow)
-        own_ci = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
-        self.assertIn("          - test_ci_router.py", own_ci)
-        self.assertIn("          - test_plugin_packaging.py", own_ci)
-        self.assertIn("test_workflow_contracts.py|test_ci_router.py|test_plugin_packaging.py) ;;", own_ci)
-        self.assertIn("python3 -I -B scripts/ci-v2-self-check.py", own_ci)
-
     def test_release_pin_and_marketplace_commit_match_manifest(self):
         version = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))["version"]
-        reusable = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        self.assertNotIn("github.workflow_ref", reusable)
-        for value in (
-            "${{ job.workflow_ref }}",
-            "${{ job.workflow_sha }}",
-            "${{ job.workflow_repository }}",
-            "${{ job.workflow_file_path }}",
-            "steps.router_ref.outputs.ref",
-            "steps.router_ref.outputs.sha",
-            "repository: ${{ steps.router_ref.outputs.repository }}",
-            "git -C governance rev-parse HEAD",
-        ):
-            with self.subTest(value=value):
-                self.assertIn(value, reusable)
-        caller = (ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml").read_text(encoding="utf-8")
-        self.assertIn(f"@v{version}", caller)
         doc = (ROOT / "skills/ci-governance/references/ci-routing.md").read_text(encoding="utf-8")
         self.assertIn(f"`v{version}`", doc)
         install_doc = (ROOT / "references/AGENT_INSTALLATION.md").read_text(encoding="utf-8")
@@ -667,163 +595,6 @@ class WorkflowContractTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(anc.returncode, 0, f"Marketplace ref {pinned_ref} is not an ancestor of HEAD")
-
-    def test_reusable_workflow_ref_resolver_behavior(self):
-        workflow_lines = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(
-            encoding="utf-8"
-        ).splitlines()
-        router_id = next(i for i, line in enumerate(workflow_lines) if line.strip() == "id: router_ref")
-        run_line = next(
-            i for i in range(router_id + 1, len(workflow_lines))
-            if workflow_lines[i].strip() == "run: |"
-        )
-        script_indent = len(workflow_lines[run_line]) - len(workflow_lines[run_line].lstrip()) + 2
-        script_lines = []
-        for line in workflow_lines[run_line + 1:]:
-            if line.strip() and len(line) - len(line.lstrip()) < script_indent:
-                break
-            script_lines.append(line[script_indent:] if line.strip() else "")
-        script = "\n".join(script_lines).rstrip() + "\n"
-        self.assertIn("WORKFLOW_REF", script)
-        bash = shutil.which("bash")
-        self.assertIsNotNone(bash, "bash is required to verify the reusable workflow resolver")
-
-        workflow_sha = "a" * 40
-        workflow_repo = "Lost0rz/Engineering-Governance"
-        workflow_path = ".github/workflows/ci-router-reusable.yml"
-
-        def run_case(ref: str, *, expected_ref: str | None = None, sha: str = workflow_sha,
-                     repo: str = workflow_repo, path: str = workflow_path) -> subprocess.CompletedProcess[str]:
-            with tempfile.TemporaryDirectory() as temp_dir:
-                output_path = Path(temp_dir) / "github-output.txt"
-                output_path.write_text("", encoding="utf-8")
-                env = os.environ.copy()
-                env.update({
-                    "WORKFLOW_REF": ref,
-                    "WORKFLOW_SHA": sha,
-                    "WORKFLOW_REPO": repo,
-                    "WORKFLOW_PATH": path,
-                    "GITHUB_OUTPUT": str(output_path),
-                })
-                proc = subprocess.run(
-                    [bash, "-c", script],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    check=False,
-                )
-                if expected_ref is not None:
-                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                    self.assertEqual(
-                        output_path.read_text(encoding="utf-8").splitlines(),
-                        [f"ref={expected_ref}",
-                         f"repository={'Lost0rz-Lab' if repo.lower().startswith('lost0rz-lab/') else 'Lost0rz'}/Engineering-Governance",
-                         f"sha={sha}"],
-                    )
-                else:
-                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
-                return proc
-
-        prefix = "Lost0rz/Engineering-Governance/.github/workflows/ci-router-reusable.yml"
-        run_case(f"{prefix}@refs/tags/v0.11.1", expected_ref="v0.11.1")
-        lower_prefix = "lost0rz/engineering-governance/.github/workflows/ci-router-reusable.yml"
-        run_case(
-            f"{lower_prefix}@refs/tags/v0.11.1",
-            expected_ref="v0.11.1",
-            repo="lost0rz/engineering-governance",
-        )
-        run_case(f"{prefix}@v0.11.1", expected_ref="v0.11.1")
-        run_case(f"{prefix}@{workflow_sha}", expected_ref=workflow_sha)
-        new_repo = "Lost0rz-Lab/Engineering-Governance"
-        new_prefix = f"{new_repo}/{workflow_path}"
-        for ref in ("refs/tags/v0.11.2", "v0.11.2", workflow_sha):
-            run_case(f"{new_prefix}@{ref}", repo=new_repo,
-                     expected_ref=ref.removeprefix("refs/tags/"))
-        run_case(f"{new_prefix.lower()}@v0.11.2",
-                 repo=new_repo.lower(), expected_ref="v0.11.2")
-        # Independently allowed identities must still match each other.
-        run_case(f"{prefix}@v0.11.2", repo=new_repo)
-        run_case(f"{new_prefix}@v0.11.2", repo=workflow_repo)
-        for bad_repo in ("Lost0rz-Lab-evil/Engineering-Governance",
-                         "Lost0rz-Lab/Engineering-Governance-copy",
-                         "evil/Engineering-Governance"):
-            run_case(f"{bad_repo}/{workflow_path}@v0.11.2", repo=bad_repo)
-        for ref in ("refs/heads/main", "refs/pull/1/merge", "refs/tags/latest", "v0.11.2-rc1", "b" * 40):
-            run_case(f"{new_prefix}@{ref}", repo=new_repo)
-        run_case(f"{new_prefix}@v0.11.2", repo=new_repo, path=".github/workflows/other.yml")
-
-        for ref in (
-            f"{prefix}@refs/heads/main",
-            f"{prefix}@refs/heads/ci/probe-eg-v0110-reusable",
-            f"{prefix}@refs/heads/foo@v0.11.1",
-            f"{prefix}@refs/pull/123/merge",
-            f"{prefix}@refs/tags/v0.11.1-rc1",
-            f"{prefix}@refs/tags/latest",
-        ):
-            with self.subTest(ref=ref):
-                run_case(ref)
-
-        run_case(f"{prefix}@{'b' * 40}")
-        run_case(
-            "Lost0rz/gift/.github/workflows/ci.yml@refs/tags/v0.11.1",
-            repo="Lost0rz/gift",
-            path=".github/workflows/ci.yml",
-        )
-        run_case(
-            f"evil/Engineering-Governance/.github/workflows/ci-router-reusable.yml@refs/tags/v0.11.1"
-        )
-        run_case(
-            f"{prefix}@refs/tags/v0.11.1",
-            path=".github/workflows/other.yml",
-        )
-        run_case(
-            f"{prefix}@refs/tags/v0.11.1",
-            path=".GITHUB/workflows/ci-router-reusable.yml",
-        )
-        run_case(
-            "Lost0rz/Engineering-Governance/.github/workflows/other.yml@refs/tags/v0.11.1"
-        )
-        run_case(
-            "Lost0rz/Engineering-Governance/.GITHUB/workflows/ci-router-reusable.yml@refs/tags/v0.11.1"
-        )
-        run_case(prefix)
-
-        for invalid_sha in ("", "a" * 39, "A" * 40, "g" * 40):
-            with self.subTest(workflow_sha=invalid_sha):
-                run_case(f"{prefix}@v0.11.1", sha=invalid_sha)
-
-    def test_control_runner_and_concurrency_in_caller_example(self):
-        workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        self.assertIn("      control_runner:\n", workflow)
-        self.assertIn("default: '[\"ubuntu-latest\"]'", workflow)
-        route = workflow.split("  route:\n", 1)[1].split("\n  execute:\n", 1)[0]
-        execute = workflow.split("\n  execute:\n", 1)[1].split("\n  result:\n", 1)[0]
-        result = workflow.split("\n  result:\n", 1)[1]
-        selected = "runs-on: ${{ fromJSON(inputs.control_runner) }}"
-        self.assertIn(selected, route)
-        self.assertIn(selected, result)
-        self.assertNotIn("runs-on: ubuntu-latest", route)
-        self.assertNotIn("runs-on: ubuntu-latest", result)
-        self.assertIn("runs-on: ${{ matrix.runner }}", execute)
-        caller = (
-            ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml"
-        ).read_text(encoding="utf-8")
-        self.assertIn("control_runner:", caller)
-        self.assertIn("head.repo.full_name != github.repository", caller)
-        self.assertIn("self-hosted", caller)
-        self.assertIn("concurrency:", caller)
-        self.assertIn("cancel-in-progress:", caller)
-
-    def test_executor_checkout_has_pr_base_parent_without_credentials(self):
-        workflow = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        route = workflow.split("  route:\n", 1)[1].split("\n  execute:\n", 1)[0]
-        execute = workflow.split("\n  execute:\n", 1)[1].split("\n  result:\n", 1)[0]
-        self.assertIn("fetch-depth: 0", route)
-        self.assertIn("filter: blob:none", route)
-        self.assertIn("persist-credentials: false", route)
-        self.assertIn("fetch-depth: 2", execute)
-        self.assertIn("persist-credentials: false", execute)
-        self.assertNotIn("fetch-depth: 0", execute)
 
     def test_manual_checks_keep_explicit_scope_and_native_static_gate(self):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
@@ -855,25 +626,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("pull_request", workflow)
         self.assertIn("contents: read", workflow)
 
-    def test_portable_skill_path_and_hydrated_reusable_workflow_contracts(self):
-        ci_skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("<SKILL_DIR>/scripts/ci-router.py", ci_skill)
-        example = json.loads(
-            (ROOT / "skills/ci-governance/assets/examples/ci-capabilities.example.json").read_text(encoding="utf-8")
-        )
-        ci.validate(example)
-        serialized = json.dumps(example)
-        self.assertIn("exclude_paths", serialized)
-        self.assertIn("supersedes", serialized)
+    def test_retired_v1_installation_entrypoints_are_absent(self):
+        for path in (".github/ci-capabilities.json", ".github/workflows/ci-router-reusable.yml"):
+            self.assertFalse((ROOT / path).exists(), path)
 
-        reusable = (ROOT / ".github/workflows/ci-router-reusable.yml").read_text(encoding="utf-8")
-        self.assertIn("cat-file --batch", reusable)
-        self.assertIn("Hydrate base catalog and Python diff blobs", reusable)
-        self.assertIn("Changed paths (", reusable)
-        self.assertNotIn("persist-credentials: true", reusable)
-
-        review_doc = (ROOT / "skills/ui-design/references/design-review.md").read_text(encoding="utf-8")
-        self.assertIn("BLOCKED", review_doc)
+    def test_v2_caller_example_uses_exact_accepted_workflow_pin(self):
+        caller = (ROOT / "skills/ci-governance/assets/examples/ci-caller.example.yml").read_text(encoding="utf-8")
+        self.assertIn("pull_request:", caller)
+        self.assertIn("github.event.pull_request.draft == false", caller)
+        self.assertIn("concurrency:", caller)
+        self.assertIn("cancel-in-progress: true", caller)
+        self.assertRegex(caller, r"Lost0rz-Lab/Engineering-Governance/\.github/workflows/ci-v2-reusable\.yml@[0-9a-f]{40}\b")
+        for retired in ("ci-router-reusable.yml", "control_runner:", "workflow_dispatch:", "secrets:"):
+            self.assertNotIn(retired, caller)
+        pin = re.search(r"ci-v2-reusable\.yml@([0-9a-f]{40})", caller).group(1)
+        if (ROOT / ".git").exists():
+            proc = subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", pin, "HEAD"],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+        example = json.loads((ROOT / "skills/ci-governance/assets/examples/ci-capabilities.example.json").read_text())
+        ci.validate_preview_catalog(example)
+        self.assertEqual(example["mode"], "lightweight")
+        self.assertNotIn("fallback_tests", example)
 
     def test_evidence_audit_integrates_collateral_real_path_gate_and_threat_profiles(self):
         audit_skill = (ROOT / "skills/evidence-audit/SKILL.md").read_text(encoding="utf-8")

@@ -18,9 +18,10 @@ def check(root):
         return json.loads((root / path).read_text(encoding="utf-8"))
 
     workflows = sorted(p.name for p in (root / ".github/workflows").glob("*.yml"))
-    require(workflows == ["ci-macos-pilot.yml", "ci-router-reusable.yml", "ci-v2-reusable.yml",
+    require(workflows == ["ci-macos-pilot.yml", "ci-v2-reusable.yml",
                           "governance-contract-checks.yml"],
             "V2_SELF_WORKFLOW_INVENTORY")
+    require(not (root / ".github/ci-capabilities.json").exists(), "V2_SELF_LEGACY_CATALOG_PRESENT")
     require(read_json("plugin.json").get("name") == "engineering-governance", "V2_SELF_MANIFEST")
     read_json(".agents/plugins/marketplace.json")
     policy = read_json("skills/engineering-workflow/assets/control-policy.json")

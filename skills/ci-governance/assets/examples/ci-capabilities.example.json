@@ -1,131 +1,56 @@
 {
-  "contract": "EG_CI_CAPABILITIES_V1",
+  "contract": "EG_CI_CAPABILITIES_V2",
+  "mode": "lightweight",
+  "adapter": "python-unittest",
   "documentation_paths": [
-    "README.md",
-    "docs/**"
-  ],
-  "fallback_tests": [
-    "contract-smoke"
+    "docs/**",
+    "README.md"
   ],
   "tests": [
     {
-      "id": "swift-focused",
-      "tier": "V1",
+      "id": "static",
+      "tier": "V0",
+      "scope": "affected",
       "paths": [
-        "remote-orbit/Sources/**",
-        "remote-orbit/Tests/**"
-      ],
-      "runner": [
-        "self-hosted",
-        "macOS",
-        "ARM64",
-        "remoteorbit"
-      ],
-      "cwd": "remote-orbit",
-      "command": [
-        "swift",
-        "test",
-        "--filter",
-        "KeyMappingTests"
-      ],
-      "timeout_minutes": 25
-    },
-    {
-      "id": "web-focused",
-      "tier": "V2",
-      "paths": [
-        "apps/web/**",
-        "packages/shared/**"
-      ],
-      "exclude_paths": [
-        "apps/web/docs/**"
-      ],
-      "runner": [
-        "ubuntu-latest"
-      ],
-      "setup": [
-        [
-          "npm",
-          "ci"
-        ]
-      ],
-      "command": [
-        "npm",
-        "run",
-        "test:web"
-      ],
-      "timeout_minutes": 20,
-      "fork_safe": true
-    },
-    {
-      "id": "backend-focused",
-      "tier": "V2",
-      "paths": [
-        "backend/**"
+        ".github/**",
+        "src/**",
+        "tests/**",
+        "scripts/**"
       ],
       "runner": [
         "ubuntu-latest"
       ],
       "command": [
         "python3",
-        "-m",
-        "pytest",
-        "backend/tests",
-        "-q"
+        "-B",
+        "scripts/ci-static.py"
       ],
-      "timeout_minutes": 25
+      "timeout_minutes": 5
     },
     {
-      "id": "contract-smoke",
-      "tier": "V3",
-      "stages": [
-        "ready",
-        "release"
-      ],
+      "id": "unit",
+      "tier": "V2",
+      "scope": "affected",
       "paths": [
-        "scripts/ci/**",
-        ".github/ci-capabilities.json"
+        ".github/**",
+        "src/**",
+        "tests/**",
+        "scripts/**"
       ],
-      "supersedes": [
-        "web-focused",
-        "backend-focused"
+      "runner": [
+        "ubuntu-latest"
       ],
       "requires": [
-        "swift-focused"
-      ],
-      "runner": [
-        "ubuntu-latest"
+        "static"
       ],
       "command": [
         "python3",
-        "-m",
-        "compileall",
-        "-q",
-        "backend"
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_*.py"
       ],
-      "timeout_minutes": 10
-    },
-    {
-      "id": "release-soak",
-      "tier": "V3",
-      "stages": [
-        "release"
-      ],
-      "paths": [
-        "deploy/**"
-      ],
-      "runner": [
-        "ubuntu-latest"
-      ],
-      "command": [
-        "python3",
-        "-m",
-        "pytest",
-        "deploy/tests",
-        "-q"
-      ],
-      "timeout_minutes": 30
+      "timeout_minutes": 15
     }
-  ],
-  "fallback_satisfies_ready": false
+  ]
 }
