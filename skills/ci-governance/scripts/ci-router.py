@@ -3916,7 +3916,8 @@ def _resolve_default_remote_ref(repo, default_branch=""):
     raise RouteError("DEFAULT_BRANCH_UNKNOWN_USE_DEFAULT_BRANCH")
 
 
-def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready"):
+def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
+                     source_trust="internal"):
     """Materialize only accepted, explicitly declared lane recipes.
 
     This is a host-review plan, not an execution token. Recompute selection
@@ -3930,10 +3931,12 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
             or classification.get("worktree_included")
             or not SHA.fullmatch(classification.get("base", ""))
             or not SHA.fullmatch(classification.get("head", ""))
-            or stage not in ("ready", "milestone")):
+            or stage not in ("ready", "milestone")
+            or source_trust not in ("internal", "fork")
+            or (source_trust == "fork" and config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
     plan = _affected_plan_preview(config, classification, stage=stage, scope="affected",
-                                  source_trust="internal")
+                                  source_trust=source_trust)
     selected = [row["id"] for row in plan["selected"]]
     by_id = {lane["id"]: lane for lane in config.get("tests", [])}
     seen = set()
@@ -3954,6 +3957,10 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
                       "fork_safe": lane.get("fork_safe", False),
                       "command_source": "ACCEPTED_CATALOG_DECLARATION"})
     issues = list(plan["mapping_issues"])
+    if source_trust == "fork":
+        for lane in lanes:
+            if not lane["fork_safe"] or lane["runner"] != ["ubuntu-latest"]:
+                issues.append({"code": "FORK_REQUIRES_SAFE_HOSTED_UBUNTU", "lane": lane["id"]})
     # A non-regular or unresolved path cannot be hidden by a broad match.
     for row in plan["path_impacts"]:
         if row["unresolved"] or "unknown" in row["statuses"]:
@@ -3967,7 +3974,7 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
               "config_ref": classification["base"], "config_sha256": classification["config_sha256"],
               "config_path": config_path, "config_source": "HOST_SELECTED_LOCAL_DEFAULT_REF",
               "accepted_ref": accepted_ref, "scope": "affected", "stage": plan["stage"],
-              "source_trust": "internal", "changed_paths": [r["path"] for r in classification["changes"]],
+              "source_trust": source_trust, "changed_paths": [r["path"] for r in classification["changes"]],
               "selected_lane_ids": selected, "retained_lane_ids": list(selected), "pruned_lane_ids": [],
               "mapping_issues": issues, "path_impacts": plan["path_impacts"],
               "plan_status": ("BLOCKED_REVIEW" if issues else
@@ -3989,8 +3996,9 @@ def run_accepted_v2_plan(args):
     if (args.worktree or args.output or args.github_output or args.focused or args.keep_going
             or args.jobs != 1 or args.preview_scope or args.preview_domain or args.preview_lane
             or args.require_complete_mapping or args.config_source != "base"
-            or args.source_trust != "internal" or args.stage not in ("ready", "milestone")):
-        raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_AFFECTED_SCOPE")
+            or args.source_trust not in ("internal", "fork") or args.stage not in ("ready", "milestone")
+            or (args.source_trust == "fork" and args.config_path != ".github/ci-capabilities-v2.json")):
+        raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_OR_FORMAL_FORK_SCOPE")
     if not args.trusted_ref:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_TRUSTED_REMOTE_REF")
     repo = args.repo_root
@@ -4024,6 +4032,8 @@ def run_accepted_v2_plan(args):
     changed = changes(repo, base, head)
     reviewed = getattr(args, "reviewed_catalog_sha256", "")
     catalog_change = head_digest != digest or args.config_path in changed
+    if args.source_trust == "fork" and reviewed:
+        raise RouteError("FORK_CATALOG_REVIEW_NOT_AUTHORIZED")
     if catalog_change:
         if not reviewed:
             raise RouteError("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW")
@@ -4051,7 +4061,8 @@ def run_accepted_v2_plan(args):
         change_events=preview_change_events(repo, base, head, changed))
     # Both modes use the same existing planner. No static adapter recipe is
     # promoted into an executable declaration.
-    result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage)
+    result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
+                              source_trust=args.source_trust)
     if catalog_change:
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
@@ -4366,6 +4377,10 @@ def run_accepted_v2(args):
     if (not labels or len(labels) > 8 or len(set(labels)) != len(labels)
             or any(not re.fullmatch(r"[\w.:-]{1,90}", label) for label in labels)):
         raise RouteError("ACCEPTED_RUN_INVALID_RUNNER_LABELS")
+    # Fork plans are formal read-only evidence until a dedicated isolated
+    # hosted execution boundary is wired. Local and Mac execution stay denied.
+    if args.source_trust == "fork":
+        raise RouteError("FORK_EXECUTION_REQUIRES_DEDICATED_HOSTED_BOUNDARY")
     plan = run_accepted_v2_plan(args)
     if plan["plan_sha256"] != args.expect_plan_sha256:
         raise RouteError("ACCEPTED_RUN_PLAN_DIGEST_MISMATCH")

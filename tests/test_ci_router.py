@@ -4809,6 +4809,80 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(receipt["merge_readiness"], "UNVERIFIED")
                 self.assertEqual(receipt["pruned_lane_ids"], [])
 
+    def test_formal_fork_plan_requires_safe_hosted_dependencies_and_cannot_execute(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            root.mkdir()
+            def git(*argv):
+                return subprocess.check_output(["git", "-C", str(root), *argv],
+                                               text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            (root / "src").mkdir()
+            path = root / ".github/ci-capabilities-v2.json"
+            marker = Path(d) / "executed"
+            cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                   "adapter": "python-unittest", "tests": [
+                       {"id": "static", "tier": "V0", "scope": "affected", "paths": ["src/**"],
+                        "runner": ["ubuntu-latest"], "fork_safe": True, "command": ["true"]},
+                       {"id": "unit", "tier": "V2", "scope": "affected", "paths": ["src/**"],
+                        "runner": ["ubuntu-latest"], "fork_safe": True, "requires": ["static"],
+                        "command": [sys.executable, "-c", "open(" + repr(str(marker)) + ", 'w').close()"]}]}
+            path.write_text(json.dumps(cfg))
+            source = root / "src/worker.py"
+            source.write_text("x=1\n")
+            git("add", "-A")
+            git("commit", "-qm", "accepted")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            source.write_text("x=2\n")
+            git("commit", "-qam", "candidate")
+            head = git("rev-parse", "HEAD")
+            def invoke(mode, *flags):
+                return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), mode,
+                    "--repo-root", str(root), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--config-path", ".github/ci-capabilities-v2.json",
+                    "--source-trust", "fork", *flags], capture_output=True, text=True)
+            proc = invoke("accepted-plan")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["source_trust"], "fork")
+            self.assertEqual(plan["selected_lane_ids"], ["static", "unit"])
+            self.assertFalse(plan["execution_allowed"])
+            self.assertEqual(plan["plan_status"], "READY_FOR_HOST_REVIEW")
+            run = invoke("accepted-run", "--expect-plan-sha256", plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit")
+            self.assertEqual(run.returncode, 2, run.stderr)
+            self.assertIn("FORK_EXECUTION_REQUIRES_DEDICATED_HOSTED_BOUNDARY", run.stderr)
+            self.assertFalse(marker.exists())
+            for mode in ("lightweight", "domain"):
+                for unsafe in ("prerequisite", "runner"):
+                    config = json.loads(json.dumps(cfg))
+                    config["mode"] = mode
+                    if mode == "domain":
+                        config.pop("adapter")
+                        config["domains"] = [{"id": "app", "paths": ["src/**"]}]
+                        for lane in config["tests"]:
+                            lane["domains"] = ["app"]
+                    if unsafe == "prerequisite":
+                        config["tests"][0]["fork_safe"] = False
+                    else:
+                        config["tests"][1]["runner"] = ["ubuntu-24.04"]
+                    cls = ci.classification_preview(config, ["src/worker.py"], base, head, "d"*64,
+                        change_events={"src/worker.py": [{"status": "modified", "git_status": "M"}]})
+                    blocked = ci.accepted_v2_plan(config, cls, "refs/remotes/origin/main",
+                                                  ".github/ci-capabilities-v2.json", source_trust="fork")
+                    self.assertEqual(blocked["plan_status"], "BLOCKED_REVIEW")
+                    self.assertEqual(blocked["lane_specs"], [])
+                    self.assertTrue(blocked["mapping_issues"])
+            review = invoke("accepted-plan", "--reviewed-catalog-sha256", "a"*64)
+            self.assertEqual(review.returncode, 2)
+            self.assertIn("FORK_CATALOG_REVIEW_NOT_AUTHORIZED", review.stderr)
+            self.assertFalse(marker.exists())
+
     def test_reviewed_formal_catalog_change_executes_only_accepted_recipes(self):
         import copy
         import hashlib
