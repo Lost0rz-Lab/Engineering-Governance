@@ -4071,7 +4071,7 @@ class V2HostedExecutionTests(unittest.TestCase):
             cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
                    "adapter": "python-unittest", "tests": [
                        dict(cfg["tests"][1], id="unit", tier="V3", scope="affected",
-                            paths=["src/**", ".github/**"], requires=[])]}
+                            paths=["src/**", ".github/**"] + ([".gitmodules", "third_party/voxcpm"] if vwl_gitlink else []), requires=[])]}
         catalog_path.write_text(json.dumps(cfg))
         (project / "src/worker.py").write_text("x=1\n")
         if vwl_gitlink:
@@ -4260,6 +4260,30 @@ class V2HostedExecutionTests(unittest.TestCase):
             (checkout / "unexpected").write_text("not inert")
             denied = invoke(**main)
             self.assertNotEqual(denied.returncode, 0, denied.stderr + denied.stdout)
+
+    def test_vwl_reviewed_catalog_keeps_exact_inert_gitlink(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, _, git = self.fixture(Path(d), "lightweight", catalog_change=True,
+                                                     private_mac=True, vwl_gitlink=True)
+            repo = "Lost0rz-Lab/VideoWorkflowLab"
+            env = dict(GITHUB_REPOSITORY=repo, GITHUB_REPOSITORY_ID="1456302039",
+                       EG_HEAD_REPO=repo, EG_HEAD_REPO_ID="1456302039", EG_BASE_REPO=repo,
+                       EG_V2_CATALOG_REVIEW=invoke.review)
+            result = invoke(**env)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            receipt = json.loads(result.stdout)
+            self.assertTrue(receipt["receipt_consistent"])
+            self.assertEqual(receipt["command_receipt"]["host_declared_inert_gitlinks"],
+                             {"third_party/voxcpm": "cce58a5b59303c9bd63d12f23afe6a49a4a80c59"})
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+            base, head, _ = invoke.review.split(":")
+            inventory, status = ci._check_v2_catalog_inventory(project, head, ".github/ci-capabilities-v2.json")
+            self.assertEqual(status, 2)
+            self.assertIn("third_party/voxcpm", inventory["nonregular_tracked_paths"])
+            (project / "third_party/voxcpm" / "unexpected").write_text("dirty")
+            result = invoke(**env)
+            self.assertNotEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertIn("GITLINK_NOT_INERT", result.stderr)
 
     def test_gift_private_admission_and_manual_scope_no_push(self):
         with tempfile.TemporaryDirectory() as d:

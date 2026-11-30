@@ -3763,7 +3763,9 @@ def run_accepted_v2_plan(args):
             raise RouteError("V2_CATALOG_REVIEW_INVALID_JSON") from exc
         if not isinstance(proposed, dict) or proposed.get("contract") != PREVIEW_CONTRACT:
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_V2")
-        inventory, status = _check_v2_catalog_inventory(repo, head, args.config_path)
+        allowed = getattr(args, "allow_inert_gitlink", ())
+        inert = _verify_inert_gitlinks(repo, {"base": base, "head": head}, allowed) if allowed else {}
+        inventory, status = _check_v2_catalog_inventory(repo, head, args.config_path, verified_inert=inert)
         if status or inventory["config_sha256"] != reviewed:
             raise RouteError("V2_CATALOG_REVIEW_INVENTORY_BLOCKED")
     elif reviewed:
@@ -4698,7 +4700,7 @@ def check_v2_catalog(args):
     return _check_v2_catalog_inventory(repo, ref, args.config_path)
 
 
-def _check_v2_catalog_inventory(repo, ref, config_path):
+def _check_v2_catalog_inventory(repo, ref, config_path, *, verified_inert=None):
     """Read-only inventory verification for the exact committed catalog."""
     tracked, special = tracked_entries(repo, ref)
     if config_path not in tracked or config_path in special:
@@ -4707,11 +4709,18 @@ def _check_v2_catalog_inventory(repo, ref, config_path):
     if not isinstance(config, dict) or config.get("contract") != PREVIEW_CONTRACT:
         raise RouteError("V2_CATALOG_CHECK_REQUIRES_V2")
     filters = _compile_preview_catalog(config)
-    executable = preview_executable_paths(repo, ref, ref, tracked)
+    # Verified unchanged inert gitlinks cannot be synthetically modified by a
+    # catalog-only review. All other special entries remain blocking.
+    inert = set(verified_inert or {})
+    if not inert <= set(special):
+        raise RouteError("INVALID_VERIFIED_INERT_INVENTORY")
+    probe = [path for path in tracked if path not in inert]
+    special = [path for path in special if path not in inert]
+    executable = preview_executable_paths(repo, ref, ref, probe)
     classification = classification_preview(
-        config, tracked, ref, ref, digest, nonregular_paths=special,
+        config, probe, ref, ref, digest, nonregular_paths=special,
         executable_paths=executable,
-        change_events={path: [{"status": "modified", "git_status": "M"}] for path in tracked}, _filters=filters)
+        change_events={path: [{"status": "modified", "git_status": "M"}] for path in probe}, _filters=filters)
     plan = _affected_plan_preview(config, classification, stage="ready", scope="affected", _filters=filters)
     unmapped = sorted(row["path"] for row in plan["path_impacts"]
                       if not row["documentation_candidate"] and not row.get("matched_lanes"))
@@ -4734,6 +4743,7 @@ def _check_v2_catalog_inventory(repo, ref, config_path):
               "inventory_probe": "SYNTHETIC_MODIFIED_PATHS",
               "unmapped_tracked_paths": unmapped, "mapping_issues": issues,
               "nonregular_tracked_paths": special,
+              **({"verified_inert_gitlinks": verified_inert} if verified_inert else {}),
               "unmatched_patterns": unmatched,
               "status": "REVIEW_REQUIRED" if blocked else "VALID",
               "execution_allowed": False, "test_status": "NOT_RUN",
@@ -4784,7 +4794,10 @@ def main():
             raise RouteError("ACCEPTED_MAIN_FLAGS_REQUIRE_ACCEPTED_PLAN_OR_RUN")
         if args.reviewed_catalog_sha256 and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
-        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.allow_inert_gitlink or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
+        if args.allow_inert_gitlink and not (args.mode == "accepted-run" or (
+                args.mode == "accepted-plan" and args.reviewed_catalog_sha256 and args.source_trust == "internal")):
+            raise RouteError("INERT_GITLINK_REQUIRES_RUN_OR_REVIEWED_INTERNAL_PLAN")
+        if args.mode != "accepted-run" and (args.expect_plan_sha256 or args.runner_label or args.collect_junit or args.skip_policy_preview_digest or args.skip_policy_condition or args.allow_policy_skips or args.skip_policy_adapter_digest):
             raise RouteError("ACCEPTED_RUN_FLAGS_REQUIRE_ACCEPTED_RUN")
         if args.mode not in ("domain-plan", "lightweight-plan", "lightweight-targets") and (args.preview_scope or args.preview_domain or args.preview_lane):
             raise RouteError("DOMAIN_PREVIEW_FLAGS_REQUIRE_DOMAIN_PLAN")

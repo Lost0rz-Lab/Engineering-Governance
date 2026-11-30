@@ -226,6 +226,14 @@ def run_hosted(env, project, governance):
         common.extend(["--source-trust", "fork"])
     if reviewed is not None:
         common.extend(["--reviewed-catalog-sha256", reviewed])
+    inert_pins = {}
+    if identity["execution_profile"] == "PRIVATE_MAC" and identity["repository"] == VWL_REPO:
+        inert_pins = router._verify_inert_gitlinks(project, {"base": identity["base"], "head": identity["tested_merge"]}, list(VWL_INERT_PINS))
+        if inert_pins != VWL_INERT_PINS:
+            raise HostedError("V2_HOST_VWL_INERT_GITLINK_PIN_MISMATCH")
+        if reviewed is not None:
+            for path in inert_pins:
+                common.extend(["--allow-inert-gitlink", path])
     rc, plan = command_json(entry + ["accepted-plan"] + common, child)
     digest = plan.get("plan_sha256")
     if identity["source_trust"] == "fork":
@@ -261,11 +269,7 @@ def run_hosted(env, project, governance):
                    for lane in plan["lane_specs"])):
         raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
     flags = ["--expect-plan-sha256", digest, "--collect-junit"]
-    inert_pins = {}
-    if identity["execution_profile"] == "PRIVATE_MAC" and identity["repository"] == VWL_REPO:
-        inert_pins = router._verify_inert_gitlinks(project, plan, list(VWL_INERT_PINS))
-        if inert_pins != VWL_INERT_PINS:
-            raise HostedError("V2_HOST_VWL_INERT_GITLINK_PIN_MISMATCH")
+    if inert_pins and reviewed is None:
         for path in inert_pins:
             flags.extend(["--allow-inert-gitlink", path])
     for label in labels:
