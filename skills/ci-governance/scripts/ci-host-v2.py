@@ -100,10 +100,10 @@ def host_identity(env, project, governance, child):
     focused = env.get("EG_FOCUSED_TEST", "")
     comparison = env.get("EG_COMPARISON_BASE", "")
     if accepted_main:
-        # Merloom preserves push/manual; VWL preserves its existing manual scopes.
+        # Hosted execution is disposable; private Mac admission stays unchanged.
         # A branch, tag, stale main run or fork may not become accepted main.
-        if (not private_mac or not (repo == MAIN_EXECUTION_REPO
-                                     or (repo == VWL_REPO and event == "workflow_dispatch"))
+        if ((private_mac and not (repo == MAIN_EXECUTION_REPO
+                                  or (repo == VWL_REPO and event == "workflow_dispatch")))
                 or env.get("GITHUB_REF") != "refs/heads/" + branch or accepted != tested):
             raise HostedError("V2_HOST_ACCEPTED_MAIN_CONTEXT_DENIED")
         head_repo, head = repo, tested
