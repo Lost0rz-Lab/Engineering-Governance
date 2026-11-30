@@ -93,12 +93,31 @@ def command_json(argv, child):
     return proc.returncode, value
 
 
+def reviewed_catalog_digest(env, identity):
+    """A repository-admin review is bound to the exact base and PR head.
+
+    The declaration is not a signature or independent reviewer attestation.
+    Unrelated or stale declarations never authorize a changed catalog.
+    """
+    raw = env.get("EG_V2_CATALOG_REVIEW", "")
+    if not raw:
+        return None
+    fields = raw.split(":")
+    if (len(fields) != 3 or not SHA.fullmatch(fields[0])
+            or not SHA.fullmatch(fields[1]) or not DIGEST.fullmatch(fields[2])):
+        raise HostedError("V2_HOST_INVALID_CATALOG_REVIEW_DECLARATION")
+    if fields[:2] != [identity["base"], identity["pr_head"]]:
+        return None
+    return fields[2]
+
+
 def run_hosted(env, project, governance):
     if (project == governance or project.is_relative_to(governance)
             or governance.is_relative_to(project)):
         raise HostedError("V2_HOST_REQUIRES_SEPARATE_CHECKOUTS")
     child = isolated_environment(env)
     identity = host_identity(env, project, governance, child)
+    reviewed = reviewed_catalog_digest(env, identity)
     path = governance / "skills/ci-governance/scripts/ci-router.py"
     if not path.is_file() or path.is_symlink():
         raise HostedError("V2_HOST_ROUTER_UNAVAILABLE")
@@ -109,6 +128,8 @@ def run_hosted(env, project, governance):
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", identity["default_branch"], "--base", identity["base"],
               "--head", identity["tested_merge"], "--stage", "ready", "--config-path", CATALOG]
+    if reviewed is not None:
+        common.extend(["--reviewed-catalog-sha256", reviewed])
     rc, plan = command_json(entry + ["accepted-plan"] + common, child)
     digest = plan.get("plan_sha256")
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
@@ -127,7 +148,8 @@ def run_hosted(env, project, governance):
         raise HostedError("V2_HOST_ACCEPTED_PLAN_BLOCKED")
     rc, receipt = command_json(entry + ["accepted-run"] + common + [
         "--expect-plan-sha256", digest, "--runner-label", LABELS[0], "--collect-junit"], child)
-    consistent = rc == 0 and router.validate_accepted_v2_receipt(plan, receipt, LABELS)
+    consistent = rc == 0 and router.validate_accepted_v2_receipt(
+        plan, receipt, LABELS, reviewed_catalog_sha256=reviewed)
     try:
         governance_check(governance, identity["governance_sha"], child)
         postcheck = True
@@ -135,6 +157,8 @@ def run_hosted(env, project, governance):
         postcheck = False
     result = {"contract": "EG_CI_HOSTED_EXECUTION_V2", "host_context": identity,
               "plan_sha256": digest, "command_receipt": receipt,
+              "catalog_review_source": ("REPOSITORY_VARIABLE_DECLARATION"
+                                        if reviewed is not None else "NONE"),
               "command_exit_code": rc, "receipt_consistent": consistent,
               "governance_postcheck": postcheck,
               "execution_status": ("COMMANDS_REPORTED" if plan["selected_lane_ids"] else "NO_SELECTED_LANES")
