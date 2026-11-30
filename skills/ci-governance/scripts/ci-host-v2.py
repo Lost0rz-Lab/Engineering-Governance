@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
@@ -148,10 +147,7 @@ def run_hosted(env, project, governance):
                 or plan.get("config_ref") != identity["base"]
                 or plan.get("config_path") != CATALOG
                 or plan.get("execution_allowed") is not False
-                or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
-                or digest != hashlib.sha256(json.dumps(
-                    {k: v for k, v in plan.items() if k != "plan_sha256"},
-                    sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()):
+                or not router.accepted_plan_digest_valid(plan)):
             raise HostedError("V2_HOST_FORK_PLAN_INVALID")
         governance_check(governance, identity["governance_sha"], child)
         return {"contract": "EG_CI_HOSTED_FORK_PLAN_V2", "host_context": identity,
@@ -165,10 +161,7 @@ def run_hosted(env, project, governance):
             or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
             or plan.get("source_trust") != "internal"
             or plan.get("stage") != "ready" or plan.get("mapping_issues") != []
-            or not isinstance(digest, str) or not DIGEST.fullmatch(digest)
-            or digest != hashlib.sha256(json.dumps(
-                {k: v for k, v in plan.items() if k != "plan_sha256"},
-                sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+            or not router.accepted_plan_digest_valid(plan)
             or plan.get("plan_status") not in ("READY_FOR_HOST_REVIEW", "NO_SELECTED_LANES")
             or not isinstance(plan.get("lane_specs"), list)
             or any(not isinstance(lane, dict) or lane.get("runner") != LABELS

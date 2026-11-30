@@ -3961,6 +3961,27 @@ def _resolve_default_remote_ref(repo, default_branch=""):
     raise RouteError("DEFAULT_BRANCH_UNKNOWN_USE_DEFAULT_BRANCH")
 
 
+def accepted_plan_digest(plan):
+    """Canonical V2 plan digest, excluding only the digest field itself."""
+    return hashlib.sha256(json.dumps(
+        {k: v for k, v in plan.items() if k != "plan_sha256"},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        allow_nan=False).encode("ascii")).hexdigest()
+
+
+def accepted_plan_digest_valid(plan):
+    """Fail closed on malformed or mismatched digest; never grants authority."""
+    if not isinstance(plan, dict):
+        return False
+    digest = plan.get("plan_sha256")
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return False
+    try:
+        return digest == accepted_plan_digest(plan)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return False
+
+
 def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
                      source_trust="internal"):
     """Materialize only accepted, explicitly declared lane recipes.
@@ -4031,8 +4052,7 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
               "review_required": True, "full_suite_claim": False,
               "host_ref_provenance_verified": False, "tested_checkout_verified": False,
               "static_candidates_executable": False}
-    result["plan_sha256"] = hashlib.sha256(json.dumps(result, sort_keys=True, separators=(",", ":"),
-                                                      ensure_ascii=True).encode("ascii")).hexdigest()
+    result["plan_sha256"] = accepted_plan_digest(result)
     return result
 
 
@@ -4114,9 +4134,7 @@ def run_accepted_v2_plan(args):
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
             "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
-        result.pop("plan_sha256")
-        result["plan_sha256"] = hashlib.sha256(json.dumps(
-            result, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        result["plan_sha256"] = accepted_plan_digest(result)
     return result
 
 
@@ -4716,7 +4734,6 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
     """
     if not isinstance(plan, dict) or not isinstance(receipt, dict):
         return False
-    digest = plan.get("plan_sha256")
     if (plan.get("contract") != ACCEPTED_V2_PLAN
             or receipt.get("contract") != ACCEPTED_V2_RUN
             or plan.get("catalog_contract") != PREVIEW_CONTRACT
@@ -4728,7 +4745,7 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
             or plan.get("execution_authority") != "NONE"
             or plan.get("execution_allowed") is not False
             or plan.get("test_status") != "NOT_RUN"
-            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not accepted_plan_digest_valid(plan)
             or not all(isinstance(plan.get(k), str) and SHA.fullmatch(plan[k])
                        for k in ("base", "head", "config_ref"))
             or plan["config_ref"] != plan["base"]
@@ -4739,14 +4756,7 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
             or not safe_path(plan["accepted_ref"][len("refs/remotes/origin/"):])
             or not safe_path(plan.get("config_path"))):
         return False
-    try:
-        computed = hashlib.sha256(json.dumps(
-            {k: v for k, v in plan.items() if k != "plan_sha256"},
-            sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-            allow_nan=False).encode("ascii")).hexdigest()
-    except (TypeError, ValueError, UnicodeError):
-        return False
-    if computed != digest or any(receipt.get(k) != plan.get(k) for k in
+    if any(receipt.get(k) != plan.get(k) for k in
             ("catalog_contract", "mode", "stage", "base", "head", "config_ref",
              "config_sha256", "plan_sha256", "accepted_ref", "selected_lane_ids")):
         return False
