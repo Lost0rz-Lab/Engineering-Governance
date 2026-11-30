@@ -4528,7 +4528,7 @@ def check_v2_catalog(args):
     unmapped = sorted(row["path"] for row in plan["path_impacts"]
                       if not row["documentation_candidate"] and not row.get("matched_lanes"))
     issues = list(plan["mapping_issues"])
-    filters = {lane["id"]: preview_lane_filters(config, lane) for lane in config["tests"]}
+    filters = {lane["id"]: preview_lane_filters(config, lane) for lane in config.get("tests", [])}
     # Report unused path patterns separately. Future additions/deletions may
     # deliberately reference a currently absent path; do not infer dead code.
     unmatched = []
