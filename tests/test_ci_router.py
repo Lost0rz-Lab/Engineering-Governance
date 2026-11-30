@@ -4717,6 +4717,35 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertIn("V2_CATALOG_REVIEW_INVENTORY_BLOCKED", invalid.stderr)
             self.assertFalse(outside.exists())
 
+            # Issue #190: a first module can be fully inventoried in its
+            # reviewed candidate catalog but absent from accepted-base routes.
+            # Capture the current fail-closed baseline before policy changes.
+            proposal = copy.deepcopy(accepted)
+            proposal["tests"].append({
+                "id": "nas-unit", "tier": "V3", "scope": "affected",
+                "paths": ["nas/**"], "runner": ["ubuntu-latest"],
+                "command": [sys.executable, "-c",
+                            "from pathlib import Path; Path(" + repr(str(outside)) + ").touch()"]})
+            (root / "nas").mkdir()
+            (root / "nas" / "engine.py").write_text("VALUE = 1\n")
+            git("add", "nas/engine.py")
+            head, reviewed = commit(proposal)
+            proc = invoke("accepted-plan", "--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            plan = json.loads(proc.stdout)
+            self.assertEqual(plan["catalog_change_review"]["inventory_status"], "VALID")
+            self.assertFalse(plan["catalog_change_review"]["candidate_catalog_recipes_selected"])
+            self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
+            self.assertTrue(any(issue.get("path") == "nas/engine.py"
+                                for issue in plan["mapping_issues"]), plan)
+            self.assertEqual(plan["lane_specs"], [])
+            self.assertFalse(plan["execution_allowed"])
+            result = invoke("accepted-run", "--reviewed-catalog-sha256", reviewed,
+                            "--expect-plan-sha256", plan["plan_sha256"],
+                            "--runner-label", "ubuntu-latest", "--collect-junit")
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertFalse(outside.exists())
+
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
         import hashlib
