@@ -3946,9 +3946,11 @@ XCODE_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_]*/[A-Za-z_][A-Za-z0-9_]*")
 
 def _xcode_recipe(lane):
     """Only equivalent explicit focused recipes; no arbitrary shell merging."""
-    cmd = lane["command"]
-    if (lane["tier"] == "V0" or lane["cwd"] != "." or lane["setup"]
-            or lane["requires"] or lane["runner"] != ["macos-26"]
+    cmd = lane.get("command")
+    if (not isinstance(cmd, list) or not all(isinstance(arg, str) for arg in cmd)
+            or lane.get("tier") not in ("V1", "V2", "V3") or lane.get("cwd") != "." or lane.get("setup") != []
+            or lane.get("requires") != [] or lane.get("runner") != ["macos-26"]
+            or type(lane.get("timeout_minutes")) is not int or not 1 <= lane["timeout_minutes"] <= 120
             or cmd[:4] != XCODE_RECIPE_PREFIX or len(cmd) < 10
             or cmd[4] != "--project" or cmd[6] != "--scheme"):
         return None
@@ -4033,7 +4035,7 @@ def _xcode_partition_reports(raw, group):
     return reports, batch_digest
 
 
-def _xcode_adapter_matches(root):
+def _xcode_adapter_matches(root, base):
     """Optimization is available only for the exact reviewed adapter bytes."""
     candidate = root / XCODE_RECIPE_PREFIX[-1]
     trusted = Path(__file__).resolve().with_name("ci-xcode-junit.py")
@@ -4042,8 +4044,10 @@ def _xcode_adapter_matches(root):
                 and candidate.resolve().is_relative_to(root)
                 and trusted.is_file() and not trusted.is_symlink()
                 and candidate.stat().st_size <= TARGET_BLOB_LIMIT
-                and candidate.read_bytes() == trusted.read_bytes())
-    except OSError:
+                and candidate.read_bytes() == trusted.read_bytes()
+                and _read_target_blob(root, base, XCODE_RECIPE_PREFIX[-1],
+                                      {XCODE_RECIPE_PREFIX[-1]}) == trusted.read_bytes())
+    except (OSError, RouteError, subprocess.CalledProcessError):
         return False
 
 
@@ -4137,7 +4141,7 @@ def run_accepted_v2(args):
     report_digests = set()
     io_lock = threading.Lock()
     batch_groups = (_xcode_batch_groups(lanes) if args.collect_junit and skip_review is None
-                    and _xcode_adapter_matches(root) else [])
+                    and _xcode_adapter_matches(root, plan["base"]) else [])
     batch_by_lane = {lane["id"]: group for group in batch_groups for lane in group}
     batch_results = {}
     for idx, lane in enumerate(lanes, start=1):
@@ -4173,7 +4177,7 @@ def run_accepted_v2(args):
                 if lane["id"] in batch_by_lane:
                     group = batch_by_lane[lane["id"]]
                     if lane["id"] not in batch_results:
-                        if not _xcode_adapter_matches(root):
+                        if not _xcode_adapter_matches(root, plan["base"]):
                             raise RouteError("XCODE_BATCH_ADAPTER_CHANGED")
                         batch_outcome, reports, batch_digest = _run_xcode_batch(
                             idx, len(lanes), group, root, io_lock, report_root)
