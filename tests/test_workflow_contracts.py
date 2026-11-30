@@ -634,6 +634,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(example["mode"], "lightweight")
         self.assertNotIn("fallback_tests", example)
 
+    def test_proportional_verification_keeps_local_ci_and_audit_roles_distinct(self):
+        ci_skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")
+        route_ref = (ROOT / "skills/ci-governance/references/ci-routing.md").read_text(encoding="utf-8")
+        audit_skill = (ROOT / "skills/evidence-audit/SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Ordinary authorized local focused tests may run directly", ci_skill)
+        self.assertIn("Only formal `accepted-run` needs an accepted committed plan", ci_skill)
+        self.assertIn("not as extra routine Ready jobs", route_ref)
+        self.assertIn("Do not automatically prune selected lanes", route_ref)
+        self.assertIn("Do not rerun successful tests or independently expand the CI route", audit_skill)
+
     def test_evidence_audit_integrates_collateral_real_path_gate_and_threat_profiles(self):
         audit_skill = (ROOT / "skills/evidence-audit/SKILL.md").read_text(encoding="utf-8")
         for token in ("THREAT_PROFILE", "Collateral", "BLOCKING", "P0", "MINOR", "P2", "BACKLOG_NOTE"):

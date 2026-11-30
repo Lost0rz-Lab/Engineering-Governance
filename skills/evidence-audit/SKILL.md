@@ -21,7 +21,7 @@ Issue formal `PASS`, `PASS_WITH_FOLLOWUPS`, or `STOP` verdicts strictly from dir
 
 ## Inline diff, review & severity calibration workflow
 
-1. **Scope proportionally:** routine G1 self-check is not a formal audit. Reuse still-applicable evidence; inspect only affected claims and refresh live gates for the exact head. Two-round convergence applies to requested deep review or material rework, not every edit.
+1. **Scope proportionally:** routine G1 self-check is not a formal audit. Reuse still-applicable evidence; inspect only affected claims and refresh live gates for the exact head. Do not rerun successful tests or independently expand the CI route merely to issue a verdict; inspect the actual selection and request only missing or invalidated evidence. Two-round convergence applies to requested deep review or material rework, not every edit.
 2. **Bind identity, threat profile & independence:** state exact repo, base/head SHA or PR, active `THREAT_PROFILE` (`SERVICE_OR_UNTRUSTED_INPUT` default; `SANDBOXED_APP` when declared by project `AGENTS.md`), live host check state, and `AUDIT_INDEPENDENCE` (`SELF_CHECK | FRESH_CONTEXT | SEPARATE_AGENT | HUMAN`). Never count an implementation self-check as independent acceptance.
 3. **Collateral & root-vs-leaf check FIRST (before single-point findings):** inspect sibling entrypoints/screens sharing the state, whether only one leaf symptom was patched, upgrade/data-retention safety, and whether extra defensive layers create new bugs. Collateral regressions outrank isolated defects.
 4. **Real-path severity gate (`BLOCKING`/`P0`, `IMPORTANT`/`P1`, `MINOR`/`P2`):**

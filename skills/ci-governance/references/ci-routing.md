@@ -15,6 +15,14 @@ This is the current operational reference. Historical design decisions, migratio
 
 Classification: `preview --repo-root PROJECT --base BASE --head HEAD --config-source base`. For local inspection only, `--config-source file --worktree` can include uncommitted changes. Explicit base is required. The report is read-only stdout JSON, not execution authority. Use `import-only --repo-root PROJECT --base BASE --head HEAD` for separate Git-derived Python import-change evidence, not automatic lane substitution.
 
+## Proportional route maintenance
+
+- Start from actual workflow jobs, resolved commands and test targets on the accepted catalog. Separate path overlap, duplicated invocation, repeated test targets, environment setup and independent required checks; overlapping paths alone do not prove repeated tests.
+- Prefer one canonical lane for genuinely identical execution obligations, with the union of relevant path/status/Domain triggers and preserved stage, depth and dependency coverage. For partially overlapping suites, assign shared targets one owner, preserve each original affected route and verify relevant execution contexts; retain intentional independent checks. Inspect dynamic target lists from actual logs, not shell text alone.
+- Shared infrastructure must identify its actual consumers. Use explicit path-specific contract edges and integration triggers; do not replace a broad prerequisite fanout with another broad wildcard. Repeated setup is a separate runner-isolation concern, not grounds to drop a test.
+- Use existing coverage and redundancy inspection on demand during catalog maintenance, not as extra routine Ready jobs. Do not automatically prune selected lanes or impose new gates. During adoption, review the accepted candidate catalog and verify preserved obligations before changing the production pin.
+- Local developer tests, formal accepted execution and read-only audit are distinct. Reuse exact-identity execution receipts for verdicts; do not rerun successful checks merely to obtain a second review. Refresh evidence when the tested identity, obligation or execution context changes.
+
 ## EG-CI02 Domain plan preview (read-only)
 
 - `domain-plan --repo-root PROJECT --base BASE --head HEAD --config-source file --stage ready` reads the V2 Domain catalog and produces `EG_CI_DOMAIN_PLAN_PREVIEW_V1`. The existing `preview` command remains classification-only; The preview cannot execute commands.
