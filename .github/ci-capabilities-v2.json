@@ -143,6 +143,7 @@
       "scope": "affected",
       "paths": [
         "scripts/package-plugin.py",
+        "scripts/plugin-update.py",
         "plugin.json",
         ".agents/plugins/marketplace.json",
         "scripts/ci-unittest-junit.py",
