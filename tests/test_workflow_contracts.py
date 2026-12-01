@@ -791,6 +791,23 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Do not automatically prune selected lanes", route_ref)
         self.assertIn("Do not rerun successful tests or independently expand the CI route", audit_skill)
 
+    def test_optional_independent_review_preserves_required_gates(self):
+        workflow = (ROOT / "skills/engineering-workflow/SKILL.md").read_text()
+        handoff = (ROOT / "skills/engineering-workflow/references/execution-and-handoff.md").read_text()
+        audit = (ROOT / "skills/evidence-audit/SKILL.md").read_text()
+        contract = (ROOT / "skills/evidence-audit/references/audit-contract.md").read_text()
+        rules = (ROOT / "rules/AGENTS.md").read_text()
+        self.assertIn("never a plugin-imposed prerequisite", workflow)
+        self.assertIn("Review in place by default", handoff)
+        self.assertIn("`SELF_CHECK` is valid for formal evidence-based `PASS`", audit)
+        self.assertIn("unavailable optional independent review is not a required `UNKNOWN`", audit)
+        self.assertIn("Independence is provenance, not a default readiness gate.", contract)
+        self.assertIn("do not require an extra model or Agent", rules)
+        self.assertIn("required `UNKNOWN`, or failing host gate -> `STOP`", audit)
+        self.assertIn("Never count an implementation self-check as independent acceptance", audit)
+        self.assertIn("human acceptance and material-risk authorization remain binding", contract)
+        self.assertIn("Honor explicit user/project/host review requirements", audit)
+
     def test_evidence_audit_integrates_collateral_real_path_gate_and_threat_profiles(self):
         audit_skill = (ROOT / "skills/evidence-audit/SKILL.md").read_text(encoding="utf-8")
         for token in ("THREAT_PROFILE", "Collateral", "BLOCKING", "P0", "MINOR", "P2", "BACKLOG_NOTE"):

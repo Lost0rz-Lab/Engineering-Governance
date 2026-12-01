@@ -115,14 +115,14 @@ agy plugin disable engineering-governance
    - 后端服务、Web API、多租户系统、CLI、CI 脚本 / 打包器：保留默认 `Audit threat profile: SERVICE_OR_UNTRUSTED_INPUT`；
    - iOS / macOS / 桌面沙箱客户端应用：显式声明 `Audit threat profile: SANDBOXED_APP`（开启客户端真事件边界、防“哥斯拉”理论攻击过度收紧与两轮复审收敛）。
 2. **可选：接入便携式增量 CI 路由**：
-   原生 V2 适用于已验收的对应源码或发布版本。业务仓 CI 使用经独立核验的完整不可变 Workflow SHA；插件版本与业务仓 CI pin 分别管理。参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md)、[Catalog 示例](../skills/ci-governance/assets/examples/ci-capabilities.example.json) 与 [SHA 固定 caller](../skills/ci-governance/assets/examples/ci-caller.example.yml)。先审阅并提交正式 Catalog 到默认分支，再核验已提交的清单。示例命令必须替换为项目真实命令，不自动授权执行：
+   原生 V2 适用于已验收的对应源码或发布版本。业务仓 CI 使用经证据核验的完整不可变 Workflow SHA；插件版本与业务仓 CI pin 分别管理。参照 [ci-routing.md](../skills/ci-governance/references/ci-routing.md)、[Catalog 示例](../skills/ci-governance/assets/examples/ci-capabilities.example.json) 与 [SHA 固定 caller](../skills/ci-governance/assets/examples/ci-caller.example.yml)。先审阅并提交正式 Catalog 到默认分支，再核验已提交的清单。示例命令必须替换为项目真实命令，不自动授权执行：
 
 ```bash
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py discover --repo-root <PROJECT_ROOT>
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-v2-catalog --repo-root <PROJECT_ROOT>
 ```
 
-版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。v0.13.0 候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
+版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。已发布的 v0.13.0 绑定 `dca579042d0e34bcdcc87f6ed1978a839e446390`。v0.13.1 及后续候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace；当前 Agent 可进行证据核验，不强制另一个模型。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
 
 ---
 
@@ -149,6 +149,8 @@ python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts
 ---
 
 ## 7. 平滑升级、停用与回滚规范
+
+- **多宿主升级**：共享安装目录可采用 `releases/<version>/engineering-governance` 与稳定 `current` 链接，核验发布 ZIP 后原子切换链接，保留各宿主的启停设置。Claude 本地 Marketplace、Antigravity、Pi Package、Hermes 外部 Skills 若直接引用该稳定路径，重新加载后应发现新版；若宿主缓存独立安装副本，使用其原生更新功能。Codex 每个有效 Home（包括独立 Provider）需要刷新 Marketplace 并验证已安装版本/源 SHA；Web 插件需独立上传同一已验收发布包。仅更新共享目录不代表所有缓存或 Web 已升级。分别核验发现、启停状态与源身份，不自动修改业务仓 CI pin。
 
 - **升级到新发布版本**：在源码仓拉取目标 Tag（以已核实的 Release 为准）后，直接复用同一 `--stage-dir <PLUGINS_PARENT_DIR>/engineering-governance` 执行 [package-plugin.py](../scripts/package-plugin.py)。脚本会校验证明身份的 `PREVIEW_SOURCE_SHA.txt` / `plugin.json` 并安全原地替换插件内容，同时保留用户在宿主 `config.json` 中的启停配置。
 - **临时停用**：使用宿主原生的插件开关（如 `agy plugin disable engineering-governance`）或移除 `plugins.json` 注册项即可即时卸载，不改动任何业务代码仓库。

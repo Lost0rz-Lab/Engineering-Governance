@@ -13,7 +13,7 @@ This reference governs how authorized `engineering-workflow` tasks split executi
 
 Do not spawn Sub Agents merely to split sequential thinking or simulate progress. When a delegated unit fails, inspect its evidence and retry or fix only the failing boundary.
 
-- **Delegated review:** when formal audit is required, hand off the exact target and threat profile to `evidence-audit`; reuse applicable evidence and follow its convergence rule. Do not mandate separate review rounds for ordinary implementation.
+- **Review in place by default:** when formal audit is required, apply `evidence-audit` in the current session with the exact target and threat profile; reuse applicable evidence and follow its convergence rule. Delegate only when useful and available or explicitly required by the user/project/host. No separate model, Agent, fresh context or additional review round is required merely to continue ordinary delivery.
 
 ## 2. Intra-session Plan-to-Execute handoff
 
