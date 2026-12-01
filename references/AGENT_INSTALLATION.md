@@ -156,6 +156,21 @@ python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts
 - **临时停用**：使用宿主原生的插件开关（如 `agy plugin disable engineering-governance`）或移除 `plugins.json` 注册项即可即时卸载，不改动任何业务代码仓库。
 - **回滚**：在源码仓切回上一稳定 Tag（例如在独立干净的源码工作区切换到已验证的 `v0.12.0`），重新执行一次 `--stage-dir` 构建覆盖即可，详情规则另见 [README.md](../README.md) 与 [SKILL_ENGINEERING.md](SKILL_ENGINEERING.md)。
 
+
+### 统一共享目录更新入口
+
+在已验收的源码 checkout 执行（需要已授权的 `gh`、Python 3；不启动后台服务）：
+
+```bash
+python3 scripts/plugin-update.py update
+python3 scripts/plugin-update.py status --host "shared=$HOME/.local/share/engineering-governance/current"
+python3 scripts/plugin-update.py rollback --tag v0.13.0
+```
+
+默认根目录为 `~/.local/share/engineering-governance`；也可显式指定 `--root`。更新从正式 Release 下载并核对 GitHub asset SHA256、Tag、三份 manifest、七域及源码 SHA，保留版本目录，原子切换 `current` 链接。回滚只激活已保存且仍与正式发布一致的版本；不删除旧版本或覆盖宿主设置。
+
+将支持共享挂载的宿主一次性指向 `current`（Skills-only 宿主使用 `current/skills`）。`status --host NAME=PATH` 只验证明确给定的完整插件目录或其链接；不扫描凭据、不修改 Codex Home 或宿主设置、不声明实际运行时已加载。独立缓存、Skills-only 挂载及 Web 插件仍须宿主原生刷新、回读和新会话冒烟验证。业务仓 CI pin 独立管理。未列出的宿主不会被判定为 PASS。
+
 ## Historical organization migration (v0.11.2 source)
 
 The canonical source after transfer is `https://github.com/Lost0rz-Lab/Engineering-Governance`. The transfer is complete; the migration source version was not a verified published release. Preserve historical tags; do not recreate or move old tags. The historical V1 workflow accepted the original and destination identities. Native V2 uses its own accepted-ref and exact-SHA contract. Consumers must explicitly update their reusable workflow and checkout references; GitHub Actions does not redirect old reusable workflow references. Existing installations remain usable as local bundles, but upgrade sources must be changed after transfer. Refresh the marketplace pin only after the target runtime commit is accepted; preserve that commit's ancestry.
