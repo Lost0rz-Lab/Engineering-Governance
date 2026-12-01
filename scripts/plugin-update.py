@@ -95,6 +95,7 @@ def check_bundle(bundle, files):
 
 
 def installed(root, identity):
+    require(not (root / "releases").is_symlink(), "Release parent must not be a symlink")
     folder = root / "releases" / identity["tag"]
     require(not folder.is_symlink(), "Release directory must not be a symlink")
     archive = folder / identity["name"]
