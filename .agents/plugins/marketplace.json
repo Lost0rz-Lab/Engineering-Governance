@@ -9,7 +9,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/Lost0rz-Lab/Engineering-Governance.git",
-        "ref": "dca579042d0e34bcdcc87f6ed1978a839e446390"
+        "ref": "ffc1c83f860e1500b019f7054ea12893c0839275"
       },
       "policy": {
         "installation": "AVAILABLE",
