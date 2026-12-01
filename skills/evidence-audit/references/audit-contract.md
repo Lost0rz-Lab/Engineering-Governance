@@ -11,6 +11,8 @@ Load when `evidence-audit` performs `DEEP_PROVENANCE_OR_CI_AUDIT` (`CI`, `RELEAS
 
 Bind every verdict to the exact target being claimed (`repo`, `base`/`head` or merge commit SHA, PR number, workflow run/job ID, or artifact SHA256) and state `AUDIT_INDEPENDENCE` (`SELF_CHECK | FRESH_CONTEXT | SEPARATE_AGENT | HUMAN`). Never transfer `PASS` from an older commit unless semantic equivalence is explicitly established, and never count an implementation self-check as independent or human acceptance.
 
+A current-session `SELF_CHECK` may issue formal `PASS` or `PASS_WITH_FOLLOWUPS` when the required evidence and live host gates support it. Independent review is optional by default, including PR and release provenance review; do not mark `STOP` or request a different model solely because another reviewer is unavailable. Explicit user/project/host review requirements, actual required approvals, human acceptance and material-risk authorization remain binding. Independence is provenance, not a default readiness gate.
+
 Keep action risk (`G0`–`G3`) separate from verification depth (`V0`–`V3`).
 
 ## 3. Audit profile checklists

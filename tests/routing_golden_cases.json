@@ -246,5 +246,16 @@
     ],
     "expected_submode": "DIFF_OR_PR_AUDIT",
     "max_extra_reads": 0
+  },
+  {
+    "id": "audit-pr-single-agent",
+    "prompt": "I have no second model. Review this PR in the current session and give a formal readiness verdict from the exact diff and live CI gates; do not claim independent review.",
+    "expected_primary_skill": "evidence-audit",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "ci-governance"
+    ],
+    "expected_submode": "DIFF_OR_PR_AUDIT",
+    "max_extra_reads": 0
   }
 ]

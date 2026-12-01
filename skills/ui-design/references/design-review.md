@@ -51,4 +51,4 @@ After fixing open `Blocking`/`Major` findings, re-render affected surfaces and r
 
 1. If any `Blocking` or `Major` finding remains open, set `INTERNAL_VISUAL_REVIEW: BLOCKED` and do not close until fixed and re-rendered. Once clean, confirm final implementation identity matches the design specification and user task with zero visual/a11y regressions.
 2. Close internal visual review (`INTERNAL_VISUAL_REVIEW: PASS | BLOCKED | LIMITED_BY_EVIDENCE`), keeping `HUMAN_UI_ACCEPTANCE: PENDING` whenever human sign-off is required (any later material UI edit invalidates a prior human `PASS`).
-3. A formal independent release/readiness verdict belongs to `evidence-audit` when requested.
+3. A formal release/readiness verdict belongs to `evidence-audit` when requested; current-session evidence review is valid, independent review is optional by default.

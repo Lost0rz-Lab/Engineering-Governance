@@ -23,6 +23,8 @@ Modular AI engineering **Skills, methods, and proportional verification**—stru
 - **Action risk (`G0`–`G3`):** `G0` read-only; `G1` localized recoverable fix; `G2` cross-module/contract edit (verify caller compatibility + `V2` integration); `G3` privilege, secrets, security trust, destructive data, or irreversible prod effects (pause for explicit owner confirmation).
 - **Test cadence (`V0`–`V3`):** native V2 separates explicit preview scopes (including focused and full) from accepted committed affected plans (milestone/ready). Stage, path, change status, Domain and declared prerequisites determine selection; full scope is explicit, not a fallback. `supersedes` is review evidence, not automatic execution pruning. The six production consumers (Merloom, VideoWorkflowLab, Gift, FloatTabs, RemoteOrbit and LibreTV) have adopted native V2. Existing immutable pins remain project-owned; standalone infrastructure and release checks are not additional V2 routers. See [the consumer inventory](examples/README.md).
 
+- **Review independence:** current-session `SELF_CHECK` can support formal evidence-based readiness and release verdicts; separate-model review is optional unless explicitly required by user/project/host. Missing an optional reviewer never blocks delivery. Required evidence, host checks, authorization and human acceptance remain binding.
+
 ## Standard Toggleable Plugin Installation
 
 Build a deterministic, symlink-safe runtime archive or standalone directory with `python3 scripts/package-plugin.py` (packages `plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/plugin.json`, `rules/AGENTS.md`, and `skills/**` without repo tests or `archive/**`):

@@ -1,6 +1,6 @@
 # Native V2 CI routing
 
-This is the current operational reference. Historical design decisions, migration probes, run receipts and RA-01–RA-11 cleanup evidence remain in the [previous immutable revision](https://github.com/Lost0rz-Lab/Engineering-Governance/blob/2b683c75397e02d6b642eaf06cbf848cd89dbaf0/skills/ci-governance/references/ci-routing.md). The native V2 source targets `v0.13.0`. A manifest version or source commit is not a published plugin release: verify the matching GitHub Release, exact source SHA and artifact digest before plugin installation. Consumer CI migration is separately bound to reviewed immutable workflow commits. At candidate preparation the last published release was `v0.12.0`. Do not install legacy workflows from this tree.
+This is the current operational reference. Historical design decisions, migration probes, run receipts and RA-01–RA-11 cleanup evidence remain in the [previous immutable revision](https://github.com/Lost0rz-Lab/Engineering-Governance/blob/2b683c75397e02d6b642eaf06cbf848cd89dbaf0/skills/ci-governance/references/ci-routing.md). The native V2 source targets `v0.13.1` (audit policy clarification; CI engine unchanged). A manifest version or source commit is not a published plugin release: verify the matching GitHub Release, exact source SHA and artifact digest before plugin installation. Consumer CI migration is separately bound to reviewed immutable workflow commits. At candidate preparation the last published release was `v0.12.0`. Do not install legacy workflows from this tree.
 
 ## Adoption and trust boundary
 
@@ -12,7 +12,7 @@ Use one accepted catalog and one ordinary CI execution owner per repository. Kee
 4. Choose the execution profile. The [SHA-pinned Hosted caller](../assets/examples/ci-caller.example.yml) supports internal default-branch Ready PRs with one fixed runner platform (Linux by default or reviewed `with: hosted_runner: macos-26`); external forks are plan-only. This starter is intentionally Ready-only; the newer Hosted reusable workflow supports accepted-main push and explicit manual scopes as described below. Preserve existing push/manual/release obligations when selecting a production caller. For private macOS consumers, use the separately reviewed private profile below; repository identity, runner-group admission and supported events must be established before cutover. Do not silently substitute a different platform or broaden runner permissions.
 5. Switch the ordinary CI caller and retire the superseded executor/catalog/Shadow in one reviewed cutover after the V2 catalog is accepted. Keep independent provider, cross-repository, platform acceptance and publish/release jobs where they protect distinct obligations. Preserve existing required checks where available; when not available, apply the established reviewed CI-before-merge process. Verify actual Ready execution and the preserved main/manual paths. Remove migration-only jobs after their evidence is recorded. Never use green plan-only/collection-only results as proof of executed tests.
 
-Catalog changes require independent review of candidate bytes; commands come from the accepted baseline. An immutable workflow source pin is not a packaged plugin release. Onboarding does not create a second CI router, permanent Shadow, new recurring approval, or additional routine audit jobs.
+Catalog changes require review of exact candidate bytes; commands come from the accepted baseline. The current Agent may review the evidence; a separate model is not required by the plugin. Preserve the repository administrator's review declaration and all existing execution trust boundaries. An immutable workflow source pin is not a packaged plugin release. Onboarding does not create a second CI router, permanent Shadow, new recurring approval, or additional routine audit jobs.
 
 ### Domain catalog starter
 
@@ -375,7 +375,7 @@ A repository administrator may set `EG_V2_CATALOG_REVIEW` to `BASE_SHA:PR_HEAD_S
 
 ### First-module onboarding (reviewed isolated evidence)
 
-For an internal PR adding genuinely new, previously unmapped regular paths, the reviewed catalog can expose a `catalog_onboarding` scope in the accepted-plan report. The ordinary three-field declaration does not waive these gaps. A repository administrator may extend the same declaration to eight fields only after independently reviewing isolated Hosted results for the exact tested merge tree and all enumerated paths/lanes:
+For an internal PR adding genuinely new, previously unmapped regular paths, the reviewed catalog can expose a `catalog_onboarding` scope in the accepted-plan report. The ordinary three-field declaration does not waive these gaps. A repository administrator may extend the same declaration to eight fields only after reviewing isolated Hosted results for the exact tested merge tree and all enumerated paths/lanes:
 
 ```text
 BASE_SHA:PR_HEAD_SHA:CATALOG_SHA256:TESTED_TREE_SHA:RUN_ID:RUN_ATTEMPT:ARTIFACT_ID:SCOPE_SHA256
