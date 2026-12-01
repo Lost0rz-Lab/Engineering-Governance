@@ -240,7 +240,13 @@ class SharedUpdateTests(unittest.TestCase):
         updater = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(updater)
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "managed"
+            # macOS /var and /private/var aliases must behave identically.
+            # Exercise a real symlinked parent on Linux CI as well.
+            canonical_parent = Path(tmp).resolve() / "real-parent"
+            canonical_parent.mkdir()
+            alias = Path(tmp) / "alias-parent"
+            alias.symlink_to(canonical_parent, target_is_directory=True)
+            root = alias / "managed"
             artifacts = Path(tmp) / "artifacts"
             artifacts.mkdir()
             identities = []
@@ -264,6 +270,7 @@ class SharedUpdateTests(unittest.TestCase):
             with patch.object(updater, "gh", side_effect=fake_gh):
                 old = updater.install(root, identities[0])
                 new = updater.install(root, identities[1])
+                self.assertEqual(new, canonical_parent / "managed" / "releases" / "v0.13.1" / "engineering-governance")
                 self.assertEqual((root / "current").resolve(), new)
                 self.assertEqual(updater.install(root, identities[1]), new)
                 with patch.object(updater, "release", side_effect=lambda tag=None:
