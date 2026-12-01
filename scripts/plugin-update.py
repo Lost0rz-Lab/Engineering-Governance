@@ -95,6 +95,7 @@ def check_bundle(bundle, files):
 
 
 def installed(root, identity):
+    root = root.expanduser().resolve()
     require(not (root / "releases").is_symlink(), "Release parent must not be a symlink")
     folder = root / "releases" / identity["tag"]
     require(not folder.is_symlink(), "Release directory must not be a symlink")
@@ -107,6 +108,7 @@ def installed(root, identity):
 
 
 def activate(root, bundle):
+    root = root.expanduser().resolve()
     current = root / "current"
     require(not current.exists() or current.is_symlink(), "Refusing to replace non-link current")
     with tempfile.TemporaryDirectory(dir=root) as temp:
@@ -116,6 +118,7 @@ def activate(root, bundle):
 
 
 def install(root, identity):
+    root = root.expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     releases = root / "releases"
     require(not releases.is_symlink(), "Release parent must not be a symlink")
@@ -144,6 +147,7 @@ def install(root, identity):
 
 
 def status(root, hosts):
+    root = root.expanduser().resolve()
     latest = release()
     current = root / "current"
     require(current.is_symlink(), "No managed current link")
