@@ -231,5 +231,84 @@ class PluginPackagingTests(unittest.TestCase):
         return mod
 
 
+
+class SharedUpdateTests(unittest.TestCase):
+    def test_install_status_rollback_and_drift(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("eg_update", ROOT / "scripts/plugin-update.py")
+        updater = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(updater)
+        with tempfile.TemporaryDirectory() as tmp:
+            # macOS /var and /private/var aliases must behave identically.
+            # Exercise a real symlinked parent on Linux CI as well.
+            canonical_parent = Path(tmp).resolve() / "real-parent"
+            canonical_parent.mkdir()
+            alias = Path(tmp) / "alias-parent"
+            alias.symlink_to(canonical_parent, target_is_directory=True)
+            root = alias / "managed"
+            artifacts = Path(tmp) / "artifacts"
+            artifacts.mkdir()
+            identities = []
+            for version, source in (("0.13.0", "a" * 40), ("0.13.1", "b" * 40)):
+                name = f"engineering-governance-web-preview-{version}-{source[:12]}.zip"
+                archive = artifacts / name
+                with zipfile.ZipFile(archive, "w") as z:
+                    for manifest in updater.MANIFESTS:
+                        z.writestr(manifest, json.dumps({"name": "engineering-governance", "version": version}))
+                    z.writestr("PREVIEW_SOURCE_SHA.txt", source + "\n")
+                    z.writestr("rules/AGENTS.md", "rules")
+                    for domain in updater.DOMAINS:
+                        z.writestr(f"skills/{domain}/SKILL.md", domain)
+                identities.append({"tag": "v" + version, "sha": source, "name": name,
+                                   "digest": hashlib.sha256(archive.read_bytes()).hexdigest()})
+            def fake_gh(*args):
+                name = args[args.index("--pattern") + 1]
+                dest = Path(args[args.index("--dir") + 1])
+                shutil.copy2(artifacts / name, dest / name)
+                return ""
+            with patch.object(updater, "gh", side_effect=fake_gh):
+                old = updater.install(root, identities[0])
+                new = updater.install(root, identities[1])
+                self.assertEqual(new, canonical_parent / "managed" / "releases" / "v0.13.1" / "engineering-governance")
+                self.assertEqual((root / "current").resolve(), new)
+                self.assertEqual(updater.install(root, identities[1]), new)
+                with patch.object(updater, "release", side_effect=lambda tag=None:
+                                  identities[1] if tag is None or tag == identities[1]["tag"] else identities[0]), \
+                     patch.object(updater, "gh", return_value=json.dumps({"plugins": [
+                         {"name": "engineering-governance", "source": {"ref": identities[1]["sha"]}}]})):
+                    self.assertEqual(updater.status(root, [("host", new)]), 0)
+                    updater.activate(root, updater.installed(root, identities[0])[0])
+                    self.assertEqual((root / "current").resolve(), old)
+                    self.assertEqual(updater.status(root, []), 1)
+                (new / "rules/AGENTS.md").write_text("drift")
+                with self.assertRaises(ValueError):
+                    updater.install(root, identities[1])
+                self.assertEqual((root / "current").resolve(), old)
+                bad = dict(identities[0], digest="0" * 64)
+                with self.assertRaises(ValueError):
+                    updater.installed(root, bad)
+                self.assertEqual((root / "current").resolve(), old)
+
+    def test_archive_rejects_traversal_and_symlink(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("eg_update", ROOT / "scripts/plugin-update.py")
+        updater = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(updater)
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "bad.zip"
+            for name, symlink in (("../outside", False), ("skills/architecture/link", True)):
+                with self.subTest(name=name):
+                    with zipfile.ZipFile(archive, "w") as z:
+                        info = zipfile.ZipInfo(name)
+                        if symlink:
+                            info.create_system = 3
+                            info.external_attr = 0o120777 << 16
+                        z.writestr(info, "bad")
+                    identity = {"digest": hashlib.sha256(archive.read_bytes()).hexdigest()}
+                    with self.assertRaises(ValueError):
+                        updater.archive_files(archive, identity)
+
+
 if __name__ == "__main__":
     unittest.main()
