@@ -4916,6 +4916,44 @@ class AcceptedRunTests(unittest.TestCase):
             else:
                 self.assertEqual(denied.returncode, 2)
 
+            # Exercise diagnostics against real Git events for ineligible lanes.
+            def inspect(old, new):
+                head = git("rev-parse", "HEAD")
+                changed, entries = ci._committed_name_status_snapshot(root, base, head)
+                events = ci.preview_change_events(root, base, head, changed, entries=entries)
+                cls = {"changes": [{"path": p, "change_events": e}
+                                   for p, e in events.items()]}
+                result = {"selected_lane_ids": ["keep", "retired-runtime"],
+                          "mapping_issues": [], "plan_status": "READY_FOR_HOST_REVIEW",
+                          "lane_specs": [{"id": "keep"}, {"id": "retired-runtime"}]}
+                report = ci._catalog_retirement_diagnostics(
+                    root, base, head, old, new, hashlib.sha256(catalog_path.read_bytes()).hexdigest(),
+                    cls, result)
+                self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+                self.assertEqual(report["selected_lane_ids"], ["keep", "retired-runtime"])
+                self.assertEqual(report["lane_specs"], [])
+                return report["catalog_retirement"]["scope"]["retired_lanes"][0]
+
+            partial = copy.deepcopy(accepted)
+            partial["tests"][1]["command"].extend(["--file", keep])
+            row = inspect(partial, candidate)
+            self.assertEqual(row["missing_targets"], [retired])
+            self.assertIn("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS", row["blockers"])
+            dependent = copy.deepcopy(accepted)
+            dependent["tests"][0]["requires"] = ["retired-runtime"]
+            row = inspect(dependent, candidate)
+            self.assertEqual(row["retained_dependents"], ["keep"])
+            self.assertIn("RETAINED_DEPENDENT_LANE", row["blockers"])
+
+            git("checkout", "--detach", base)
+            git("mv", retired, replacement)
+            catalog_path.write_text(json.dumps(candidate))
+            git("add", "-A")
+            git("commit", "-qm", "rename is not a retirement")
+            row = inspect(accepted, candidate)
+            self.assertEqual(row["exact_deleted_targets"], [])
+            self.assertIn("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS", row["blockers"])
+
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
         import hashlib
