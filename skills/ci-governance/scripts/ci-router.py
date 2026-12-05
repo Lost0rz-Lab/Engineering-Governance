@@ -3848,9 +3848,19 @@ def _catalog_retirement_diagnostics(repo, base, head, config, proposed, reviewed
                      "retained_dependents": dependents, "blockers": blockers})
     if not rows:
         return result
+    retired_ids = {row["lane_id"] for row in rows}
+    # Bind the entire candidate inventory, not just the newly added lane.
+    # Candidate commands are review data: never copy them into lane_specs.
+    required_candidate_lanes = sorted(
+        lane["id"] for lane in proposed["tests"] if "ready" in _domain_preview_stages(lane))
     scope = {"base": base, "tested_tree": git(repo, "rev-parse", head + "^{tree}").decode().strip(),
              "candidate_catalog_sha256": reviewed,
              "retired_lanes": sorted(rows, key=lambda row: row["lane_id"]),
+             "retained_accepted_lane_ids": [lid for lid in result["selected_lane_ids"]
+                                             if lid not in retired_ids],
+             "required_candidate_lane_ids": required_candidate_lanes,
+             "candidate_tracked_node_tests": sorted(p for p in new_paths
+                 if re.fullmatch(r"tests/[A-Za-z0-9_.-]+\\.test\\.js", p)),
              "new_candidate_lane_ids": sorted(proposed_ids -
                                               {lane["id"] for lane in config["tests"]})}
     result["catalog_retirement"] = {
