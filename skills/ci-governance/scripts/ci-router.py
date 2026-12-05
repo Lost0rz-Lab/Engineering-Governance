@@ -3824,7 +3824,7 @@ def _catalog_retirement_diagnostics(repo, base, head, config, proposed, reviewed
             continue
         targets = args[1::2]
         if (len(set(targets)) != len(targets)
-                or any(not re.fullmatch(r"tests/[A-Za-z0-9_.-]+\\.test\\.js", p)
+                or any(not re.fullmatch(r"tests/[A-Za-z0-9_.-]+\.test\.js", p)
                        for p in targets)):
             continue
         missing = sorted(set(targets) - new_paths)
@@ -3860,7 +3860,7 @@ def _catalog_retirement_diagnostics(repo, base, head, config, proposed, reviewed
                                              if lid not in retired_ids],
              "required_candidate_lane_ids": required_candidate_lanes,
              "candidate_tracked_node_tests": sorted(p for p in new_paths
-                 if re.fullmatch(r"tests/[A-Za-z0-9_.-]+\\.test\\.js", p)),
+                 if re.fullmatch(r"tests/[A-Za-z0-9_.-]+\.test\.js", p)),
              "new_candidate_lane_ids": sorted(proposed_ids -
                                               {lane["id"] for lane in config["tests"]})}
     result["catalog_retirement"] = {
