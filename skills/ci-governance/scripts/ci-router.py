@@ -3791,6 +3791,78 @@ def _reviewed_onboarding(repo, base, head, config, filters, cls, proposed, revie
     return accepted
 
 
+def _catalog_retirement_diagnostics(repo, base, head, config, proposed, reviewed,
+                                    cls, result, *, tree_reads=None):
+    """Identify dead accepted Node targets; never authorize retirement here.
+
+    The proposed catalog and the deletion inventory are review data only.
+    Keep accepted lane selection intact and fail closed before execution.
+    """
+    if config.get("adapter") != "node" or proposed.get("adapter") != "node":
+        return result
+    selected = set(result["selected_lane_ids"])
+    proposed_ids = {lane["id"] for lane in proposed["tests"]}
+    records = {row["path"]: row for row in cls["changes"]}
+    old_paths, old_special = tracked_entries(repo, base, tree_reads=tree_reads)
+    new_paths, _ = tracked_entries(repo, head, tree_reads=tree_reads)
+    old_regular = set(old_paths) - set(old_special)
+    new_paths = set(new_paths)
+    prefix = ["python3", "-I", "-B", ".github/ci/ci-node-junit.py"]
+    rows = []
+    for lane in config["tests"]:
+        lane_id = lane["id"]
+        if lane_id not in selected or lane_id in proposed_ids:
+            continue
+        command = lane["command"]
+        if command[:4] != prefix:
+            continue
+        args = command[4:]
+        if args[:1] == ["--npm-ci"]:
+            args = args[1:]
+        if (not args or len(args) % 2
+                or any(flag != "--file" for flag in args[::2])):
+            continue
+        targets = args[1::2]
+        if (len(set(targets)) != len(targets)
+                or any(not re.fullmatch(r"tests/[A-Za-z0-9_.-]+\\.test\\.js", p)
+                       for p in targets)):
+            continue
+        missing = sorted(set(targets) - new_paths)
+        if not missing:
+            continue
+        deleted = [p for p in missing if p in old_regular
+                   and records.get(p, {}).get("change_events") ==
+                   [{"status": "deleted", "git_status": "D"}]]
+        dependents = sorted(other["id"] for other in config["tests"]
+                            if lane_id in other.get("requires", [])
+                            and other["id"] in proposed_ids)
+        blockers = []
+        if set(deleted) != set(targets):
+            blockers.append("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS")
+        if dependents:
+            blockers.append("RETAINED_DEPENDENT_LANE")
+        if lane.get("setup") or lane.get("cwd", ".") != "." or lane.get("requires"):
+            blockers.append("NON_STANDALONE_RECIPE")
+        rows.append({"lane_id": lane_id, "accepted_targets": sorted(targets),
+                     "missing_targets": missing, "exact_deleted_targets": deleted,
+                     "retained_dependents": dependents, "blockers": blockers})
+    if not rows:
+        return result
+    scope = {"base": base, "tested_tree": git(repo, "rev-parse", head + "^{tree}").decode().strip(),
+             "candidate_catalog_sha256": reviewed,
+             "retired_lanes": sorted(rows, key=lambda row: row["lane_id"]),
+             "new_candidate_lane_ids": sorted(proposed_ids -
+                                              {lane["id"] for lane in config["tests"]})}
+    result["catalog_retirement"] = {
+        "scope": scope, "scope_sha256": _onboarding_scope_digest(scope),
+        "review_status": "TRANSITION_REQUIRED",
+        "candidate_recipes_executed": False, "merge_authority": "NONE"}
+    result["mapping_issues"].append({"code": "V2_CATALOG_RETIREMENT_TRANSITION_REQUIRED"})
+    result["plan_status"] = "BLOCKED_REVIEW"
+    result["lane_specs"] = []
+    return result
+
+
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
     accepted_main = getattr(args, "accepted_main", False)
@@ -3904,6 +3976,9 @@ def run_accepted_v2_plan(args):
         if args.source_trust == "internal" and args.stage == "ready" and (result["mapping_issues"] or onboarding):
             result = _reviewed_onboarding(repo, base, head, config, filters, cls, proposed,
                                           reviewed, result, args.stage, onboarding)
+        if args.source_trust == "internal" and args.stage == "ready":
+            result = _catalog_retirement_diagnostics(repo, base, head, config, proposed,
+                                                     reviewed, cls, result, tree_reads=tree_reads)
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
