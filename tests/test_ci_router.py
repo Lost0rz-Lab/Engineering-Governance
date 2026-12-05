@@ -4903,6 +4903,9 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(report["lane_specs"], [])
             review = report["catalog_retirement"]
             self.assertEqual(review["scope"]["new_candidate_lane_ids"], ["docker-runtime"])
+            self.assertEqual(review["scope"]["retained_accepted_lane_ids"], ["keep"])
+            self.assertEqual(review["scope"]["required_candidate_lane_ids"], ["docker-runtime", "keep"])
+            self.assertEqual(review["scope"]["candidate_tracked_node_tests"], [keep, replacement])
             self.assertNotEqual(review["scope_sha256"], previous_scope)
             self.assertEqual(review["scope_sha256"], ci._onboarding_scope_digest(review["scope"]))
             # An arbitrary evidence reference must never authorize retirement.
