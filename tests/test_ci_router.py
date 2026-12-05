@@ -4866,10 +4866,25 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertIn("retired-runtime", report["selected_lane_ids"])
             self.assertFalse((root / retired).exists())
             self.assertFalse(report["execution_allowed"])
-            if report["lane_specs"]:
-                selected = {row["id"]: row for row in report["lane_specs"]}
-                self.assertEqual(selected["retired-runtime"]["command"],
-                                 accepted["tests"][1]["command"])
+            self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+            self.assertEqual(report["lane_specs"], [])
+            self.assertIn({"code": "V2_CATALOG_RETIREMENT_TRANSITION_REQUIRED"},
+                          report["mapping_issues"])
+            review = report["catalog_retirement"]
+            self.assertEqual(review["review_status"], "TRANSITION_REQUIRED")
+            self.assertEqual(review["scope"]["retired_lanes"], [{
+                "lane_id": "retired-runtime", "accepted_targets": [retired],
+                "missing_targets": [retired], "exact_deleted_targets": [retired],
+                "retained_dependents": [], "blockers": []}])
+            self.assertEqual(review["scope"]["new_candidate_lane_ids"], [])
+            self.assertEqual(review["scope"]["base"], base)
+            self.assertEqual(review["scope"]["tested_tree"], git("rev-parse", "HEAD^{tree}"))
+            self.assertEqual(review["scope"]["candidate_catalog_sha256"], reviewed)
+            self.assertEqual(review["scope_sha256"], ci._onboarding_scope_digest(review["scope"]))
+            self.assertFalse(review["candidate_recipes_executed"])
+            self.assertEqual(review["merge_authority"], "NONE")
+            self.assertTrue(ci.accepted_plan_digest_valid(report))
+            previous_scope = review["scope_sha256"]
             # First-module onboarding cannot remove the accepted retired lane.
             candidate["tests"].append(lane("docker-runtime", replacement, [replacement]))
             (root / replacement).write_text("export {};\n")
@@ -4884,6 +4899,22 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertNotIn("docker-runtime", report["selected_lane_ids"])
             self.assertFalse(report["catalog_change_review"]["candidate_catalog_recipes_selected"])
             self.assertFalse(report["execution_allowed"])
+            self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+            self.assertEqual(report["lane_specs"], [])
+            review = report["catalog_retirement"]
+            self.assertEqual(review["scope"]["new_candidate_lane_ids"], ["docker-runtime"])
+            self.assertNotEqual(review["scope_sha256"], previous_scope)
+            self.assertEqual(review["scope_sha256"], ci._onboarding_scope_digest(review["scope"]))
+            # An arbitrary evidence reference must never authorize retirement.
+            forged = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            denied = plan("--reviewed-catalog-sha256", reviewed,
+                          "--reviewed-onboarding-evidence", forged)
+            if denied.returncode == 0:
+                blocked = json.loads(denied.stdout)
+                self.assertEqual(blocked["plan_status"], "BLOCKED_REVIEW")
+                self.assertEqual(blocked["lane_specs"], [])
+            else:
+                self.assertEqual(denied.returncode, 2)
 
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
