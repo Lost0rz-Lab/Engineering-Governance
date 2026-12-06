@@ -5015,6 +5015,69 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(row["exact_deleted_targets"], [])
             self.assertIn("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS", row["blockers"])
 
+    def test_retirement_protected_deletion_requires_retained_minimum_depth(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            (root / "tests").mkdir()
+            path = root / ".github/ci-capabilities-v2.json"
+            keep = "tests/keep.test.js"
+            retired = "tests/retired.test.js"
+            (root / keep).write_text("export const keep = 1;\n")
+            (root / retired).write_text("export const retired = 2;\n")
+            (root / "package.json").write_text("{}")
+            def lane(name, tier, target):
+                return {"id": name, "tier": tier, "scope": "affected",
+                        "paths": [".github/**", target, "package.json"],
+                        "runner": ["ubuntu-latest"],
+                        "command": ["python3", "-I", "-B", ".github/ci/ci-node-junit.py",
+                                    "--file", target]}
+            accepted = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                        "adapter": "node", "tests": [
+                            lane("keep", "V1", keep), lane("retired", "V2", retired)]}
+            path.write_text(json.dumps(accepted))
+            git("add", "-A")
+            git("commit", "-qm", "accepted")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            git("rm", retired, "package.json")
+            # The candidate is internally mapped but no retained accepted
+            # recipe meets the original V2 dependency deletion floor.
+            replacement = "tests/replacement.test.js"
+            (root / replacement).write_text("export const replacement = 'different';\n")
+            proposal = dict(accepted, tests=[accepted["tests"][0],
+                                             lane("replacement", "V2", replacement)])
+            path.write_text(json.dumps(proposal))
+            git("add", "-A")
+            git("commit", "-qm", "proposal")
+            head = git("rev-parse", "HEAD")
+            reviewed = hashlib.sha256(path.read_bytes()).hexdigest()
+            args = [sys.executable, "-I", "-B", str(SCRIPT), "accepted-plan",
+                    "--repo-root", str(root), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--stage", "ready",
+                    "--reviewed-catalog-sha256", reviewed]
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            plan = json.loads(proc.stdout)
+            review = plan["catalog_retirement"]
+            self.assertIn("RETIREMENT_PROTECTED_REMOVAL:package.json",
+                          review["scope"]["transition_blockers"])
+            self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
+            evidence = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            proc = subprocess.run(args + ["--reviewed-retirement-evidence", evidence],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("V2_RETIREMENT_TRANSITION_INELIGIBLE", proc.stderr)
+
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
         import hashlib

@@ -3965,7 +3965,8 @@ def _reviewed_retirement(repo, base, head, config, proposed, reviewed, cls,
                         or old["change_events"] != [{"status": "deleted", "git_status": "D"}]):
                     blockers.append("RETIREMENT_NONEXACT_REMOVAL:" + p)
                 if ({old["kind"], *old["impact_flags"]} & protected
-                        and not retained_matches):
+                        and not any(int(accepted_lanes[lid]["tier"][1]) >= int(impact["minimum_level"][1])
+                                    for lid in retained_matches)):
                     blockers.append("RETIREMENT_PROTECTED_REMOVAL:" + p)
                 path_reviews.append({"path": p, "kind": "EXACT_DELETION",
                                      "retired_lane_ids": sorted(retired_matches),
