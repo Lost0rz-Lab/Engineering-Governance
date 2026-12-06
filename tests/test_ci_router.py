@@ -4367,6 +4367,13 @@ class V2HostedExecutionTests(unittest.TestCase):
             self.assertFalse(review["candidate_catalog_recipes_selected"])
             self.assertFalse((Path(d) / "proposed-ran").exists())
             self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+            # A retirement declaration is separately typed and must not turn
+            # an ordinary catalog review into an executable retirement plan.
+            for suffix in (":other:" + "a"*40 + ":1:1:1:" + "b"*64,
+                           ":retirement:" + "a"*40 + ":1:1:1:" + "b"*64):
+                proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review + suffix)
+                self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                self.assertFalse(proc.stdout)
 
     def test_hosted_fork_reports_plan_without_candidate_execution_or_ready(self):
         for mode in ("domain", "lightweight"):
@@ -4824,8 +4831,17 @@ class AcceptedRunTests(unittest.TestCase):
             keep = "tests/keep.test.js"
             retired = "tests/retired.test.js"
             replacement = "tests/replacement.test.js"
-            for target in (keep, retired):
-                (root / target).write_text("export {};\n")
+            (root / keep).write_text("export const keep = 'retained';\n")
+            (root / retired).write_text("export const obsoleteRuntime = 'retired module';\n")
+            # Synthetic adapter for the central execution-contract test only.
+            # A candidate or retired command must not be invoked.
+            adapter = root / ".github/ci/ci-node-junit.py"
+            adapter.parent.mkdir()
+            adapter.write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                "assert sys.argv[1:] == ['--file', 'tests/keep.test.js']\n"
+                "Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
+                "'<testsuite tests=\"1\"><testcase name=\"retained\"/></testsuite>')\n")
             def lane(lane_id, target, paths):
                 return {"id": lane_id, "tier": "V3", "scope": "affected",
                         "paths": paths, "runner": ["ubuntu-latest"],
@@ -4847,13 +4863,15 @@ class AcceptedRunTests(unittest.TestCase):
             catalog_path.write_text(json.dumps(candidate))
             git("add", "-A")
             git("commit", "-qm", "retire obsolete test")
-            def plan(*flags):
+            def invoke(mode, *flags):
                 head = git("rev-parse", "HEAD")
                 return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT),
-                    "accepted-plan", "--repo-root", str(root), "--trusted-ref", "auto",
+                    mode, "--repo-root", str(root), "--trusted-ref", "auto",
                     "--default-branch", "main", "--base", base, "--head", head,
                     "--config-path", ".github/ci-capabilities-v2.json", "--stage", "ready",
                     *flags], capture_output=True, text=True)
+            def plan(*flags):
+                return invoke("accepted-plan", *flags)
             no_review = plan()
             self.assertEqual(no_review.returncode, 2)
             self.assertIn("CATALOG_CHANGE_REQUIRES_REVIEW", no_review.stderr)
@@ -4887,7 +4905,7 @@ class AcceptedRunTests(unittest.TestCase):
             previous_scope = review["scope_sha256"]
             # First-module onboarding cannot remove the accepted retired lane.
             candidate["tests"].append(lane("docker-runtime", replacement, [replacement]))
-            (root / replacement).write_text("export {};\n")
+            (root / replacement).write_text("export const newDockerTransport = 47;\n")
             catalog_path.write_text(json.dumps(candidate))
             git("add", "-A")
             git("commit", "-qm", "add replacement")
@@ -4918,6 +4936,46 @@ class AcceptedRunTests(unittest.TestCase):
                 self.assertEqual(blocked["lane_specs"], [])
             else:
                 self.assertEqual(denied.returncode, 2)
+
+            self.assertEqual(review["scope"]["transition_blockers"], [])
+            self.assertIn(replacement, review["scope"]["reviewed_new_paths"])
+            declaration = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            flags = ["--reviewed-catalog-sha256", reviewed,
+                     "--reviewed-retirement-evidence", declaration]
+            for bad in ("invalid", "0"*40 + declaration[40:], declaration[:-64] + "0"*64):
+                proc = plan("--reviewed-catalog-sha256", reviewed,
+                            "--reviewed-retirement-evidence", bad)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            approved = plan(*flags)
+            self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+            approved_plan = json.loads(approved.stdout)
+            self.assertEqual(approved_plan["plan_status"], "READY_FOR_HOST_REVIEW")
+            self.assertEqual(approved_plan["selected_lane_ids"], ["keep"])
+            self.assertEqual(approved_plan["retained_lane_ids"], ["keep"])
+            self.assertEqual(approved_plan["pruned_lane_ids"], [])
+            self.assertEqual(approved_plan["lane_specs"][0]["command"],
+                             accepted["tests"][0]["command"])
+            self.assertEqual(approved_plan["catalog_retirement"]["review_status"],
+                             "ADMIN_REVIEW_DECLARED")
+            self.assertTrue(ci.accepted_plan_digest_valid(approved_plan))
+            run_flags = ["--expect-plan-sha256", approved_plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit"]
+            self.assertNotEqual(invoke("accepted-run", "--reviewed-catalog-sha256",
+                                       reviewed, *run_flags).returncode, 0)
+            run = invoke("accepted-run", *flags, *run_flags)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            receipt = json.loads(run.stdout)
+            self.assertEqual([r["id"] for r in receipt["lane_receipts"]], ["keep"])
+            self.assertEqual(receipt["catalog_retirement"], approved_plan["catalog_retirement"])
+            self.assertTrue(ci.validate_accepted_v2_receipt(approved_plan, receipt,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed,
+                reviewed_retirement_evidence=declaration))
+            self.assertFalse(ci.validate_accepted_v2_receipt(approved_plan, receipt,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed))
+            tampered = dict(receipt, catalog_retirement={})
+            self.assertFalse(ci.validate_accepted_v2_receipt(approved_plan, tampered,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed,
+                reviewed_retirement_evidence=declaration))
 
             # Exercise diagnostics against real Git events for ineligible lanes.
             def inspect(old, new):

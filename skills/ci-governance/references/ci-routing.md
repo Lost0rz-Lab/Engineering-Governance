@@ -373,6 +373,18 @@ For an existing accepted `.github/ci-capabilities-v2.json` change, a trusted loc
 
 A repository administrator may set `EG_V2_CATALOG_REVIEW` to `BASE_SHA:PR_HEAD_SHA:CATALOG_SHA256` after reviewing the exact proposed catalog. The pinned reusable workflow reads this repository variable, not caller-supplied inputs. The host reconciles the merge parents, matches the declaration against both base and PR head, and sends the digest only to the existing reviewed maintenance interface. The accepted-base recipes remain the sole selected commands. A stale declaration cannot authorize another change; malformed or mismatched applicable declarations fail closed. Remove the variable after use. This is a repository-level review declaration, not signed approval, independent provenance, or permission to run proposed recipes. Forks remain plan-only; private Mac execution still requires the exact admitted repository, event and external Runner Group authorization. The declaration does not grant execution privileges.
 
+### Reviewed Node catalog retirement (one-time transition)
+
+For an internal Ready PR retiring whole accepted native Node lanes, the router first emits a blocked `catalog_retirement` scope. Every explicit old `--file` target of a retired lane must be an actual regular tracked deletion (not a rename or partial removal), and no retained lane may require it. This initial support is limited to lightweight Node catalogs with canonical native Node report recipes. Existing protected paths require retained accepted coverage; unrelated accepted mapping gaps remain blocked. Every surviving changed path must be routed by the reviewed candidate, and affected surviving paths must preserve the retired test depth. The scope binds exact base, tested merge tree, candidate catalog digest, retired targets, retained accepted lanes, candidate Ready lane inventory, complete tracked Node test inventory and eligible reviewed path obligations. `transition_blockers` must be empty.
+
+An administrator may review **isolated Hosted execution** of the entire candidate inventory (actual native test reports with zero failures/cancellations/skips and successful command-only checks), inspect the scope and evidence, then use the existing repository review variable with a distinct discriminator:
+
+```text
+BASE_SHA:PR_HEAD_SHA:CATALOG_SHA256:retirement:TESTED_TREE_SHA:RUN_ID:RUN_ATTEMPT:ARTIFACT_ID:SCOPE_SHA256
+```
+
+The last five fields are also the local `--reviewed-retirement-evidence` argument to accepted-plan/run. Do not reuse an onboarding declaration or fabricate scope/run/artifact identifiers. Review actual isolated results against every required candidate lane and test. Retained accepted recipes alone execute on the persistent accepted runner; the retired lanes are distinguished in the scope and are not reported as executed or passed. The declaration is an administrator assertion, not a signature or automatic live artifact verification. It does not expand Runner admission, authorize candidate commands, grant merge authority or modify normal PR routing. A stale tree, digest, scope or declaration fails closed. Remove the declaration after use.
+
 ### First-module onboarding (reviewed isolated evidence)
 
 For an internal PR adding genuinely new, previously unmapped regular paths, the reviewed catalog can expose a `catalog_onboarding` scope in the accepted-plan report. The ordinary three-field declaration does not waive these gaps. A repository administrator may extend the same declaration to eight fields only after reviewing isolated Hosted results for the exact tested merge tree and all enumerated paths/lanes:
