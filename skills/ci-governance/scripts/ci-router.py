@@ -3585,6 +3585,30 @@ def accepted_plan_digest_valid(plan):
         return False
 
 
+def _accepted_lane_specs(config, selected, scope, stage):
+    by_id = {lane["id"]: lane for lane in config.get("tests", [])}
+    seen = set()
+    lanes = []
+    for lid in selected:
+        if lid not in by_id or lid in seen:
+            raise RouteError("ACCEPTED_PLAN_INVALID_SELECTED_LANE")
+        lane = by_id[lid]
+        if ((lane["scope"] == "full" and scope != "full")
+                or (stage != "focused" and stage not in _domain_preview_stages(lane))
+                or not set(lane.get("requires", [])) <= seen):
+            raise RouteError("ACCEPTED_PLAN_INVALID_LANE_ORDER_OR_SCOPE")
+        seen.add(lid)
+        lanes.append({"id": lid, "tier": lane["tier"], "scope": lane["scope"],
+                      "runner": lane["runner"], "cwd": lane.get("cwd", "."),
+                      "setup": lane.get("setup", []), "command": lane["command"],
+                      "requires": lane.get("requires", []),
+                      "timeout_minutes": lane.get("timeout_minutes", 20),
+                      "fork_safe": lane.get("fork_safe", False),
+                      "command_source": "ACCEPTED_CATALOG_DECLARATION",
+                      **({"evidence_kind": "command"} if lane.get("evidence_kind") == "command" else {})})
+    return lanes
+
+
 def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
                      source_trust="internal", _filters=None, accepted_main=False,
                      config_ref=None, focused_test=""):
@@ -3620,26 +3644,7 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
                                   focused=focused_test, source_trust=source_trust, _filters=_filters,
                                   _accepted_explicit=accepted_main)
     selected = [row["id"] for row in plan["selected"]]
-    by_id = {lane["id"]: lane for lane in config.get("tests", [])}
-    seen = set()
-    lanes = []
-    for lid in selected:
-        if lid not in by_id or lid in seen:
-            raise RouteError("ACCEPTED_PLAN_INVALID_SELECTED_LANE")
-        lane = by_id[lid]
-        if ((lane["scope"] == "full" and scope != "full")
-                or (stage != "focused" and plan["stage"] not in _domain_preview_stages(lane))
-                or not set(lane.get("requires", [])) <= seen):
-            raise RouteError("ACCEPTED_PLAN_INVALID_LANE_ORDER_OR_SCOPE")
-        seen.add(lid)
-        lanes.append({"id": lid, "tier": lane["tier"], "scope": lane["scope"],
-                      "runner": lane["runner"], "cwd": lane.get("cwd", "."),
-                      "setup": lane.get("setup", []), "command": lane["command"],
-                      "requires": lane.get("requires", []),
-                      "timeout_minutes": lane.get("timeout_minutes", 20),
-                      "fork_safe": lane.get("fork_safe", False),
-                      "command_source": "ACCEPTED_CATALOG_DECLARATION",
-                      **({"evidence_kind": "command"} if lane.get("evidence_kind") == "command" else {})})
+    lanes = _accepted_lane_specs(config, selected, scope, plan["stage"])
     issues = list(plan["mapping_issues"])
     if source_trust == "fork":
         for lane in lanes:
@@ -3791,6 +3796,253 @@ def _reviewed_onboarding(repo, base, head, config, filters, cls, proposed, revie
     return accepted
 
 
+def _catalog_retirement_diagnostics(repo, base, head, config, proposed, reviewed,
+                                    cls, result, *, tree_reads=None):
+    """Identify dead accepted Node targets; never authorize retirement here.
+
+    The proposed catalog and the deletion inventory are review data only.
+    Keep accepted lane selection intact and fail closed before execution.
+    """
+    if config.get("adapter") != "node" or proposed.get("adapter") != "node":
+        return result
+    selected = set(result["selected_lane_ids"])
+    proposed_ids = {lane["id"] for lane in proposed["tests"]}
+    records = {row["path"]: row for row in cls["changes"]}
+    old_paths, old_special = tracked_entries(repo, base, tree_reads=tree_reads)
+    new_paths, _ = tracked_entries(repo, head, tree_reads=tree_reads)
+    old_regular = set(old_paths) - set(old_special)
+    new_paths = set(new_paths)
+    prefix = ["python3", "-I", "-B", ".github/ci/ci-node-junit.py"]
+    rows = []
+    for lane in config["tests"]:
+        lane_id = lane["id"]
+        if lane_id not in selected or lane_id in proposed_ids:
+            continue
+        command = lane["command"]
+        if command[:4] != prefix:
+            continue
+        args = command[4:]
+        if args[:1] == ["--npm-ci"]:
+            args = args[1:]
+        if (not args or len(args) % 2
+                or any(flag != "--file" for flag in args[::2])):
+            continue
+        targets = args[1::2]
+        if (len(set(targets)) != len(targets)
+                or any(not re.fullmatch(r"tests/[A-Za-z0-9_.-]+\.test\.js", p)
+                       for p in targets)):
+            continue
+        missing = sorted(set(targets) - new_paths)
+        if not missing:
+            continue
+        deleted = [p for p in missing if p in old_regular
+                   and records.get(p, {}).get("change_events") ==
+                   [{"status": "deleted", "git_status": "D"}]]
+        dependents = sorted(other["id"] for other in config["tests"]
+                            if lane_id in other.get("requires", [])
+                            and other["id"] in proposed_ids)
+        blockers = []
+        if set(deleted) != set(targets):
+            blockers.append("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS")
+        if dependents:
+            blockers.append("RETAINED_DEPENDENT_LANE")
+        if lane.get("setup") or lane.get("cwd", ".") != "." or lane.get("requires"):
+            blockers.append("NON_STANDALONE_RECIPE")
+        rows.append({"lane_id": lane_id, "accepted_targets": sorted(targets),
+                     "missing_targets": missing, "exact_deleted_targets": deleted,
+                     "retained_dependents": dependents, "blockers": blockers})
+    if not rows:
+        return result
+    retired_ids = {row["lane_id"] for row in rows}
+    # Bind the entire candidate inventory, not just the newly added lane.
+    # Candidate commands are review data: never copy them into lane_specs.
+    required_candidate_lanes = sorted(
+        lane["id"] for lane in proposed["tests"] if "ready" in _domain_preview_stages(lane))
+    scope = {"base": base, "tested_tree": git(repo, "rev-parse", head + "^{tree}").decode().strip(),
+             "candidate_catalog_sha256": reviewed,
+             "retired_lanes": sorted(rows, key=lambda row: row["lane_id"]),
+             "retained_accepted_lane_ids": [lid for lid in result["selected_lane_ids"]
+                                             if lid not in retired_ids],
+             "required_candidate_lane_ids": required_candidate_lanes,
+             "candidate_tracked_node_tests": sorted(p for p in new_paths
+                 if re.fullmatch(r"tests/[A-Za-z0-9_.-]+\.test\.js", p)),
+             "new_candidate_lane_ids": sorted(proposed_ids -
+                                              {lane["id"] for lane in config["tests"]})}
+    result["catalog_retirement"] = {
+        "scope": scope, "scope_sha256": _onboarding_scope_digest(scope),
+        "review_status": "TRANSITION_REQUIRED",
+        "candidate_recipes_executed": False, "merge_authority": "NONE"}
+    result["mapping_issues"].append({"code": "V2_CATALOG_RETIREMENT_TRANSITION_REQUIRED"})
+    result["plan_status"] = "BLOCKED_REVIEW"
+    result["lane_specs"] = []
+    return result
+
+
+def _reviewed_retirement(repo, base, head, config, proposed, reviewed, cls,
+                         result, evidence, *, tree_reads=None):
+    """One-time internal Node retirement. Candidate commands remain review data."""
+    review = result.get("catalog_retirement")
+    if not review:
+        if evidence:
+            raise RouteError("V2_RETIREMENT_NO_ELIGIBLE_LANES")
+        return result
+    scope = review["scope"]
+    retired = {row["lane_id"] for row in scope["retired_lanes"]}
+    accepted_lanes = {lane["id"]: lane for lane in config["tests"]}
+    proposed_lanes = {lane["id"]: lane for lane in proposed["tests"]}
+    retained = scope["retained_accepted_lane_ids"]
+    blockers = []
+    if retired != set(accepted_lanes) - set(proposed_lanes):
+        blockers.append("RETIREMENT_REQUIRES_ALL_REMOVED_LANES_EXACT")
+    if any(row["blockers"] for row in scope["retired_lanes"]):
+        blockers.append("RETIREMENT_LANE_INELIGIBLE")
+    if not retained or any(set(accepted_lanes[lid].get("requires", [])) & retired
+                           for lid in set(accepted_lanes) - retired):
+        blockers.append("RETIREMENT_REQUIRES_INDEPENDENT_RETAINED_LANES")
+    if any(_is_command_only(accepted_lanes[lid]) for lid in retired):
+        blockers.append("RETIREMENT_REQUIRES_NATIVE_TEST_LANES")
+    if config.get("mode") != "lightweight" or proposed.get("mode") != "lightweight":
+        blockers.append("RETIREMENT_REQUIRES_LIGHTWEIGHT_NODE")
+
+    # Every candidate Node test must have exactly one canonical Ready-stage
+    # native recipe. Command-only checks remain separate evidence.
+    targets = []
+    prefix = ["python3", "-I", "-B", ".github/ci/ci-node-junit.py"]
+    for lid in scope["required_candidate_lane_ids"]:
+        lane = proposed_lanes[lid]
+        if _is_command_only(lane):
+            continue
+        command = lane["command"]
+        args = command[4:]
+        if args[:1] == ["--npm-ci"]:
+            args = args[1:]
+        if (command[:4] != prefix or not args or len(args) % 2
+                or any(flag != "--file" for flag in args[::2])
+                or lane.get("cwd", ".") != "." or lane.get("setup")):
+            blockers.append("RETIREMENT_CANDIDATE_NATIVE_RECIPE_UNSUPPORTED:" + lid)
+            continue
+        targets.extend(args[1::2])
+    if (not targets or sorted(targets) != scope["candidate_tracked_node_tests"]
+            or len(set(targets)) != len(targets)):
+        blockers.append("RETIREMENT_CANDIDATE_TEST_INVENTORY_MISMATCH")
+
+    # All surviving changed paths must route in the reviewed catalog.
+    records = {row["path"]: row for row in cls["changes"]}
+    surviving = {p: row for p, row in records.items() if not row["removed"]}
+    candidate_filters = _compile_preview_catalog(proposed)
+    candidate_cls = classification_preview(
+        proposed, list(surviving), base, head, reviewed,
+        nonregular_paths=[p for p, row in surviving.items() if row["nonregular"]],
+        executable_paths=[p for p, row in surviving.items() if row["executable"]],
+        change_events={p: row["change_events"] for p, row in surviving.items()},
+        _filters=candidate_filters)
+    candidate_plan = _affected_plan_preview(proposed, candidate_cls, stage="ready",
+                                            scope="affected", _filters=candidate_filters)
+    candidate_impacts = {row["path"]: row for row in candidate_plan["path_impacts"]}
+    candidate_records = {row["path"]: row for row in candidate_cls["changes"]}
+    if candidate_plan["mapping_issues"]:
+        blockers.append("RETIREMENT_CANDIDATE_CHANGED_PATHS_UNMAPPED")
+    old_impacts = {row["path"]: row for row in result["path_impacts"]}
+    protected = {"SECURITY", "DEPENDENCY", "CI_CONFIG", "GOVERNANCE_CONTRACT",
+                 "TEST_INFRASTRUCTURE", "TEST_CONFIG"}
+    old_paths, old_special = tracked_entries(repo, base, tree_reads=tree_reads)
+    new_paths, new_special = tracked_entries(repo, head, tree_reads=tree_reads)
+    old_regular = set(old_paths) - set(old_special)
+    new_regular = set(new_paths) - set(new_special)
+    path_reviews = []
+    eligible_new = set()
+    for p, old in records.items():
+        impact = old_impacts[p]
+        matched = set(impact.get("matched_lanes", []))
+        retired_matches = matched & retired
+        retained_matches = matched - retired
+        if old["nonregular"] or old["classification_conflict"]:
+            blockers.append("RETIREMENT_UNSAFE_CHANGED_PATH:" + p)
+            continue
+        if old["removed"]:
+            if retired_matches:
+                if (p not in old_regular or p in new_paths
+                        or old["change_events"] != [{"status": "deleted", "git_status": "D"}]):
+                    blockers.append("RETIREMENT_NONEXACT_REMOVAL:" + p)
+                if ({old["kind"], *old["impact_flags"]} & protected
+                        and not any(int(accepted_lanes[lid]["tier"][1]) >= int(impact["minimum_level"][1])
+                                    for lid in retained_matches)):
+                    blockers.append("RETIREMENT_PROTECTED_REMOVAL:" + p)
+                path_reviews.append({"path": p, "kind": "EXACT_DELETION",
+                                     "retired_lane_ids": sorted(retired_matches),
+                                     "retained_lane_ids": sorted(retained_matches)})
+            continue
+        target = candidate_impacts[p]
+        new = candidate_records[p]
+        candidate_ids = target.get("matched_lanes", [])
+        if target["unresolved"] or new["nonregular"] or new["classification_conflict"]:
+            blockers.append("RETIREMENT_UNSAFE_CANDIDATE_PATH:" + p)
+            continue
+        # Preserve the original minimum and retired test obligations on
+        # surviving paths, including overlapping retained lanes.
+        floor = max([int(impact["minimum_level"][1])] +
+                    [int(accepted_lanes[lid]["tier"][1]) for lid in retired_matches])
+        sufficient = [lid for lid in candidate_ids
+                      if int(proposed_lanes[lid]["tier"][1]) >= floor
+                      and (not retired_matches or not _is_command_only(proposed_lanes[lid]))]
+        if retired_matches:
+            if ({old["kind"], new["kind"], *old["impact_flags"], *new["impact_flags"]} & protected
+                    and not any(int(accepted_lanes[lid]["tier"][1]) >= int(impact["minimum_level"][1])
+                                for lid in retained_matches)):
+                blockers.append("RETIREMENT_PROTECTED_PATH_REQUIRES_RETAINED_RECIPE:" + p)
+            if not sufficient:
+                blockers.append("RETIREMENT_REPLACEMENT_DEPTH_MISSING:" + p)
+            path_reviews.append({"path": p, "kind": "SURVIVING_PATH",
+                                 "retired_lane_ids": sorted(retired_matches),
+                                 "retained_lane_ids": sorted(retained_matches),
+                                 "candidate_lane_ids": sorted(sufficient)})
+        # Only genuinely new, regular, unprotected paths can receive the
+        # reviewed isolated candidate evidence exception.
+        if (p not in old_paths and p in new_regular
+                and old["change_events"] == [{"status": "added", "git_status": "A"}]
+                and not ({old["kind"], new["kind"], *old["impact_flags"],
+                          *new["impact_flags"]} & protected)
+                and not old["owner_candidates"] and not old["contract_domains"]
+                and not old["declared_kinds"]
+                and not p.startswith(".github/")
+                and old["reason"] not in ("executable_descriptive_file",
+                                           "semantic_document_requires_classification")
+                and (target["documentation_candidate"] and not old["executable"]
+                     or any(not _is_command_only(proposed_lanes[lid]) for lid in sufficient))):
+            eligible_new.add(p)
+
+    for issue in result["mapping_issues"]:
+        if issue["code"] == "V2_CATALOG_RETIREMENT_TRANSITION_REQUIRED":
+            continue
+        p = issue.get("path")
+        if (p not in eligible_new or issue["code"] not in
+                {"UNRESOLVED_CHANGE", "PATH_LEVEL_COVERAGE_MISSING",
+                 "ACCEPTED_PLAN_NO_MATCHED_LANE"}):
+            blockers.append("RETIREMENT_UNRELATED_ACCEPTED_MAPPING_ISSUE:" + str(p))
+    scope["reviewed_new_paths"] = sorted(
+        {issue["path"] for issue in result["mapping_issues"]
+         if issue.get("path") in eligible_new})
+    scope["path_reviews"] = sorted(path_reviews, key=lambda row: row["path"])
+    scope["transition_blockers"] = sorted(set(blockers))
+    review["scope_sha256"] = _onboarding_scope_digest(scope)
+    if not evidence:
+        return result
+    if blockers:
+        raise RouteError("V2_RETIREMENT_TRANSITION_INELIGIBLE")
+    declared = _onboarding_evidence(evidence)
+    if (declared["scope_sha256"] != review["scope_sha256"]
+            or declared["tested_tree"] != scope["tested_tree"]):
+        raise RouteError("V2_RETIREMENT_EVIDENCE_SCOPE_MISMATCH")
+    result["selected_lane_ids"] = list(retained)
+    result["retained_lane_ids"] = list(retained)
+    result["lane_specs"] = _accepted_lane_specs(config, retained, "affected", "ready")
+    result["mapping_issues"] = []
+    result["plan_status"] = "READY_FOR_HOST_REVIEW"
+    review.update(review_status="ADMIN_REVIEW_DECLARED", evidence=declared,
+                  independent_provenance_verified=False)
+    return result
+
+
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
     accepted_main = getattr(args, "accepted_main", False)
@@ -3852,7 +4104,11 @@ def run_accepted_v2_plan(args):
     changed, entries = _committed_name_status_snapshot(repo, base, head)
     reviewed = getattr(args, "reviewed_catalog_sha256", "")
     onboarding = getattr(args, "reviewed_onboarding_evidence", "")
+    retirement = getattr(args, "reviewed_retirement_evidence", "")
     catalog_change = not accepted_main and (head_digest != digest or args.config_path in changed)
+    if retirement and (onboarding or not catalog_change or not reviewed
+                       or args.source_trust != "internal" or args.stage != "ready"):
+        raise RouteError("V2_RETIREMENT_REQUIRES_REVIEWED_INTERNAL_READY_PR")
     if onboarding and (not catalog_change or not reviewed or args.source_trust != "internal" or args.stage != "ready"):
         raise RouteError("V2_ONBOARDING_REQUIRES_REVIEWED_INTERNAL_READY_PR")
     if accepted_main and reviewed:
@@ -3901,9 +4157,17 @@ def run_accepted_v2_plan(args):
                               source_trust=args.source_trust, _filters=filters,
                               accepted_main=accepted_main, config_ref=config_ref, focused_test=focused_test)
     if catalog_change:
-        if args.source_trust == "internal" and args.stage == "ready" and (result["mapping_issues"] or onboarding):
-            result = _reviewed_onboarding(repo, base, head, config, filters, cls, proposed,
-                                          reviewed, result, args.stage, onboarding)
+        if args.source_trust == "internal" and args.stage == "ready":
+            result = _catalog_retirement_diagnostics(repo, base, head, config, proposed,
+                                                     reviewed, cls, result, tree_reads=tree_reads)
+            if "catalog_retirement" in result or retirement:
+                if onboarding:
+                    raise RouteError("V2_RETIREMENT_REJECTS_ONBOARDING_EVIDENCE")
+                result = _reviewed_retirement(repo, base, head, config, proposed, reviewed,
+                                              cls, result, retirement, tree_reads=tree_reads)
+            elif result["mapping_issues"] or onboarding:
+                result = _reviewed_onboarding(repo, base, head, config, filters, cls, proposed,
+                                              reviewed, result, args.stage, onboarding)
         result["catalog_change_review"] = {
             "candidate_config_ref": head, "candidate_config_sha256": reviewed,
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
@@ -4529,6 +4793,8 @@ def run_accepted_v2(args):
         result["catalog_change_review"] = plan["catalog_change_review"]
     if "catalog_onboarding" in plan:
         result["catalog_onboarding"] = plan["catalog_onboarding"]
+    if "catalog_retirement" in plan:
+        result["catalog_retirement"] = plan["catalog_retirement"]
     if policy_lane is not None:
         result["skip_policy_execution"] = {
             "lane_id": policy_lane["id"], "adapter_bundle_sha256": args.skip_policy_adapter_digest,
@@ -4697,7 +4963,8 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
 
 
 def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expected=None,
-                                 reviewed_catalog_sha256=None, reviewed_onboarding_evidence=None):
+                                 reviewed_catalog_sha256=None, reviewed_onboarding_evidence=None,
+                                 reviewed_retirement_evidence=None):
     """Verify V2 plan identity and successful local command evidence.
 
     This check does not attest the host, sandbox, test validity or merge authority.
@@ -4781,6 +5048,43 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
         except (RouteError, TypeError, ValueError, KeyError, AttributeError, RecursionError):
             return False
     elif reviewed_onboarding_evidence is not None or "catalog_onboarding" in receipt:
+        return False
+    if "catalog_retirement" in plan:
+        if (main or plan["stage"] != "ready" or "catalog_change_review" not in plan
+                or "catalog_onboarding" in plan or not reviewed_retirement_evidence
+                or receipt.get("catalog_retirement") != plan["catalog_retirement"]):
+            return False
+        review = plan["catalog_retirement"]
+        try:
+            declared = _onboarding_evidence(reviewed_retirement_evidence)
+            scope = review["scope"]
+            rows = scope["retired_lanes"]
+            retired = [row["lane_id"] for row in rows]
+            if (review != {"scope": scope, "scope_sha256": _onboarding_scope_digest(scope),
+                    "review_status": "ADMIN_REVIEW_DECLARED", "evidence": declared,
+                    "candidate_recipes_executed": False,
+                    "independent_provenance_verified": False, "merge_authority": "NONE"}
+                    or review["scope_sha256"] != declared["scope_sha256"]
+                    or scope["tested_tree"] != declared["tested_tree"]
+                    or scope["base"] != plan["base"]
+                    or scope["candidate_catalog_sha256"] != reviewed_catalog_sha256
+                    or scope["transition_blockers"] != []
+                    or not rows or len(set(retired)) != len(retired)
+                    or set(retired) & set(plan["selected_lane_ids"])
+                    or scope["retained_accepted_lane_ids"] != plan["selected_lane_ids"]
+                    or not scope["candidate_tracked_node_tests"]
+                    or not scope["required_candidate_lane_ids"]
+                    or any(row["blockers"] or row["retained_dependents"]
+                           or not row["accepted_targets"]
+                           or row["accepted_targets"] != row["missing_targets"]
+                           or row["accepted_targets"] != row["exact_deleted_targets"]
+                           or not set(row["exact_deleted_targets"]) <= set(plan["changed_paths"])
+                           for row in rows)
+                    or not set(scope["reviewed_new_paths"]) <= set(plan["changed_paths"])):
+                return False
+        except (RouteError, TypeError, ValueError, KeyError, AttributeError, RecursionError):
+            return False
+    elif reviewed_retirement_evidence is not None or "catalog_retirement" in receipt:
         return False
     if (not isinstance(runner_labels, list) or not 1 <= len(runner_labels) <= 8
             or any(not isinstance(x, str) or not re.fullmatch(r"[\w.:-]{1,90}", x)
@@ -4914,6 +5218,8 @@ def main():
                    help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
     p.add_argument("--reviewed-onboarding-evidence", default="",
                    help="Admin-reviewed isolated CI tree:run:attempt:artifact:scope digest; no candidate commands")
+    p.add_argument("--reviewed-retirement-evidence", default="",
+                   help="Admin-reviewed isolated full candidate evidence for a retirement scope")
     p.add_argument("--accepted-main", action="store_true",
                    help="Use current accepted default-branch commit, with independent affected comparison")
     p.add_argument("--focused-test", default="", help="Explicit accepted-main focused Lane ID")
@@ -4935,7 +5241,7 @@ def main():
     try:
         if (args.accepted_main or args.focused_test) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("ACCEPTED_MAIN_FLAGS_REQUIRE_ACCEPTED_PLAN_OR_RUN")
-        if (args.reviewed_catalog_sha256 or args.reviewed_onboarding_evidence) and args.mode not in ("accepted-plan", "accepted-run"):
+        if (args.reviewed_catalog_sha256 or args.reviewed_onboarding_evidence or args.reviewed_retirement_evidence) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.allow_inert_gitlink and args.mode != "accepted-run" and not (
                 args.mode == "accepted-plan" and args.reviewed_catalog_sha256 and args.source_trust == "internal"):

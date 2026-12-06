@@ -4367,6 +4367,13 @@ class V2HostedExecutionTests(unittest.TestCase):
             self.assertFalse(review["candidate_catalog_recipes_selected"])
             self.assertFalse((Path(d) / "proposed-ran").exists())
             self.assertEqual(result["merge_readiness"], "UNVERIFIED")
+            # A retirement declaration is separately typed and must not turn
+            # an ordinary catalog review into an executable retirement plan.
+            for suffix in (":other:" + "a"*40 + ":1:1:1:" + "b"*64,
+                           ":retirement:" + "a"*40 + ":1:1:1:" + "b"*64):
+                proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review + suffix)
+                self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+                self.assertFalse(proc.stdout)
 
     def test_hosted_fork_reports_plan_without_candidate_execution_or_ready(self):
         for mode in ("domain", "lightweight"):
@@ -4802,6 +4809,274 @@ class AcceptedRunTests(unittest.TestCase):
             self.assertEqual(denied_plan["plan_status"], "BLOCKED_REVIEW")
             self.assertNotIn("catalog_onboarding", denied_plan)
             self.assertFalse(outside.exists())
+
+    def test_reviewed_catalog_retirement_preserves_accepted_deleted_target_obligation(self):
+        # LibreTV #76: a valid replacement catalog cannot authorize removal
+        # of a selected accepted recipe whose explicit test target is deleted.
+        # Capture the fail-closed baseline before designing a transition.
+        import copy
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            (root / "tests").mkdir()
+            catalog_path = root / ".github/ci-capabilities-v2.json"
+            keep = "tests/keep.test.js"
+            retired = "tests/retired.test.js"
+            replacement = "tests/replacement.test.js"
+            (root / keep).write_text("export const keep = 'retained';\n")
+            (root / retired).write_text("export const obsoleteRuntime = 'retired module';\n")
+            # Synthetic adapter for the central execution-contract test only.
+            # A candidate or retired command must not be invoked.
+            adapter = root / ".github/ci/ci-node-junit.py"
+            adapter.parent.mkdir()
+            adapter.write_text(
+                "import os, sys\nfrom pathlib import Path\n"
+                "assert sys.argv[1:] == ['--file', 'tests/keep.test.js']\n"
+                "Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
+                "'<testsuite tests=\"1\"><testcase name=\"retained\"/></testsuite>')\n")
+            def lane(lane_id, target, paths):
+                return {"id": lane_id, "tier": "V3", "scope": "affected",
+                        "paths": paths, "runner": ["ubuntu-latest"],
+                        "command": ["python3", "-I", "-B", ".github/ci/ci-node-junit.py",
+                                    "--file", target]}
+            accepted = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                        "adapter": "node", "tests": [
+                            lane("keep", keep, [".github/**", keep]),
+                            lane("retired-runtime", retired, [".github/**", retired])]}
+            catalog_path.write_text(json.dumps(accepted))
+            git("add", "-A")
+            git("commit", "-qm", "accepted")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            candidate = copy.deepcopy(accepted)
+            candidate["tests"].pop()
+            git("rm", retired)
+            catalog_path.write_text(json.dumps(candidate))
+            git("add", "-A")
+            git("commit", "-qm", "retire obsolete test")
+            def invoke(mode, *flags):
+                head = git("rev-parse", "HEAD")
+                return subprocess.run([sys.executable, "-I", "-B", str(SCRIPT),
+                    mode, "--repo-root", str(root), "--trusted-ref", "auto",
+                    "--default-branch", "main", "--base", base, "--head", head,
+                    "--config-path", ".github/ci-capabilities-v2.json", "--stage", "ready",
+                    *flags], capture_output=True, text=True)
+            def plan(*flags):
+                return invoke("accepted-plan", *flags)
+            no_review = plan()
+            self.assertEqual(no_review.returncode, 2)
+            self.assertIn("CATALOG_CHANGE_REQUIRES_REVIEW", no_review.stderr)
+            reviewed = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+            result = plan("--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["catalog_change_review"]["inventory_status"], "VALID")
+            self.assertFalse(report["catalog_change_review"]["candidate_catalog_recipes_selected"])
+            self.assertIn("retired-runtime", report["selected_lane_ids"])
+            self.assertFalse((root / retired).exists())
+            self.assertFalse(report["execution_allowed"])
+            self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+            self.assertEqual(report["lane_specs"], [])
+            self.assertIn({"code": "V2_CATALOG_RETIREMENT_TRANSITION_REQUIRED"},
+                          report["mapping_issues"])
+            review = report["catalog_retirement"]
+            self.assertEqual(review["review_status"], "TRANSITION_REQUIRED")
+            self.assertEqual(review["scope"]["retired_lanes"], [{
+                "lane_id": "retired-runtime", "accepted_targets": [retired],
+                "missing_targets": [retired], "exact_deleted_targets": [retired],
+                "retained_dependents": [], "blockers": []}])
+            self.assertEqual(review["scope"]["new_candidate_lane_ids"], [])
+            self.assertEqual(review["scope"]["base"], base)
+            self.assertEqual(review["scope"]["tested_tree"], git("rev-parse", "HEAD^{tree}"))
+            self.assertEqual(review["scope"]["candidate_catalog_sha256"], reviewed)
+            self.assertEqual(review["scope_sha256"], ci._onboarding_scope_digest(review["scope"]))
+            self.assertFalse(review["candidate_recipes_executed"])
+            self.assertEqual(review["merge_authority"], "NONE")
+            self.assertTrue(ci.accepted_plan_digest_valid(report))
+            previous_scope = review["scope_sha256"]
+            # First-module onboarding cannot remove the accepted retired lane.
+            candidate["tests"].append(lane("docker-runtime", replacement, [replacement]))
+            (root / replacement).write_text("export const newDockerTransport = 47;\n")
+            catalog_path.write_text(json.dumps(candidate))
+            git("add", "-A")
+            git("commit", "-qm", "add replacement")
+            reviewed = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+            result = plan("--reviewed-catalog-sha256", reviewed)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            report = json.loads(result.stdout)
+            self.assertIn("retired-runtime", report["selected_lane_ids"])
+            self.assertNotIn("docker-runtime", report["selected_lane_ids"])
+            self.assertFalse(report["catalog_change_review"]["candidate_catalog_recipes_selected"])
+            self.assertFalse(report["execution_allowed"])
+            self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+            self.assertEqual(report["lane_specs"], [])
+            review = report["catalog_retirement"]
+            self.assertEqual(review["scope"]["new_candidate_lane_ids"], ["docker-runtime"])
+            self.assertEqual(review["scope"]["retained_accepted_lane_ids"], ["keep"])
+            self.assertEqual(review["scope"]["required_candidate_lane_ids"], ["docker-runtime", "keep"])
+            self.assertEqual(review["scope"]["candidate_tracked_node_tests"], [keep, replacement])
+            self.assertNotEqual(review["scope_sha256"], previous_scope)
+            self.assertEqual(review["scope_sha256"], ci._onboarding_scope_digest(review["scope"]))
+            # An arbitrary evidence reference must never authorize retirement.
+            forged = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            denied = plan("--reviewed-catalog-sha256", reviewed,
+                          "--reviewed-onboarding-evidence", forged)
+            if denied.returncode == 0:
+                blocked = json.loads(denied.stdout)
+                self.assertEqual(blocked["plan_status"], "BLOCKED_REVIEW")
+                self.assertEqual(blocked["lane_specs"], [])
+            else:
+                self.assertEqual(denied.returncode, 2)
+
+            self.assertEqual(review["scope"]["transition_blockers"], [])
+            self.assertIn(replacement, review["scope"]["reviewed_new_paths"])
+            declaration = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            flags = ["--reviewed-catalog-sha256", reviewed,
+                     "--reviewed-retirement-evidence", declaration]
+            for bad in ("invalid", "0"*40 + declaration[40:], declaration[:-64] + "0"*64):
+                proc = plan("--reviewed-catalog-sha256", reviewed,
+                            "--reviewed-retirement-evidence", bad)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            approved = plan(*flags)
+            self.assertEqual(approved.returncode, 0, approved.stdout + approved.stderr)
+            approved_plan = json.loads(approved.stdout)
+            self.assertEqual(approved_plan["plan_status"], "READY_FOR_HOST_REVIEW")
+            self.assertEqual(approved_plan["selected_lane_ids"], ["keep"])
+            self.assertEqual(approved_plan["retained_lane_ids"], ["keep"])
+            self.assertEqual(approved_plan["pruned_lane_ids"], [])
+            self.assertEqual(approved_plan["lane_specs"][0]["command"],
+                             accepted["tests"][0]["command"])
+            self.assertEqual(approved_plan["catalog_retirement"]["review_status"],
+                             "ADMIN_REVIEW_DECLARED")
+            self.assertTrue(ci.accepted_plan_digest_valid(approved_plan))
+            run_flags = ["--expect-plan-sha256", approved_plan["plan_sha256"],
+                         "--runner-label", "ubuntu-latest", "--collect-junit"]
+            self.assertNotEqual(invoke("accepted-run", "--reviewed-catalog-sha256",
+                                       reviewed, *run_flags).returncode, 0)
+            run = invoke("accepted-run", *flags, *run_flags)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            receipt = json.loads(run.stdout)
+            self.assertEqual([r["id"] for r in receipt["lane_receipts"]], ["keep"])
+            self.assertEqual(receipt["catalog_retirement"], approved_plan["catalog_retirement"])
+            self.assertTrue(ci.validate_accepted_v2_receipt(approved_plan, receipt,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed,
+                reviewed_retirement_evidence=declaration))
+            self.assertFalse(ci.validate_accepted_v2_receipt(approved_plan, receipt,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed))
+            tampered = dict(receipt, catalog_retirement={})
+            self.assertFalse(ci.validate_accepted_v2_receipt(approved_plan, tampered,
+                ["ubuntu-latest"], reviewed_catalog_sha256=reviewed,
+                reviewed_retirement_evidence=declaration))
+
+            # Exercise diagnostics against real Git events for ineligible lanes.
+            def inspect(old, new):
+                head = git("rev-parse", "HEAD")
+                changed, entries = ci._committed_name_status_snapshot(root, base, head)
+                events = ci.preview_change_events(root, base, head, changed, entries=entries)
+                cls = {"changes": [{"path": p, "change_events": e}
+                                   for p, e in events.items()]}
+                result = {"selected_lane_ids": ["keep", "retired-runtime"],
+                          "mapping_issues": [], "plan_status": "READY_FOR_HOST_REVIEW",
+                          "lane_specs": [{"id": "keep"}, {"id": "retired-runtime"}]}
+                report = ci._catalog_retirement_diagnostics(
+                    root, base, head, old, new, hashlib.sha256(catalog_path.read_bytes()).hexdigest(),
+                    cls, result)
+                self.assertEqual(report["plan_status"], "BLOCKED_REVIEW")
+                self.assertEqual(report["selected_lane_ids"], ["keep", "retired-runtime"])
+                self.assertEqual(report["lane_specs"], [])
+                return report["catalog_retirement"]["scope"]["retired_lanes"][0]
+
+            partial = copy.deepcopy(accepted)
+            partial["tests"][1]["command"].extend(["--file", keep])
+            row = inspect(partial, candidate)
+            self.assertEqual(row["missing_targets"], [retired])
+            self.assertIn("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS", row["blockers"])
+            dependent = copy.deepcopy(accepted)
+            dependent["tests"][0]["requires"] = ["retired-runtime"]
+            row = inspect(dependent, candidate)
+            self.assertEqual(row["retained_dependents"], ["keep"])
+            self.assertIn("RETAINED_DEPENDENT_LANE", row["blockers"])
+
+            git("checkout", "--detach", base)
+            git("mv", retired, replacement)
+            catalog_path.write_text(json.dumps(candidate))
+            git("add", "-A")
+            git("commit", "-qm", "rename is not a retirement")
+            row = inspect(accepted, candidate)
+            self.assertEqual(row["exact_deleted_targets"], [])
+            self.assertIn("NOT_ALL_TARGETS_REGULAR_EXACT_DELETIONS", row["blockers"])
+
+    def test_retirement_protected_deletion_requires_retained_minimum_depth(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "repo"
+            root.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args],
+                                               text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            (root / "tests").mkdir()
+            path = root / ".github/ci-capabilities-v2.json"
+            keep = "tests/keep.test.js"
+            retired = "tests/retired.test.js"
+            (root / keep).write_text("export const keep = 1;\n")
+            (root / retired).write_text("export const retired = 2;\n")
+            (root / "package.json").write_text("{}")
+            def lane(name, tier, target):
+                return {"id": name, "tier": tier, "scope": "affected",
+                        "paths": [".github/**", target, "package.json"],
+                        "runner": ["ubuntu-latest"],
+                        "command": ["python3", "-I", "-B", ".github/ci/ci-node-junit.py",
+                                    "--file", target]}
+            accepted = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                        "adapter": "node", "tests": [
+                            lane("keep", "V1", keep), lane("retired", "V2", retired)]}
+            path.write_text(json.dumps(accepted))
+            git("add", "-A")
+            git("commit", "-qm", "accepted")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            git("rm", retired, "package.json")
+            # The candidate is internally mapped but no retained accepted
+            # recipe meets the original V2 dependency deletion floor.
+            replacement = "tests/replacement.test.js"
+            (root / replacement).write_text("export const replacement = 'different';\n")
+            proposal = dict(accepted, tests=[accepted["tests"][0],
+                                             lane("replacement", "V2", replacement)])
+            path.write_text(json.dumps(proposal))
+            git("add", "-A")
+            git("commit", "-qm", "proposal")
+            head = git("rev-parse", "HEAD")
+            reviewed = hashlib.sha256(path.read_bytes()).hexdigest()
+            args = [sys.executable, "-I", "-B", str(SCRIPT), "accepted-plan",
+                    "--repo-root", str(root), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--stage", "ready",
+                    "--reviewed-catalog-sha256", reviewed]
+            proc = subprocess.run(args, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            plan = json.loads(proc.stdout)
+            review = plan["catalog_retirement"]
+            self.assertIn("RETIREMENT_PROTECTED_REMOVAL:package.json",
+                          review["scope"]["transition_blockers"])
+            self.assertEqual(plan["plan_status"], "BLOCKED_REVIEW")
+            evidence = git("rev-parse", "HEAD^{tree}") + ":123:1:456:" + review["scope_sha256"]
+            proc = subprocess.run(args + ["--reviewed-retirement-evidence", evidence],
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("V2_RETIREMENT_TRANSITION_INELIGIBLE", proc.stderr)
 
     def test_central_v2_receipt_binds_plan_identity_and_lane_evidence(self):
         import copy
