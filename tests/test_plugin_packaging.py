@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -96,6 +97,32 @@ class PluginPackagingTests(unittest.TestCase):
                 self.assertIn("rules/AGENTS.md", names)
                 self.assertIn("PREVIEW_SOURCE_SHA.txt", names)
                 self.assertIn("skills/ci-governance/scripts/ci-router.py", names)
+                host_scripts = (
+                    "skills/ci-governance/scripts/ci-host-v2.py",
+                    "skills/ci-governance/scripts/ci-host-macos.py",
+                )
+                adapters = (
+                    ("scripts/ci-python-junit.py", "skills/ci-governance/scripts/ci-python-junit.py"),
+                    ("scripts/ci-unittest-junit.py", "skills/ci-governance/scripts/ci-unittest-junit.py"),
+                    ("scripts/ci-pytest-strict.py", "skills/ci-governance/scripts/ci-pytest-strict.py"),
+                )
+                for host_script in host_scripts:
+                    self.assertNotIn(host_script, names)
+                    self.assertFalse((stage_dir / host_script).exists())
+                for source_rel, archive_rel in adapters:
+                    self.assertIn(archive_rel, names)
+                    expected_bytes = (ROOT / source_rel).read_bytes()
+                    self.assertEqual(zf.read(archive_rel), expected_bytes)
+                    mode = (zf.getinfo(archive_rel).external_attr >> 16) & 0o777
+                    self.assertEqual(mode, 0o755, f"{archive_rel} expected mode 0755")
+                    staged = stage_dir / archive_rel
+                    self.assertEqual(staged.read_bytes(), expected_bytes)
+                    self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
+                private_ids = (b"123608299", b"1252486184", b"1456302039", b"1308247585", b"1187867245")
+                for name in names:
+                    payload = zf.read(name)
+                    self.assertFalse(any(identifier in payload for identifier in private_ids),
+                                     f"Private host identifier leaked in {name}")
 
                 for name in (
                     "plugin.json",
@@ -125,7 +152,9 @@ class PluginPackagingTests(unittest.TestCase):
                     )
                 for forbidden_name in (
                     "verification-plan.py",
-                    "test_ci_router.py",
+                    "test_ci_router_unit.py",
+                    "test_ci_router_integration.py",
+                    "ci_router_test_helpers.py",
                     "test_workflow_contracts.py",
                     "test_plugin_packaging.py",
                 ):
@@ -151,6 +180,20 @@ class PluginPackagingTests(unittest.TestCase):
             self.assertFalse((stage_dir / "tests").exists())
             self.assertFalse((stage_dir / "archive").exists())
 
+            # Exercise the exact archive validator used by the shared updater.
+            updater_spec = importlib.util.spec_from_file_location(
+                "eg_plugin_update", ROOT / "scripts/plugin-update.py"
+            )
+            updater = importlib.util.module_from_spec(updater_spec)
+            updater_spec.loader.exec_module(updater)
+            identity = {
+                "digest": hashlib.sha256(zip1.read_bytes()).hexdigest(),
+                "tag": f"v{version}",
+                "sha": fake_sha,
+            }
+            updated_files = updater.archive_files(zip1, identity)
+            self.assertEqual(set(updated_files), names)
+
     def test_package_plugin_rejects_symlinks_inside_skills(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -175,6 +218,28 @@ class PluginPackagingTests(unittest.TestCase):
                 ],
                 capture_output=True,
                 text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Symlink forbidden", proc.stderr)
+
+    def test_package_plugin_rejects_symlinked_portable_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            shutil.copy2(ROOT / "plugin.json", repo / "plugin.json")
+            shutil.copytree(ROOT / "rules", repo / "rules")
+            shutil.copytree(ROOT / "skills", repo / "skills")
+            shutil.copytree(ROOT / "scripts", repo / "scripts")
+            adapter = repo / "scripts/ci-python-junit.py"
+            target = Path(tmp) / "outside.py"
+            target.write_text("print('outside')\n", encoding="utf-8")
+            adapter.unlink()
+            adapter.symlink_to(target)
+
+            proc = subprocess.run(
+                [sys.executable, str(PACKAGER), "--repo-root", str(repo),
+                 "--output-dir", str(Path(tmp) / "out"), "--source-sha", "c" * 40],
+                capture_output=True, text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Symlink forbidden", proc.stderr)

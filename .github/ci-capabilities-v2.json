@@ -13,6 +13,7 @@
       ".gitignore",
       "README.md",
       "plugin.json",
+      "archive/README.md",
       "references/**",
       "skills/ci-governance/assets/examples/ci-caller.example.yml",
       "skills/ci-governance/assets/examples/ci-capabilities.example.json",
@@ -61,21 +62,18 @@
       "timeout_minutes": 5
     },
     {
-      "id": "governance-router",
-      "tier": "V2",
+      "id": "governance-router-unit",
+      "tier": "V1",
       "scope": "affected",
-      "paths": [
-        "skills/ci-governance/scripts/**",
-        "scripts/ci-macos-host-probe.py",
-        "scripts/ci-pytest-junit-probe.py",
-        "scripts/ci-pytest-strict.py",
-        "scripts/ci-python-junit.py",
-        "scripts/ci-unittest-junit.py",
-        "tests/test_ci_router.py",
-        ".github/ci-capabilities-v2.json"
-      ],
       "requires": [
         "governance-static"
+      ],
+      "paths": [
+        "skills/ci-governance/scripts/ci-router.py",
+        "scripts/ci-unittest-junit.py",
+        "tests/ci_router_test_helpers.py",
+        "tests/test_ci_router_unit.py",
+        ".github/ci-capabilities-v2.json"
       ],
       "runner": [
         "ubuntu-latest"
@@ -91,9 +89,56 @@
         "-B",
         "scripts/ci-unittest-junit.py",
         "--pattern",
-        "test_ci_router.py"
+        "test_ci_router_unit.py"
       ],
-      "timeout_minutes": 15
+      "timeout_minutes": 5
+    },
+    {
+      "id": "governance-router-integration",
+      "tier": "V2",
+      "scope": "affected",
+      "requires": [
+        "governance-static",
+        "governance-router-unit"
+      ],
+      "paths": [
+        "skills/ci-governance/scripts/**",
+        "scripts/ci-macos-host-probe.py",
+        "scripts/ci-pytest-junit-probe.py",
+        "scripts/ci-pytest-strict.py",
+        "scripts/ci-python-junit.py",
+        "scripts/ci-unittest-junit.py",
+        "tests/ci_router_test_helpers.py",
+        "tests/test_ci_router_integration.py",
+        ".github/ci-capabilities-v2.json"
+      ],
+      "runner": [
+        "ubuntu-latest"
+      ],
+      "fork_safe": false,
+      "stages": [
+        "milestone",
+        "ready",
+        "release"
+      ],
+      "command": [
+        "python3",
+        "-B",
+        "scripts/ci-unittest-junit.py",
+        "--pattern",
+        "test_ci_router_integration.py"
+      ],
+      "timeout_minutes": 15,
+      "include_rules": [
+        {
+          "paths": [
+            "tests/test_ci_router.py"
+          ],
+          "statuses": [
+            "deleted"
+          ]
+        }
+      ]
     },
     {
       "id": "governance-workflow",
@@ -105,6 +150,7 @@
         "AGENTS.md",
         "README.md",
         "plugin.json",
+        "archive/README.md",
         "references/**",
         "rules/**",
         "skills/**/*.md",
@@ -147,7 +193,9 @@
         "plugin.json",
         ".agents/plugins/marketplace.json",
         "scripts/ci-unittest-junit.py",
-        "tests/test_plugin_packaging.py"
+        "tests/test_plugin_packaging.py",
+        "scripts/ci-python-junit.py",
+        "scripts/ci-pytest-strict.py"
       ],
       "requires": [
         "governance-static"
@@ -173,8 +221,7 @@
         {
           "paths": [
             "skills/**",
-            "rules/**",
-            "references/**"
+            "rules/**"
           ],
           "statuses": [
             "added",
