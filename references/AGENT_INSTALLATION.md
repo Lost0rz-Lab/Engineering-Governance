@@ -1,6 +1,6 @@
 # Engineering Governance 多 Agent 标准化安装与配置指南
 
-本指南沉淀 `Engineering Governance` 插件在不同 AI Agent 宿主与业务项目中的**标准化安装、挂载与新 Agent 快速接入流程**。所有 7 域路由边界（L0）、`SKILL.md` 速查路线（L1 <= 50 行）、37 条黄金路由用例及打包安全性均已由本仓自动化契约锁死；后续新补充 Agent 接入时，只需严格按本规范完成挂载并执行末尾“30 秒冒烟核验”，**无需重复运行多轮子 Agent 全量基准测试**。
+本指南沉淀 `Engineering Governance` 插件在不同 AI Agent 宿主与业务项目中的**标准化安装、挂载与新 Agent 快速接入流程**。所有 7 域路由边界（L0）、`SKILL.md` 速查路线（L1 <= 50 行）、41 条黄金路由静态覆盖夹具（覆盖全部 7 域模式及正交双域配对场景）及打包安全性均已由本仓自动化契约锁定。静态测试验证 schema 与模式覆盖，不代表模型实时路由表现；后续新补充 Agent 接入时，只需严格按本规范完成挂载并执行末尾“30 秒冒烟核验”，**无需重复运行多轮子 Agent 全量基准测试**。
 
 ---
 
@@ -122,7 +122,7 @@ python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-v2-catalog --repo-root <PROJECT_ROOT>
 ```
 
-版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。已发布的 v0.13.0 绑定 `dca579042d0e34bcdcc87f6ed1978a839e446390`。v0.13.1 及后续候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace；当前 Agent 可进行证据核验，不强制另一个模型。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
+版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。已发布的 v0.13.0 绑定 `dca579042d0e34bcdcc87f6ed1978a839e446390`。已发布的 v0.13.1 绑定 `ffc1c83f860e1500b019f7054ea12893c0839275`。v0.13.2 及后续候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace；当前 Agent 可进行证据核验，不强制另一个模型。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
 
 ---
 

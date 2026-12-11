@@ -20,4 +20,5 @@ concurrency:
 jobs:
   governed:
     if: github.event.pull_request.draft == false
+    # External forks or self-hosted mirrors must replace Lost0rz-Lab/Engineering-Governance and the 40-character SHA with their own reviewed <OWNER>/<REPO>@<ACCEPTED_SHA>.
     uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@8d8e05a78a522e3ffe7061f2dbcf4295fdf94c42

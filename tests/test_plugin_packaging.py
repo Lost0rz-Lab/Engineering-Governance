@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -118,11 +119,25 @@ class PluginPackagingTests(unittest.TestCase):
                     staged = stage_dir / archive_rel
                     self.assertEqual(staged.read_bytes(), expected_bytes)
                     self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
-                private_ids = (b"123608299", b"1252486184", b"1456302039", b"1308247585", b"1187867245")
+                private_markers = (
+                    b"123608299", b"1252486184", b"1456302039", b"1308247585", b"1187867245",
+                    b"Merloom", b"VideoWorkflowLab", b"LibreTV", b"VoxCPM", b"FloatTabs",
+                    b"macmini-shared", b"CI-Trusted", b"ci-host-macos.py", b"ci-host-v2.py",
+                )
+                private_patterns = (
+                    re.compile(rb"Lost0rz-Lab/(?!Engineering-Governance\b)"),
+                    re.compile(rb"/actions/runs/[0-9]+"),
+                    re.compile(rb"/Users/"),
+                    re.compile(rb"/Volumes/"),
+                    re.compile(rb"/opt/homebrew/"),
+                )
                 for name in names:
                     payload = zf.read(name)
-                    self.assertFalse(any(identifier in payload for identifier in private_ids),
-                                     f"Private host identifier leaked in {name}")
+                    self.assertFalse(any(marker in payload for marker in private_markers),
+                                     f"Private host data leaked in {name}")
+                    for pattern in private_patterns:
+                        self.assertIsNone(pattern.search(payload),
+                                          f"Private portability pattern {pattern.pattern!r} leaked in {name}")
 
                 for name in (
                     "plugin.json",

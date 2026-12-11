@@ -351,13 +351,22 @@ class WorkflowContractTests(unittest.TestCase):
                             modes_by_skill[name].add(mode_cell[token_start:index])
                         token_start = None
         observed_modes = {name: set() for name in REQUIRED_SKILLS}
+        paired_count = 0
         for case in cases:
             self.assertNotIn(case["id"], seen_ids)
             seen_ids.add(case["id"])
             primary = case["expected_primary_skill"]
             self.assertIn(primary, REQUIRED_SKILLS)
             self.assertIn(case["expected_submode"], skill_texts[primary])
-            self.assertIn(case["max_extra_reads"], (0, 1))
+            secondary = case.get("expected_secondary_skill")
+            if secondary is None:
+                self.assertIn(case["max_extra_reads"], (0, 1))
+            else:
+                paired_count += 1
+                self.assertIn(secondary, REQUIRED_SKILLS)
+                self.assertNotEqual(secondary, primary)
+                self.assertNotIn(secondary, case["forbidden_first_hop"])
+                self.assertIn(case["max_extra_reads"], (0, 1, 2))
             self.assertIsInstance(case["forbidden_first_hop"], list)
             self.assertNotIn(primary, case["forbidden_first_hop"])
             for forbidden in case["forbidden_first_hop"]:
@@ -366,6 +375,8 @@ class WorkflowContractTests(unittest.TestCase):
             mode = case["expected_submode"]
             if mode in modes_by_skill[primary]:
                 observed_modes[primary].add(mode)
+
+        self.assertGreaterEqual(paired_count, 2)
 
         for skill, modes in modes_by_skill.items():
             with self.subTest(skill=skill):
