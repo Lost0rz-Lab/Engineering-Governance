@@ -128,17 +128,7 @@
         "--pattern",
         "test_ci_router_integration.py"
       ],
-      "timeout_minutes": 15,
-      "include_rules": [
-        {
-          "paths": [
-            "tests/test_ci_router.py"
-          ],
-          "statuses": [
-            "deleted"
-          ]
-        }
-      ]
+      "timeout_minutes": 15
     },
     {
       "id": "governance-workflow",

@@ -410,5 +410,40 @@
     ],
     "expected_submode": "host-profile",
     "max_extra_reads": 1
+  },
+  {
+    "id": "paired-ui-architecture-flow-state",
+    "prompt": "Compose the frontend interaction flow for a new onboarding flow using the existing design tokens, and decide the backend API contract and canonical SSOT owner for its persisted state.",
+    "expected_primary_skill": "ui-design",
+    "expected_secondary_skill": "architecture",
+    "forbidden_first_hop": [
+      "engineering-workflow"
+    ],
+    "expected_submode": "FLOW_WITH_TOKENS",
+    "max_extra_reads": 2
+  },
+  {
+    "id": "paired-workflow-ci-governance",
+    "prompt": "Implement a cross-module change and add a test lane for it to .github/ci-capabilities-v2.json, including the lane mapping and command.",
+    "expected_primary_skill": "engineering-workflow",
+    "expected_secondary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "ui-design",
+      "architecture"
+    ],
+    "expected_submode": "DIRECT_BUILD",
+    "max_extra_reads": 2
+  },
+  {
+    "id": "paired-incident-evidence-audit",
+    "prompt": "Probe the root cause of a blocking CI hang, then issue a formal P0-P2 release-readiness verdict grounded in the exact commit and evidence.",
+    "expected_primary_skill": "incident-doctor",
+    "expected_secondary_skill": "evidence-audit",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "ci-governance"
+    ],
+    "expected_submode": "PROBE_AND_TECHNIQUES",
+    "max_extra_reads": 2
   }
 ]
