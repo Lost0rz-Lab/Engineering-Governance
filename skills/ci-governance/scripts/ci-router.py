@@ -394,7 +394,7 @@ def effective_stages(test):
     """Default V1/V2 lanes run in milestone/ready/release; heavy V3 skips milestone unless explicit."""
     if "stages" in test:
         return tuple(test["stages"])
-    return ("milestone", "ready", "release") if test["tier"] in ("V1", "V2") else ("ready", "release")
+    return ("milestone", "ready", "release") if test["tier"] in ("V0", "V1", "V2") else ("ready", "release")
 
 
 def _validate_lane_declarations(tests, docs):
@@ -1052,8 +1052,6 @@ def _is_command_only(lane):
 
 
 def _domain_preview_stages(lane):
-    if lane["tier"] == "V0":
-        return tuple(lane.get("stages", VALID_LANE_STAGES))
     return effective_stages(lane)
 
 
@@ -1146,7 +1144,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
         if flags & {"PUBLIC_CONTRACT", "SHARED_RUNTIME", "SECURITY", "DEPENDENCY",
                     "TEST_INFRASTRUCTURE", "TEST_CONFIG"}:
             minimum = 2
-        elif flags & {"GOVERNANCE_CONTRACT", "CI_CONFIG", "BUILD_CONFIG", "DOCUMENTATION"}:
+        elif flags & {"GOVERNANCE_CONTRACT", "CI_CONFIG", "DOCUMENTATION"}:
             minimum = 0
         else:
             minimum = 1
@@ -1247,14 +1245,22 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             else:
                 issue("LANE_STAGE_INELIGIBLE", lane=focused)
         elif scope == "full":
-            for lid, lane in lanes.items():
-                if lid in stage_eligible:
+            reasons.clear()
+            full_eligible = [lid for lid, lane in lanes.items()
+                             if lid in stage_eligible and lane["scope"] == "full"]
+            if full_eligible:
+                for lid in full_eligible:
                     add(lid, "explicit_full")
-            if explicit_release:
-                if not reasons:
-                    issue("NO_ELIGIBLE_RELEASE_LANES")
-            elif not any(lanes[lid]["scope"] == "full" for lid in reasons):
-                issue("NO_ELIGIBLE_FULL_LANE")
+            else:
+                eligible = [lid for lid, lane in lanes.items()
+                            if lid in stage_eligible and lane["scope"] != "focused"]
+                for lid in eligible:
+                    add(lid, "explicit_full")
+                if explicit_release:
+                    if not eligible:
+                        issue("NO_ELIGIBLE_RELEASE_LANES")
+                else:
+                    issue("NO_ELIGIBLE_FULL_LANE")
 
     # Explicit accepted V3 command fanout alternatives are conditional routing,
     # not supersedes pruning. Reuse the existing Git/AST proof; retain every
@@ -1326,7 +1332,7 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
 
     # No supersedes-based pruning until equivalence and path/domain coverage
     # can be verified in the later coverage-audit phase.
-    if not deferred and scope in ("affected", "full"):
+    if not deferred and scope == "affected":
         for item in evidence:
             path = item["path"]
             if item["unresolved"]:
@@ -3585,7 +3591,7 @@ def accepted_plan_digest_valid(plan):
         return False
 
 
-def _accepted_lane_specs(config, selected, scope, stage):
+def _accepted_lane_specs(config, selected, scope, stage, *, command_source="ACCEPTED_CATALOG_DECLARATION"):
     by_id = {lane["id"]: lane for lane in config.get("tests", [])}
     seen = set()
     lanes = []
@@ -3604,14 +3610,14 @@ def _accepted_lane_specs(config, selected, scope, stage):
                       "requires": lane.get("requires", []),
                       "timeout_minutes": lane.get("timeout_minutes", 20),
                       "fork_safe": lane.get("fork_safe", False),
-                      "command_source": "ACCEPTED_CATALOG_DECLARATION",
+                      "command_source": command_source,
                       **({"evidence_kind": "command"} if lane.get("evidence_kind") == "command" else {})})
     return lanes
 
 
 def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage="ready",
                      source_trust="internal", _filters=None, accepted_main=False,
-                     config_ref=None, focused_test=""):
+                     config_ref=None, focused_test="", candidate_catalog=False):
     """Materialize only accepted, explicitly declared lane recipes.
 
     This is a host-review plan, not an execution token. Recompute selection
@@ -3627,6 +3633,11 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
                 or (stage in ("none", "focused", "release")
                     and (classification.get("base") != config_ref or classification.get("changes")))):
             raise RouteError("ACCEPTED_MAIN_SCOPE_MISMATCH")
+    elif candidate_catalog:
+        if (accepted_main or source_trust != "internal" or stage != "ready"
+                or config_path != ".github/ci-capabilities-v2.json" or focused_test
+                or config_ref != classification.get("head")):
+            raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
     elif config_ref != classification.get("base") or focused_test or stage not in ("ready", "milestone"):
         raise RouteError("ACCEPTED_PLAN_PREVIEW_MISMATCH")
     scope = "focused" if stage == "focused" else "full" if stage == "release" else "affected"
@@ -3644,8 +3655,14 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
                                   focused=focused_test, source_trust=source_trust, _filters=_filters,
                                   _accepted_explicit=accepted_main)
     selected = [row["id"] for row in plan["selected"]]
-    lanes = _accepted_lane_specs(config, selected, scope, plan["stage"])
+    command_source = ("HOSTED_INTERNAL_CANDIDATE_CATALOG" if candidate_catalog
+                      else "ACCEPTED_CATALOG_DECLARATION")
+    lanes = _accepted_lane_specs(config, selected, scope, plan["stage"], command_source=command_source)
     issues = list(plan["mapping_issues"])
+    if candidate_catalog:
+        for lane in lanes:
+            if sorted(lane["runner"]) not in (["ubuntu-latest"], ["macos-26"]):
+                issues.append({"code": "HOSTED_CANDIDATE_REQUIRES_HOSTED_RUNNER", "lane": lane["id"]})
     if source_trust == "fork":
         for lane in lanes:
             if not lane["fork_safe"] or lane["runner"] != ["ubuntu-latest"]:
@@ -3670,7 +3687,8 @@ def accepted_v2_plan(config, classification, accepted_ref, config_path, *, stage
     result = {"contract": ACCEPTED_V2_PLAN, "catalog_contract": PREVIEW_CONTRACT,
               "mode": config["mode"], "base": classification["base"], "head": classification["head"],
               "config_ref": config_ref, "config_sha256": classification["config_sha256"],
-              "config_path": config_path, "config_source": "HOST_SELECTED_LOCAL_DEFAULT_REF",
+              "config_path": config_path, "config_source": ("HOSTED_INTERNAL_CANDIDATE_CATALOG" if candidate_catalog
+                                                                  else "HOST_SELECTED_LOCAL_DEFAULT_REF"),
               "accepted_ref": accepted_ref, "scope": scope, "stage": plan["stage"],
               **({"accepted_main": True, "focused_test": focused_test} if accepted_main else {}),
               "source_trust": source_trust, "changed_paths": [r["path"] for r in classification["changes"]],
@@ -4046,17 +4064,27 @@ def _reviewed_retirement(repo, base, head, config, proposed, reviewed, cls,
 def run_accepted_v2_plan(args):
     """Local host-selected default-branch plan; no worktree or proposed commands."""
     accepted_main = getattr(args, "accepted_main", False)
+    allow_hosted_candidate = getattr(args, "allow_hosted_candidate_catalog", False)
     focused_test = getattr(args, "focused_test", "")
     if (args.worktree or args.output or args.preview_scope or args.preview_domain or args.preview_lane
             or args.config_source != "base"
             or args.source_trust not in ("internal", "fork")
-            or (not accepted_main and (focused_test or args.stage not in ("ready", "milestone")))
+            or (not accepted_main and not allow_hosted_candidate and (focused_test or args.stage not in ("ready", "milestone")))
             or (accepted_main and (args.source_trust != "internal" or not SHA.fullmatch(args.head or "")
                 or args.config_path != ".github/ci-capabilities-v2.json"
                 or args.stage not in ("none", "focused", "ready", "milestone", "release")
                 or (args.stage == "focused") != bool(focused_test)))
             or (args.source_trust == "fork" and args.config_path != ".github/ci-capabilities-v2.json")):
         raise RouteError("ACCEPTED_PLAN_REQUIRES_COMMITTED_INTERNAL_OR_FORMAL_FORK_SCOPE")
+    if allow_hosted_candidate:
+        if accepted_main:
+            raise RouteError("ACCEPTED_MAIN_REJECTS_PROPOSED_CATALOG_REVIEW")
+        if args.source_trust != "internal":
+            raise RouteError("FORK_CATALOG_REVIEW_NOT_AUTHORIZED")
+        if args.config_path != ".github/ci-capabilities-v2.json":
+            raise RouteError("HOSTED_CANDIDATE_CATALOG_INVALID_PATH")
+        if args.stage != "ready":
+            raise RouteError("HOSTED_CANDIDATE_CATALOG_REQUIRES_READY")
     if not args.trusted_ref:
         raise RouteError("ACCEPTED_PLAN_REQUIRES_TRUSTED_REMOTE_REF")
     repo = args.repo_root
@@ -4106,6 +4134,8 @@ def run_accepted_v2_plan(args):
     onboarding = getattr(args, "reviewed_onboarding_evidence", "")
     retirement = getattr(args, "reviewed_retirement_evidence", "")
     catalog_change = not accepted_main and (head_digest != digest or args.config_path in changed)
+    if allow_hosted_candidate and (onboarding or retirement):
+        raise RouteError("HOSTED_CANDIDATE_CATALOG_REJECTS_TRANSITION_EVIDENCE")
     if retirement and (onboarding or not catalog_change or not reviewed
                        or args.source_trust != "internal" or args.stage != "ready"):
         raise RouteError("V2_RETIREMENT_REQUIRES_REVIEWED_INTERNAL_READY_PR")
@@ -4115,7 +4145,50 @@ def run_accepted_v2_plan(args):
         raise RouteError("ACCEPTED_MAIN_REJECTS_PROPOSED_CATALOG_REVIEW")
     if args.source_trust == "fork" and reviewed:
         raise RouteError("FORK_CATALOG_REVIEW_NOT_AUTHORIZED")
-    if catalog_change:
+    if allow_hosted_candidate and catalog_change:
+        if head_digest == digest:
+            raise RouteError("V2_CATALOG_REVIEW_DIGEST_OR_PATH_MISMATCH")
+        if reviewed and (not re.fullmatch(r"[0-9a-f]{64}", reviewed) or reviewed != head_digest):
+            raise RouteError("V2_CATALOG_REVIEW_DIGEST_OR_PATH_MISMATCH")
+        try:
+            proposed = json.loads(git(repo, "show", head + ":" + args.config_path),
+                                  object_pairs_hook=_unique_json_object)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            raise RouteError("V2_CATALOG_REVIEW_INVALID_JSON") from exc
+        if not isinstance(proposed, dict):
+            raise RouteError("V2_CATALOG_REVIEW_INVALID_JSON")
+        if proposed.get("contract") != PREVIEW_CONTRACT:
+            raise RouteError("V2_CATALOG_REVIEW_REQUIRES_V2")
+        inventory, status = _check_v2_catalog_inventory(repo, head, args.config_path)
+        if status or inventory["config_sha256"] != head_digest:
+            print(json.dumps({"catalog_inventory_issues": inventory["mapping_issues"],
+                              "unmapped_tracked_paths": inventory["unmapped_tracked_paths"],
+                              "milestone_mapping_issues": inventory["milestone_mapping_issues"],
+                              "milestone_unmapped_tracked_paths": inventory["milestone_unmapped_tracked_paths"],
+                              "nonregular_tracked_paths": inventory["nonregular_tracked_paths"]},
+                             sort_keys=True), file=sys.stderr)
+            raise RouteError("V2_CATALOG_REVIEW_INVENTORY_BLOCKED")
+        candidate_filters = _compile_preview_catalog(proposed)
+        candidate_import_paths = (python_import_only_paths(repo, base, head)
+            if any(lane.get("import_only_alternatives") for lane in proposed.get("tests", [])) else ())
+        cls = classification_preview(proposed, changed, base, head, head_digest,
+            nonregular_paths=nonregular_changes(repo, base, head),
+            removed_paths=removed_paths(repo, base, head, entries=entries, tree_reads=tree_reads),
+            executable_paths=preview_executable_paths(repo, base, head, changed, tree_reads=tree_reads),
+            change_events=preview_change_events(repo, base, head, changed, entries=entries),
+            _filters=candidate_filters, import_only_paths=candidate_import_paths)
+        result = accepted_v2_plan(proposed, cls, accepted_ref, args.config_path, stage=args.stage,
+            source_trust="internal", _filters=candidate_filters, config_ref=head, candidate_catalog=True)
+        result["candidate_catalog_execution"] = {
+            "accepted_base_config_sha256": digest, "candidate_config_ref": head,
+            "candidate_config_sha256": head_digest, "inventory_status": "VALID",
+            "command_source": "HOSTED_INTERNAL_CANDIDATE_CATALOG",
+            "ephemeral_hosted_only": True, "merge_authority": "NONE"}
+        result["plan_sha256"] = accepted_plan_digest(result)
+        return result
+    if allow_hosted_candidate and not catalog_change and reviewed:
+        raise RouteError("V2_CATALOG_REVIEW_REQUIRES_CHANGED_CATALOG")
+    if catalog_change and args.source_trust != "fork":
         if not reviewed:
             raise RouteError("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW")
         if (args.config_path != ".github/ci-capabilities-v2.json"
@@ -4138,6 +4211,8 @@ def run_accepted_v2_plan(args):
         if status or inventory["config_sha256"] != reviewed:
             print(json.dumps({"catalog_inventory_issues": inventory["mapping_issues"],
                               "unmapped_tracked_paths": inventory["unmapped_tracked_paths"],
+                              "milestone_mapping_issues": inventory["milestone_mapping_issues"],
+                              "milestone_unmapped_tracked_paths": inventory["milestone_unmapped_tracked_paths"],
                               "nonregular_tracked_paths": inventory["nonregular_tracked_paths"]},
                              sort_keys=True), file=sys.stderr)
             raise RouteError("V2_CATALOG_REVIEW_INVENTORY_BLOCKED")
@@ -4156,7 +4231,7 @@ def run_accepted_v2_plan(args):
     result = accepted_v2_plan(config, cls, accepted_ref, args.config_path, stage=args.stage,
                               source_trust=args.source_trust, _filters=filters,
                               accepted_main=accepted_main, config_ref=config_ref, focused_test=focused_test)
-    if catalog_change:
+    if catalog_change and args.source_trust != "fork":
         if args.source_trust == "internal" and args.stage == "ready":
             result = _catalog_retirement_diagnostics(repo, base, head, config, proposed,
                                                      reviewed, cls, result, tree_reads=tree_reads)
@@ -4173,6 +4248,13 @@ def run_accepted_v2_plan(args):
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
             "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
         result["plan_sha256"] = accepted_plan_digest(result)
+    elif catalog_change and args.source_trust == "fork":
+        result["mapping_issues"] = list(result["mapping_issues"]) + [
+            {"code": "FORK_CATALOG_CHANGE_REQUIRES_REVIEW", "path": args.config_path}]
+        result["plan_status"] = "BLOCKED_REVIEW"
+        result["lane_specs"] = []
+        result["plan_sha256"] = accepted_plan_digest(result)
+        return result
     return result
 
 
@@ -4259,7 +4341,9 @@ def _verify_accepted_checkout(repo, plan, allowed_gitlinks=()):
         raise RouteError("ACCEPTED_RUN_REQUIRES_REPO_ROOT")
     if git(repo, "rev-parse", "HEAD").decode().strip() != plan["head"]:
         raise RouteError("ACCEPTED_RUN_CHECKOUT_HEAD_MISMATCH")
-    if git(repo, "rev-parse", "--verify", plan["accepted_ref"] + "^{commit}").decode().strip() != plan["config_ref"]:
+    accepted_ref_commit = git(repo, "rev-parse", "--verify", plan["accepted_ref"] + "^{commit}").decode().strip()
+    expected_accepted_ref = plan["base"] if "candidate_catalog_execution" in plan else plan["config_ref"]
+    if accepted_ref_commit != expected_accepted_ref:
         raise RouteError("ACCEPTED_RUN_BASE_MOVED")
     # Reject hidden index flags rather than letting status omit those files.
     flags = git(repo, "ls-files", "-v", "-z")
@@ -4630,7 +4714,14 @@ def run_accepted_v2(args):
     # hosted execution boundary is wired. Local and Mac execution stay denied.
     if args.source_trust == "fork":
         raise RouteError("FORK_EXECUTION_REQUIRES_DEDICATED_HOSTED_BOUNDARY")
+    allow_hosted_candidate = getattr(args, "allow_hosted_candidate_catalog", False)
+    if allow_hosted_candidate and sorted(labels) not in (["ubuntu-latest"], ["macos-26"]):
+        raise RouteError("HOSTED_CANDIDATE_CATALOG_REQUIRES_HOSTED_RUNNER")
     plan = run_accepted_v2_plan(args)
+    if ("candidate_catalog_execution" in plan
+            and (not allow_hosted_candidate
+                 or sorted(labels) not in (["ubuntu-latest"], ["macos-26"]))):
+        raise RouteError("HOSTED_CANDIDATE_CATALOG_REQUIRES_HOSTED_RUNNER")
     if plan["plan_sha256"] != args.expect_plan_sha256:
         raise RouteError("ACCEPTED_RUN_PLAN_DIGEST_MISMATCH")
     if plan["plan_status"] == "BLOCKED_REVIEW":
@@ -4795,6 +4886,8 @@ def run_accepted_v2(args):
         result["catalog_onboarding"] = plan["catalog_onboarding"]
     if "catalog_retirement" in plan:
         result["catalog_retirement"] = plan["catalog_retirement"]
+    if "candidate_catalog_execution" in plan:
+        result["candidate_catalog_execution"] = plan["candidate_catalog_execution"]
     if policy_lane is not None:
         result["skip_policy_execution"] = {
             "lane_id": policy_lane["id"], "adapter_bundle_sha256": args.skip_policy_adapter_digest,
@@ -4964,7 +5057,7 @@ def successful_receipt_consistent(plan, receipt, *, policy_expected=None):
 
 def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expected=None,
                                  reviewed_catalog_sha256=None, reviewed_onboarding_evidence=None,
-                                 reviewed_retirement_evidence=None):
+                                 reviewed_retirement_evidence=None, allow_hosted_candidate_catalog=False):
     """Verify V2 plan identity and successful local command evidence.
 
     This check does not attest the host, sandbox, test validity or merge authority.
@@ -4973,6 +5066,39 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
     if not isinstance(plan, dict) or not isinstance(receipt, dict):
         return False
     main = plan.get("accepted_main") is True
+    candidate_exec = "candidate_catalog_execution" in plan
+    if candidate_exec:
+        metadata = plan.get("candidate_catalog_execution")
+        if (allow_hosted_candidate_catalog is not True or main or plan.get("stage") != "ready"
+                or plan.get("scope") != "affected"
+                or plan.get("config_path") != ".github/ci-capabilities-v2.json"
+                or plan.get("config_ref") != plan.get("head")
+                or plan.get("config_source") != "HOSTED_INTERNAL_CANDIDATE_CATALOG"
+                or not isinstance(runner_labels, list)
+                or sorted(runner_labels) not in (["ubuntu-latest"], ["macos-26"])
+                or any(k in plan for k in ("catalog_change_review", "catalog_onboarding", "catalog_retirement"))
+                or not isinstance(metadata, dict)
+                or set(metadata) != {"accepted_base_config_sha256", "candidate_config_ref",
+                    "candidate_config_sha256", "inventory_status", "command_source",
+                    "ephemeral_hosted_only", "merge_authority"}
+                or not isinstance(metadata.get("accepted_base_config_sha256"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", metadata["accepted_base_config_sha256"])
+                or metadata["accepted_base_config_sha256"] == plan.get("config_sha256")
+                or metadata.get("candidate_config_ref") != plan.get("head")
+                or metadata.get("candidate_config_sha256") != plan.get("config_sha256")
+                or metadata.get("inventory_status") != "VALID"
+                or metadata.get("command_source") != "HOSTED_INTERNAL_CANDIDATE_CATALOG"
+                or metadata.get("ephemeral_hosted_only") is not True
+                or metadata.get("merge_authority") != "NONE"
+                or receipt.get("candidate_catalog_execution") != metadata
+                or (reviewed_catalog_sha256 is not None
+                    and reviewed_catalog_sha256 != plan.get("config_sha256"))):
+            return False
+    elif "candidate_catalog_execution" in receipt:
+        return False
+    if (not candidate_exec
+            and plan.get("config_source") != "HOST_SELECTED_LOCAL_DEFAULT_REF"):
+        return False
     if main:
         stage = plan.get("stage")
         scope = "focused" if stage == "focused" else "full" if stage == "release" else "affected"
@@ -4988,7 +5114,8 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
             return False
     elif (any(k in plan or k in receipt for k in ("accepted_main", "focused_test"))
           or "scope" in receipt or plan.get("stage") not in ("ready", "milestone")
-          or plan.get("scope") != "affected" or plan.get("config_ref") != plan.get("base")):
+          or plan.get("scope") != "affected"
+          or (plan.get("config_ref") != plan.get("head" if candidate_exec else "base"))):
         return False
     if (plan.get("contract") != ACCEPTED_V2_PLAN
             or receipt.get("contract") != ACCEPTED_V2_RUN
@@ -5025,7 +5152,8 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                     "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
                 or receipt.get("catalog_change_review") != plan["catalog_change_review"]):
             return False
-    elif reviewed_catalog_sha256 is not None or "catalog_change_review" in receipt:
+    elif ((reviewed_catalog_sha256 is not None and not candidate_exec)
+          or "catalog_change_review" in receipt):
         return False
     if "catalog_onboarding" in plan:
         if (main or "catalog_change_review" not in plan or not reviewed_onboarding_evidence
@@ -5121,7 +5249,8 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                 or len(set(requires)) != len(requires) or not set(requires) <= seen
                 or lane.get("scope") not in PREVIEW_SCOPES
                 or (lane.get("scope") == "full" and plan["scope"] != "full")
-                or lane.get("command_source") != "ACCEPTED_CATALOG_DECLARATION"):
+                or lane.get("command_source") != ("HOSTED_INTERNAL_CANDIDATE_CATALOG" if candidate_exec
+                                                     else "ACCEPTED_CATALOG_DECLARATION")):
             return False
         seen.add(lid)
     if main and ((plan["stage"] == "none" and selected)
@@ -5171,6 +5300,10 @@ def _check_v2_catalog_inventory(repo, ref, config_path, *, inert_gitlinks=None):
     unmapped = sorted(row["path"] for row in plan["path_impacts"]
                       if not row["documentation_candidate"] and not row.get("matched_lanes"))
     issues = list(plan["mapping_issues"])
+    milestone_plan = _affected_plan_preview(config, classification, stage="milestone", scope="affected", _filters=filters)
+    milestone_unmapped = sorted(row["path"] for row in milestone_plan["path_impacts"]
+                                if not row["documentation_candidate"] and not row.get("matched_lanes"))
+    milestone_issues = list(milestone_plan["mapping_issues"])
     # Report unused path patterns separately. Future additions/deletions may
     # deliberately reference a currently absent path; do not infer dead code.
     unmatched = []
@@ -5181,13 +5314,15 @@ def _check_v2_catalog_inventory(repo, ref, config_path, *, inert_gitlinks=None):
                     if not any(match(pattern, path) for path in tracked):
                         unmatched.append({"lane": lid, "polarity": polarity,
                                           "rule": rule["rule"], "pattern": pattern})
-    blocked = bool(issues or unmapped or special)
+    blocked = bool(issues or unmapped or milestone_issues or milestone_unmapped or special)
     result = {"contract": "EG_CI_CATALOG_CHECK_V2", "catalog_contract": PREVIEW_CONTRACT,
               "mode": config["mode"], "config_ref": ref, "config_path": config_path,
               "config_sha256": digest, "tracked_file_count": len(tracked),
               "lane_count": len(config.get("tests", [])),
               "inventory_probe": "SYNTHETIC_MODIFIED_PATHS",
               "unmapped_tracked_paths": unmapped, "mapping_issues": issues,
+              "milestone_mapping_issues": milestone_issues,
+              "milestone_unmapped_tracked_paths": milestone_unmapped,
               "nonregular_tracked_paths": special,
               "unmatched_patterns": unmatched,
               "status": "REVIEW_REQUIRED" if blocked else "VALID",
@@ -5216,6 +5351,8 @@ def main():
     p.add_argument("--output", type=Path)
     p.add_argument("--reviewed-catalog-sha256", default="",
                    help="Explicit host-reviewed proposed formal V2 catalog digest; accepted-base commands only")
+    p.add_argument("--allow-hosted-candidate-catalog", action="store_true",
+                   help="Ephemeral GitHub-hosted internal Ready PR only: allow validated head catalog execution")
     p.add_argument("--reviewed-onboarding-evidence", default="",
                    help="Admin-reviewed isolated CI tree:run:attempt:artifact:scope digest; no candidate commands")
     p.add_argument("--reviewed-retirement-evidence", default="",
@@ -5241,6 +5378,8 @@ def main():
     try:
         if (args.accepted_main or args.focused_test) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("ACCEPTED_MAIN_FLAGS_REQUIRE_ACCEPTED_PLAN_OR_RUN")
+        if args.allow_hosted_candidate_catalog and args.mode not in ("accepted-plan", "accepted-run"):
+            raise RouteError("HOSTED_CANDIDATE_CATALOG_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if (args.reviewed_catalog_sha256 or args.reviewed_onboarding_evidence or args.reviewed_retirement_evidence) and args.mode not in ("accepted-plan", "accepted-run"):
             raise RouteError("V2_CATALOG_REVIEW_REQUIRES_ACCEPTED_PLAN_OR_RUN")
         if args.allow_inert_gitlink and args.mode != "accepted-run" and not (

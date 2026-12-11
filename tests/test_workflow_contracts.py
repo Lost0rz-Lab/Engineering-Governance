@@ -42,6 +42,23 @@ OBSOLETE_SKILL_DIRS = (
 ANTHROPIC_UPSTREAM_BLOB = "a5333457c414d20d625f307df945842c0952ecc3"
 
 
+def bash_lines_without_heredocs(lines):
+    visible = []
+    heredoc = None
+    delimiter = re.compile(r"<<-?['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+    for line in lines:
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            continue
+        match = delimiter.search(line)
+        if match:
+            heredoc = match.group(1)
+            continue
+        visible.append(line)
+    return visible
+
+
 def parse_frontmatter(text: str) -> dict[str, str]:
     match = re.match(r"\A---\n(.*?)\n---\n", text, flags=re.DOTALL)
     if not match:
@@ -71,6 +88,50 @@ def parse_frontmatter(text: str) -> dict[str, str]:
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_bash_run_guards_fail_closed_under_errexit(self):
+        for workflow_path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            lines = workflow_path.read_text(encoding="utf-8").splitlines()
+            index = 0
+            while index < len(lines):
+                if lines[index].strip() != "run: |":
+                    index += 1
+                    continue
+                block_indent = len(lines[index]) - len(lines[index].lstrip())
+                script = []
+                index += 1
+                while index < len(lines):
+                    line = lines[index]
+                    if line.strip() and len(line) - len(line.lstrip()) <= block_indent:
+                        break
+                    script.append(line.strip())
+                    index += 1
+                script = bash_lines_without_heredocs(script)
+                cursor = 0
+                while cursor < len(script):
+                    line = script[cursor]
+                    if "[[" not in line:
+                        cursor += 1
+                        continue
+                    prefix = line.split("[[", 1)[0].strip()
+                    if prefix.endswith(("if", "elif", "while")):
+                        cursor += 1
+                        continue
+                    statement = line
+                    while "]]" not in statement and cursor + 1 < len(script):
+                        cursor += 1
+                        statement += " " + script[cursor]
+                    self.assertIn("]]", statement, f"unclosed [[ in {workflow_path}")
+                    suffix = statement.split("]]", 1)[1].strip()
+                    with self.subTest(workflow=workflow_path.name, statement=statement):
+                        self.assertRegex(suffix, r"^\|\|\s+exit\s+1(?:\s|$)")
+                    cursor += 1
+
+    def test_bash_guard_scanner_skips_heredoc_payload(self):
+        script = ["python3 - <<'PY'", "guards = [[True, False]]", "PY",
+                  "python3 - <<EOF", "guards = [[False, True]]", "EOF",
+                  "[[ $ready == true ]] || exit 1"]
+        self.assertEqual(bash_lines_without_heredocs(script), ["[[ $ready == true ]] || exit 1"])
+
     def test_seven_orthogonal_domains_and_lightweight_entry_budget(self):
         actual_dirs = sorted(p.name for p in (ROOT / "skills").iterdir() if p.is_dir())
         self.assertEqual(actual_dirs, sorted(REQUIRED_SKILLS))
@@ -640,11 +701,14 @@ class WorkflowContractTests(unittest.TestCase):
         manual = workflow.split("\n  contracts:\n", 1)[1].split("\n  native-v2:\n", 1)[0]
         native, result = workflow.split("\n  native-v2:\n", 1)[1].split("\n  ready-result:\n", 1)
         self.assertIn("if: github.event_name == 'workflow_dispatch'\n", manual)
-        self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.draft == false", native)
-        self.assertIn("ci-v2-reusable.yml@f9aba208e7549c6a2da4e73889b20d28be5835ee", native)
+        self.assertIn("push:\n    branches: [main]", workflow)
+        self.assertIn("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5", workflow)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4", workflow)
+        self.assertIn("if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || (github.event_name == 'push' && github.ref == 'refs/heads/main')", native)
+        self.assertIn("ci-v2-reusable.yml@6f4617c16e44f0c76ffff3506dd399df61d76a04", native)
         self.assertIn("needs: [native-v2, contracts]", result)
         self.assertIn("name: Governance Ready result", result)
-        self.assertIn("if: always() && github.event_name == 'pull_request'", result)
+        self.assertIn("if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false", result)
         for forbidden in ("select-engine:", "v2-candidate:", "EG_SELF_READY_ENGINE",
                           "ci-v2-shadow.yml@", "ci-router-reusable.yml@", "secrets:",
                           "head.ref", "READY_ENGINE_V1", "fallback_full"):
@@ -705,6 +769,13 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("SELECTED_CHECKS_ONLY", manual)
         self.assertNotIn("trusted-ci-router.py", manual)
         self.assertNotIn("check-catalog", manual)
+        affected = manual.split("      - name: Manual affected test suites selected by router", 1)[1].split("      - name:", 1)[0]
+        self.assertIn('ci-router.py", "lightweight-plan"', affected)
+        self.assertIn('"--config-source", "file", "--stage", "ready"', affected)
+        self.assertIn("mapping_issues", affected)
+        self.assertIn('selected = report.get("selected")', affected)
+        self.assertIn('catalog.get("tests", [])', affected)
+        self.assertIn("AFFECTED_TEST_SUITES_NONE_SELECTED", affected)
         guard = manual.split("      - name: Validate explicit manual scope", 1)[1]
         guard = guard.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
         script = "\n".join(line[10:] for line in guard.splitlines())

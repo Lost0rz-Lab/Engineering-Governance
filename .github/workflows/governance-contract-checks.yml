@@ -2,6 +2,8 @@ name: Governance Contract Checks
 
 # Ready PRs use the single pinned native V2 entry. Manual checks are non-Ready.
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
@@ -53,7 +55,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Validate explicit manual scope
@@ -88,11 +90,65 @@ jobs:
           esac
           python3 -B -m unittest discover -s tests -p "$FOCUSED_SUITE" -v
 
-      - name: Manual affected workflow and packaging contracts
+      - name: Manual affected test suites selected by router
         if: github.event_name == 'workflow_dispatch' && inputs.validation_scope == 'affected'
+        shell: bash
         run: |
-          python3 -B -m unittest discover -s tests -p 'test_workflow_contracts.py' -v
-          python3 -B -m unittest discover -s tests -p 'test_plugin_packaging.py' -v
+          set -euo pipefail
+          base_ref=origin/main
+          if [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/main)" ]] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            base_ref=HEAD~1
+          fi
+          python3 -B - "$base_ref" <<'PY'
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          base = sys.argv[1]
+          command = [
+              sys.executable, "skills/ci-governance/scripts/ci-router.py", "lightweight-plan",
+              "--repo-root", ".", "--base", base, "--head", "HEAD",
+              "--config-path", ".github/ci-capabilities-v2.json",
+              "--config-source", "file", "--stage", "ready",
+          ]
+          report = json.loads(subprocess.check_output(command, text=True))
+          if not isinstance(report, dict) or not isinstance(report.get("mapping_issues"), list):
+              raise SystemExit("::error::Affected router report is malformed")
+          if report["mapping_issues"]:
+              print("::error::Affected routing has mapping issues: " + json.dumps(report["mapping_issues"]))
+              raise SystemExit(2)
+          catalog = json.loads(Path(".github/ci-capabilities-v2.json").read_text(encoding="utf-8"))
+          lanes = {lane["id"]: lane for lane in catalog.get("tests", [])}
+          suites = []
+          selected = report.get("selected")
+          if not isinstance(selected, list):
+              raise SystemExit("::error::Affected router report has no selected lane list")
+          for selection in selected:
+              lane_id = selection.get("id")
+              if lane_id not in lanes:
+                  raise SystemExit("::error::Router selected an unknown catalog lane: " + str(lane_id))
+              lane = lanes[lane_id]
+              argv = lane.get("command", [])
+              if lane_id == "governance-static":
+                  continue
+              if not isinstance(argv, list) or "--pattern" not in argv:
+                  raise SystemExit("::error::Selected lane has no supported exact unittest pattern: " + str(lane_id))
+              pattern_index = argv.index("--pattern") + 1
+              if pattern_index >= len(argv) or not re.fullmatch(r"test_[A-Za-z0-9_]+\.py", argv[pattern_index]):
+                  raise SystemExit("::error::Selected lane has an invalid unittest pattern: " + str(lane_id))
+              suite = argv[pattern_index]
+              if not (Path("tests") / suite).is_file():
+                  raise SystemExit("::error::Selected unittest suite does not exist: " + suite)
+              suites.append(suite)
+          if not suites:
+              print("AFFECTED_TEST_SUITES_NONE_SELECTED")
+          for suite in dict.fromkeys(suites):
+              print("AFFECTED_TEST_SUITE=" + suite, flush=True)
+              subprocess.run([sys.executable, "-B", "-m", "unittest", "discover",
+                              "-s", "tests", "-p", suite, "-v"], check=True)
+          PY
 
       - name: Checkout fixed public FloatTabs acceptance sample
         if: inputs.validation_scope == 'hosted-xcode'
@@ -144,7 +200,7 @@ jobs:
 
       - name: Upload Web preview package (artifact only; no release)
         if: github.event_name == 'workflow_dispatch' && inputs.package_preview == true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: engineering-governance-web-preview
           path: dist/engineering-governance-web-preview-*.zip
@@ -153,8 +209,8 @@ jobs:
 
   native-v2:
     name: Native V2 verification
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@f9aba208e7549c6a2da4e73889b20d28be5835ee
+    if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@6f4617c16e44f0c76ffff3506dd399df61d76a04
 
   ready-result:
     name: Governance Ready result
@@ -170,5 +226,5 @@ jobs:
           MANUAL_RESULT: ${{ needs.contracts.result }}
         run: |
           set -euo pipefail
-          [[ "$NATIVE_RESULT" == success && "$MANUAL_RESULT" == skipped ]]
+          [[ "$NATIVE_RESULT" == success && "$MANUAL_RESULT" == skipped ]] || exit 1
           echo "READY_ENGINE_V2_NATIVE"

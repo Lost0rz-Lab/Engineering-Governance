@@ -203,6 +203,9 @@ def run_hosted(env, project, governance):
     child = isolated_environment(env)
     identity = host_identity(env, project, governance, child)
     labels = identity["runner_labels"]
+    allow_hosted_candidate = (identity["execution_profile"] == "HOSTED"
+                              and identity["source_trust"] == "internal"
+                              and not identity["accepted_main"])
     reviewed = (reviewed_catalog_digest(env, identity)
                 if identity["source_trust"] == "internal" and not identity["accepted_main"] else None)
     review_fields = env.get("EG_V2_CATALOG_REVIEW", "").split(":") if reviewed else []
@@ -218,6 +221,8 @@ def run_hosted(env, project, governance):
     common = ["--repo-root", str(project), "--trusted-ref", "auto",
               "--default-branch", identity["default_branch"],
               "--head", identity["tested_merge"], "--stage", identity["stage"], "--config-path", CATALOG]
+    if allow_hosted_candidate:
+        common.append("--allow-hosted-candidate-catalog")
     if identity["accepted_main"]:
         common.append("--accepted-main")
         if identity["stage"] in ("ready", "milestone"):
@@ -262,9 +267,14 @@ def run_hosted(env, project, governance):
                 "execution_allowed": False, "command_receipt": None,
                 "governance_postcheck": True, "merge_readiness": "UNVERIFIED",
                 "review_required": True, "sandbox_provided": False}, 3
+    candidate_exec = allow_hosted_candidate and "candidate_catalog_execution" in plan
+    expected_config_ref = identity["tested_merge"] if candidate_exec else identity["config_ref"]
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
             or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
-            or plan.get("config_ref") != identity["config_ref"] or plan.get("config_path") != CATALOG
+            or plan.get("config_ref") != expected_config_ref or plan.get("config_path") != CATALOG
+            or ("candidate_catalog_execution" in plan and not allow_hosted_candidate)
+            or plan.get("config_source") != ("HOSTED_INTERNAL_CANDIDATE_CATALOG" if candidate_exec
+                                               else "HOST_SELECTED_LOCAL_DEFAULT_REF")
             or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
             or plan.get("source_trust") != "internal"
             or plan.get("stage") != identity["stage"] or plan.get("mapping_issues") != []
@@ -297,7 +307,8 @@ def run_hosted(env, project, governance):
         rc, receipt = command_json(entry + ["accepted-run"] + common + flags, run_env)
     consistent = rc == 0 and router.validate_accepted_v2_receipt(
         plan, receipt, labels, reviewed_catalog_sha256=reviewed,
-        reviewed_onboarding_evidence=onboarding, reviewed_retirement_evidence=retirement)
+        reviewed_onboarding_evidence=onboarding, reviewed_retirement_evidence=retirement,
+        allow_hosted_candidate_catalog=allow_hosted_candidate)
     if inert_pins:
         consistent = consistent and receipt.get("host_declared_inert_gitlinks") == inert_pins
     try:
@@ -308,8 +319,8 @@ def run_hosted(env, project, governance):
     result = {"contract": ("EG_CI_PRIVATE_MAC_EXECUTION_V2" if identity["execution_profile"] == "PRIVATE_MAC"
                            else "EG_CI_HOSTED_EXECUTION_V2"), "host_context": identity,
               "plan_sha256": digest, "command_receipt": receipt,
-              "catalog_review_source": ("REPOSITORY_VARIABLE_DECLARATION"
-                                        if reviewed is not None else "NONE"),
+              "catalog_review_source": ("HOSTED_INTERNAL_CANDIDATE" if candidate_exec else
+                                        "REPOSITORY_VARIABLE_DECLARATION" if reviewed is not None else "NONE"),
               "command_exit_code": rc, "receipt_consistent": consistent,
               "governance_postcheck": postcheck,
               "execution_status": ("COMMANDS_REPORTED" if plan["selected_lane_ids"] else "NO_SELECTED_LANES")
