@@ -62,28 +62,28 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            [[ "$EG_PR_DRAFT" == false && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]]
+            [[ "$EG_PR_DRAFT" == false && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]] || exit 1
           else
-            [[ "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]]
+            [[ "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]] || exit 1
             [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ) ||
                ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ||
                ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/gift && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ||
-               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]
+               ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]] || exit 1
           fi
-          [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
-          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]
+          [[ "$RUNNER_ENVIRONMENT" == self-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] || exit 1
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || exit 1
           [[ ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/LibreTV && "$GITHUB_REPOSITORY_ID" == 1187867245 ) ||
              ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/Merloom && "$GITHUB_REPOSITORY_ID" == 1252486184 ) ||
              ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/VideoWorkflowLab && "$GITHUB_REPOSITORY_ID" == 1456302039 ) ||
-             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/gift && "$GITHUB_REPOSITORY_ID" == 1308247585 ) ]]
-          [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]]
-          [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]]
-          [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]]
-          [[ -n "$EG_DEFAULT_BRANCH" ]]
-          [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
-          [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-private-macos.yml ]]
-          [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]]
+             ( "$GITHUB_REPOSITORY" == Lost0rz-Lab/gift && "$GITHUB_REPOSITORY_ID" == 1308247585 ) ]] || exit 1
+          [[ "$EG_REPO_PRIVATE" == true && "$EG_HEAD_REPO_ID" == "$GITHUB_REPOSITORY_ID" ]] || exit 1
+          [[ "$EG_HEAD_REPO" == "$GITHUB_REPOSITORY" ]] || exit 1
+          [[ "$GITHUB_ACTOR_ID" == 123608299 && "$GITHUB_ACTOR" == Lost0rz && "$GITHUB_TRIGGERING_ACTOR" == Lost0rz ]] || exit 1
+          [[ -n "$EG_DEFAULT_BRANCH" ]] || exit 1
+          [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]] || exit 1
+          [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-private-macos.yml ]] || exit 1
+          [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]] || exit 1
 
       - name: Set up Node.js for Node consumers
         if: github.repository != 'Lost0rz-Lab/VideoWorkflowLab'
@@ -177,7 +177,7 @@ jobs:
             test -x "$python_bin"
           fi
           receipt="$RUNNER_TEMP/eg-v2-private-mac-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
-          [[ ! -e "$receipt" && ! -L "$receipt" ]]
+          [[ ! -e "$receipt" && ! -L "$receipt" ]] || exit 1
           token="$("$python_bin" -I -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::stop-commands::$token"
           set +e
@@ -316,5 +316,5 @@ jobs:
           EXECUTION_RESULT: ${{ needs.execute.result }}
         run: |
           set -euo pipefail
-          [[ "$EXECUTION_RESULT" == success ]]
+          [[ "$EXECUTION_RESULT" == success ]] || exit 1
           echo "V2_EXECUTION_JOB_SUCCEEDED / MERGE_AUTHORITY_UNVERIFIED" >> "$GITHUB_STEP_SUMMARY"

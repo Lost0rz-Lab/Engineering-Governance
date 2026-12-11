@@ -48,23 +48,23 @@ jobs:
           set -euo pipefail
           case "$GITHUB_EVENT_NAME" in
             pull_request)
-              [[ "$EG_PR_DRAFT" == false ]]
-              [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]]
-              [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]] ;;
+              [[ "$EG_PR_DRAFT" == false ]] || exit 1
+              [[ "$EG_HEAD_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && "$EG_BASE_REPO" == "$GITHUB_REPOSITORY" ]] || exit 1
+              [[ -n "$EG_DEFAULT_BRANCH" && "$EG_BASE_REF" == "$EG_DEFAULT_BRANCH" ]] || exit 1 ;;
             push|workflow_dispatch)
-              [[ -n "$EG_DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]] ;;
+              [[ -n "$EG_DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$EG_DEFAULT_BRANCH" ]] || exit 1 ;;
             *) exit 2 ;;
           esac
-          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]] || exit 1
           case "$EG_HOSTED_RUNNER" in
-            ubuntu-latest) [[ "$RUNNER_OS" == Linux ]] ;;
-            macos-26) [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] ;;
+            ubuntu-latest) [[ "$RUNNER_OS" == Linux ]] || exit 1 ;;
+            macos-26) [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]] || exit 1 ;;
             *) exit 2 ;;
           esac
-          [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]]
-          [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-reusable.yml ]]
-          [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]]
+          [[ "$EG_WORKFLOW_REPO" == Lost0rz-Lab/Engineering-Governance ]] || exit 1
+          [[ "$EG_WORKFLOW_PATH" == .github/workflows/ci-v2-reusable.yml ]] || exit 1
+          [[ "$EG_ROUTER_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$EG_WORKFLOW_REF" == "$EG_WORKFLOW_REPO/$EG_WORKFLOW_PATH@$EG_ROUTER_SHA" ]] || exit 1
 
       - name: Checkout exact tested tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -109,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/eg-v2-execution-receipt.json"
-          [[ ! -e "$receipt" && ! -L "$receipt" ]]
+          [[ ! -e "$receipt" && ! -L "$receipt" ]] || exit 1
           token="$(python3 -I -c 'import secrets; print(secrets.token_hex(32))')"
           echo "::stop-commands::$token"
           set +e
@@ -142,5 +142,5 @@ jobs:
           EXECUTION_RESULT: ${{ needs.execute.result }}
         run: |
           set -euo pipefail
-          [[ "$EXECUTION_RESULT" == success ]]
+          [[ "$EXECUTION_RESULT" == success ]] || exit 1
           echo "V2_EXECUTION_JOB_SUCCEEDED / MERGE_AUTHORITY_UNVERIFIED" >> "$GITHUB_STEP_SUMMARY"

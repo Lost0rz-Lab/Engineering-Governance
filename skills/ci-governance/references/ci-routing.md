@@ -14,6 +14,10 @@ Use one accepted catalog and one ordinary CI execution owner per repository. Kee
 
 Catalog changes require review of exact candidate bytes; commands come from the accepted baseline. The current Agent may review the evidence; a separate model is not required by the plugin. Preserve the repository administrator's review declaration and all existing execution trust boundaries. An immutable workflow source pin is not a packaged plugin release. Onboarding does not create a second CI router, permanent Shadow, new recurring approval, or additional routine audit jobs.
 
+For reusable GitHub-hosted execution, an internal Ready PR may use an ephemeral candidate catalog only when the pinned host enables `--allow-hosted-candidate-catalog`: the PR head catalog must pass `check-v2-catalog` inventory probes for both Ready and milestone, and every selected lane must target exactly `ubuntu-latest` or `macos-26`. Its plan and receipt identify `HOSTED_INTERNAL_CANDIDATE_CATALOG`, bind the accepted-base and candidate digests, and carry no merge authority. Fork PRs remain `FORK_PLAN_ONLY`; private self-hosted Mac execution remains `ACCEPTED_BASE_ONLY` and retains its review requirement. A supplied applicable `EG_V2_CATALOG_REVIEW` digest is still checked.
+
+Default minimum depth for `BUILD_CONFIG` is V1. Explicit `release`/`full` routing selects eligible `scope: full` lanes and their prerequisites when any exist; otherwise it selects eligible non-focused lanes. Focused lanes remain isolated from full and release runs. `check-v2-catalog` blocks gaps in either Ready or milestone inventory.
+
 ### Domain catalog starter
 
 Copy the JSON below to the project's `.github/ci-capabilities-v2.json` and replace example paths and commands with the real project contract. It is a routing fixture, not a drop-in runnable project. The existing Lightweight JSON starter remains the default for single applications and template projects.

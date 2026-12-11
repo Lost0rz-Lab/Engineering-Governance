@@ -3094,6 +3094,74 @@ class AcceptedPlanTests(unittest.TestCase):
         ]
         return cfg
 
+
+    def test_default_effective_stages_include_milestone_for_v0_v1_v2(self):
+        for tier in ("V0", "V1", "V2"):
+            self.assertEqual(ci.effective_stages({"tier": tier}), ("milestone", "ready", "release"))
+        self.assertEqual(ci.effective_stages({"tier": "V3"}), ("ready", "release"))
+
+    def test_build_config_defaults_to_v1_minimum(self):
+        cfg = AcceptedPlanTests.cfg()
+        cls = ci.classification_preview(cfg, ["Makefile"], "a"*40, "b"*40, "c"*64,
+            change_events={"Makefile": [{"status": "modified", "git_status": "M"}]})
+        plan = ci._affected_plan_preview(cfg, cls, stage="ready", scope="affected")
+        impact = next(row for row in plan["path_impacts"] if row["path"] == "Makefile")
+        self.assertEqual(impact["minimum_level"], "V1")
+
+    def test_full_scope_selects_only_full_lane_with_clean_mapping(self):
+        cfg = AcceptedPlanTests.cfg()
+        cfg["tests"].append({"id": "focused", "tier": "V1", "scope": "focused",
+                             "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                             "command": ["true"]})
+        plan = ci.accepted_v2_plan(cfg,
+            ci.classification_preview(cfg, [], "a"*40, "a"*40, "c"*64),
+            "refs/remotes/origin/main", ".github/ci-capabilities-v2.json",
+            stage="release", accepted_main=True, config_ref="a"*40)
+        self.assertEqual(plan["mapping_issues"], [])
+        self.assertEqual(plan["selected_lane_ids"], ["full"])
+
+    def test_full_preview_without_full_lane_reports_explicit_issue(self):
+        cfg = AcceptedPlanTests.cfg()
+        cfg["tests"] = [lane for lane in cfg["tests"] if lane["scope"] != "full"]
+        cls = ci.classification_preview(cfg, [], "a"*40, "b"*40, "c"*64)
+        plan = ci._affected_plan_preview(cfg, cls, stage="ready", scope="full")
+        self.assertIn({"code": "NO_ELIGIBLE_FULL_LANE"}, plan["mapping_issues"])
+
+    def test_release_without_full_lane_excludes_focused(self):
+        cfg = AcceptedPlanTests.cfg()
+        cfg["tests"] = [lane for lane in cfg["tests"] if lane["scope"] != "full"]
+        cfg["tests"].append({"id": "focused", "tier": "V1", "scope": "focused",
+                             "paths": ["src/**"], "runner": ["ubuntu-latest"],
+                             "command": ["true"]})
+        cls = ci.classification_preview(cfg, [], "a"*40, "a"*40, "c"*64)
+        plan = ci._affected_plan_preview(cfg, cls, stage="release", scope="full")
+        self.assertNotIn("focused", [row["id"] for row in plan["selected"]])
+
+    def test_check_catalog_blocks_v3_only_milestone_mapping_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", d, *args], text=True).strip()
+            git("init", "-q", "-b", "main")
+            git("config", "user.name", "test")
+            git("config", "user.email", "test@example.invalid")
+            (root / ".github").mkdir()
+            (root / "src").mkdir()
+            cfg = {"contract": ci.PREVIEW_CONTRACT, "mode": "lightweight", "adapter": "python-unittest",
+                   "tests": [{"id": "v3", "tier": "V3", "scope": "affected",
+                              "paths": ["src/**", ".github/**"], "runner": ["ubuntu-latest"],
+                              "command": ["true"]}]}
+            (root / ".github/ci-capabilities-v2.json").write_text(json.dumps(cfg))
+            (root / "src/work.py").write_text("x=1\n")
+            git("add", "-A")
+            git("commit", "-qm", "catalog")
+            proc = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "check-v2-catalog",
+                                   "--repo-root", d], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)
+            report = json.loads(proc.stdout)
+            self.assertTrue(report["milestone_unmapped_tracked_paths"])
+            self.assertEqual(report["status"], "REVIEW_REQUIRED")
+
     def plan(self, cfg, paths, stage="ready", statuses=None):
         events = {p: [{"status": (statuses or {}).get(p, "modified"), "git_status": "M"}] for p in paths}
         cls = ci.classification_preview(cfg, paths, "a"*40, "b"*40, "c"*64, change_events=events)
@@ -3950,7 +4018,7 @@ class XcodeBatchExecutionTests(unittest.TestCase):
                     '<testcase classname="AppTests/Second" name="one"/></testsuite>')
                 return {"exit_code": 0, "outcome": "PASS", "duration_ms": 100}
             with patch.object(ci, "run_accepted_v2_plan", return_value=plan), \
-                 patch.object(ci, "_verify_accepted_checkout", return_value=Path(d)), \
+                 patch.object(ci, "_verify_accepted_checkout", return_value=Path(d).resolve()), \
                  patch.object(ci, "_xcode_adapter_matches", return_value=True), \
                  patch.object(ci, "_run_single_lane", side_effect=execute):
                 receipt, rc = ci.run_accepted_v2(args)
@@ -4035,7 +4103,7 @@ class XcodeJUnitAdapterTests(unittest.TestCase):
 
 
 class V2HostedExecutionTests(unittest.TestCase):
-    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest", private_mac=False, vwl_gitlink=False):
+    def fixture(self, root, mode, catalog_change=False, fork_safe=None, hosted_runner="ubuntu-latest", private_mac=False, vwl_gitlink=False, catalog_split=False, candidate_unmapped=False, candidate_v3=False):
         project = root / "project"
         governance = root / "governance"
         project.mkdir()
@@ -4074,10 +4142,18 @@ class V2HostedExecutionTests(unittest.TestCase):
             cfg["tests"][1]["command"] = [sys.executable, "-c",
                 "from pathlib import Path; Path(" + repr(str(root / "fork-ran")) + ").touch()"]
         catalog_path = project / ".github/ci-capabilities-v2.json"
-        if catalog_change:
+        if catalog_split:
             cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
                    "adapter": "python-unittest", "tests": [
-                       dict(cfg["tests"][1], id="unit", tier="V3", scope="affected",
+                       {"id": "old-suite", "tier": "V1", "scope": "affected",
+                        "paths": ["tests/**", ".github/**"], "runner": [hosted_runner],
+                        "command": ["true"]}]}
+            (project / "tests").mkdir()
+            (project / "tests/test_old.py").write_text("def test_old(): pass\n")
+        elif catalog_change:
+            cfg = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                   "adapter": "python-unittest", "tests": [
+                       dict(cfg["tests"][1], id="unit", tier="V2", scope="affected",
                             paths=["src/**", ".github/**"], requires=[])]}
         if catalog_change and vwl_gitlink:
             cfg["tests"][0]["paths"].append(".gitmodules")
@@ -4099,11 +4175,32 @@ class V2HostedExecutionTests(unittest.TestCase):
         git(project, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
         git(project, "checkout", "-qb", "feature")
         (project / "src/worker.py").write_text("x=2\n")
-        if catalog_change:
+        if catalog_split:
+            proposed = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
+                        "adapter": "python-unittest", "tests": []}
+            for lane_id, tier, pattern in (("unit", "V3" if candidate_v3 else "V1", "test_unit.py"),
+                                            ("integration", "V3" if candidate_v3 else "V2", "test_integration.py")):
+                xml = '<testsuite tests="1"><testcase name="' + lane_id + '"/></testsuite>'
+                proposed["tests"].append({"id": lane_id, "tier": tier, "scope": "affected",
+                    "paths": ["tests/" + pattern, "tests/test_old.py", ".github/**", "src/**"], "runner": [hosted_runner],
+                    "command": [sys.executable, "-c", "import os; from pathlib import Path; "
+                        "assert 'GH_TOKEN' not in os.environ and 'GITHUB_OUTPUT' not in os.environ; "
+                        "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(xml) + ")"]})
+            catalog_path.write_text(json.dumps(proposed))
+            (project / "tests/test_old.py").unlink()
+            (project / "tests/test_unit.py").write_text("def test_unit(): pass\n")
+            (project / "tests/test_integration.py").write_text("def test_integration(): pass\n")
+            if candidate_unmapped:
+                (project / "unmapped").mkdir()
+                (project / "unmapped/rogue.bin").write_text("unknown\n")
+        elif catalog_change:
             proposed = json.loads(catalog_path.read_text())
             proposed["tests"][0]["command"] = [sys.executable, "-c",
-                "from pathlib import Path; Path(" + repr(str(root / "proposed-ran")) + ").touch()"]
+                "import os; from pathlib import Path; Path(" + repr(str(root / "proposed-ran")) + ").touch(); "
+                "Path(os.environ['EG_CI_JUNIT_PATH']).write_text(" + repr(
+                    '<testsuite tests="1"><testcase name="candidate"/></testsuite>') + ")"]
             catalog_path.write_text(json.dumps(proposed))
+        git(project, "add", "-A")
         git(project, "commit", "-qam", "candidate")
         head = git(project, "rev-parse", "HEAD")
         git(project, "checkout", "-q", "main")
@@ -4141,7 +4238,7 @@ class V2HostedExecutionTests(unittest.TestCase):
     def test_hosted_v2_executes_accepted_recipes_in_both_modes(self):
         for mode in ("domain", "lightweight"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
-                invoke, _, _, _ = self.fixture(Path(d), mode)
+                invoke, project, governance, git = self.fixture(Path(d), mode)
                 proc = invoke()
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 result = json.loads(proc.stdout)
@@ -4152,8 +4249,108 @@ class V2HostedExecutionTests(unittest.TestCase):
                 self.assertEqual(result["command_receipt"]["mode"], mode)
                 self.assertEqual(result["command_receipt"]["reported_test_status"],
                                  "ALL_TEST_LANES_REPORT_NONEMPTY_PASS")
+                self.assertEqual(result["catalog_review_source"], "NONE")
+                self.assertEqual(result["command_receipt"]["config_ref"], result["host_context"]["config_ref"])
+                self.assertNotIn("candidate_catalog_execution", result["command_receipt"])
+                router = governance / "skills/ci-governance/scripts/ci-router.py"
+                base, head = git(project, "rev-parse", "HEAD^1"), git(project, "rev-parse", "HEAD")
+                plan = subprocess.run([sys.executable, "-I", "-B", str(router), "accepted-plan",
+                    "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--stage", "ready",
+                    "--config-path", ".github/ci-capabilities-v2.json"], capture_output=True, text=True)
+                self.assertEqual(plan.returncode, 0, plan.stderr)
+                normal_plan = json.loads(plan.stdout)
+                self.assertEqual(normal_plan["config_ref"], base)
+                self.assertTrue(all(lane["command_source"] == "ACCEPTED_CATALOG_DECLARATION"
+                                    for lane in normal_plan["lane_specs"]))
                 self.assertEqual(result["merge_readiness"], "UNVERIFIED")
                 self.assertFalse(result["independent_provenance_verified"])
+
+    def test_hosted_internal_ready_executes_ephemeral_candidate_catalog_for_test_split(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, project, governance, git = self.fixture(Path(d), "lightweight", catalog_split=True)
+            proc = invoke()
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
+            self.assertEqual(result["command_receipt"]["selected_lane_ids"], ["unit", "integration"])
+            self.assertEqual(result["command_receipt"]["candidate_catalog_execution"]["command_source"],
+                             "HOSTED_INTERNAL_CANDIDATE_CATALOG")
+            control = governance / "skills/ci-governance/scripts/ci-router.py"
+            spec = importlib.util.spec_from_file_location("candidate_receipt_router", control)
+            router = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(router)
+            tested = git(project, "rev-parse", "HEAD")
+            base = git(project, "rev-parse", "HEAD^1")
+            plan_proc = subprocess.run([sys.executable, "-I", "-B", str(control), "accepted-plan",
+                "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
+                "--base", base, "--head", tested, "--stage", "ready",
+                "--config-path", ".github/ci-capabilities-v2.json", "--allow-hosted-candidate-catalog"],
+                capture_output=True, text=True)
+            self.assertEqual(plan_proc.returncode, 0, plan_proc.stderr)
+            plan = json.loads(plan_proc.stdout)
+            self.assertEqual(plan["plan_sha256"], result["command_receipt"]["plan_sha256"])
+            self.assertTrue(all(lane["command_source"] == "HOSTED_INTERNAL_CANDIDATE_CATALOG"
+                                for lane in plan["lane_specs"]))
+            self.assertTrue(router.validate_accepted_v2_receipt(
+                plan, result["command_receipt"], ["ubuntu-latest"], allow_hosted_candidate_catalog=True))
+            self.assertFalse(router.validate_accepted_v2_receipt(
+                plan, result["command_receipt"], ["ubuntu-latest"]))
+
+    def test_fork_catalog_change_stays_plan_only_on_accepted_base(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
+            proc = invoke(EG_HEAD_REPO="fork/project")
+            self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["execution_status"], "FORK_PLAN_ONLY")
+            self.assertEqual(result["plan"]["config_ref"], result["host_context"]["config_ref"])
+            self.assertNotIn("candidate_catalog_execution", result["plan"])
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+
+    def test_private_mac_catalog_change_without_review_is_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True, private_mac=True)
+            proc = invoke()
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+            self.assertIn("ACCEPTED_PLAN_CATALOG_CHANGE_REQUIRES_REVIEW", proc.stderr)
+            self.assertFalse((Path(d) / "proposed-ran").exists())
+
+    def test_candidate_cli_rejects_self_hosted_runner_labels(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, project, governance, git = self.fixture(Path(d), "lightweight", catalog_split=True)
+            router = governance / "skills/ci-governance/scripts/ci-router.py"
+            base = git(project, "rev-parse", "HEAD^1")
+            head = git(project, "rev-parse", "HEAD")
+            common = ["--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
+                      "--base", base, "--head", head, "--stage", "ready",
+                      "--config-path", ".github/ci-capabilities-v2.json", "--allow-hosted-candidate-catalog"]
+            plan_proc = subprocess.run([sys.executable, "-I", "-B", str(router), "accepted-plan", *common],
+                                       capture_output=True, text=True)
+            self.assertEqual(plan_proc.returncode, 0, plan_proc.stderr)
+            plan = json.loads(plan_proc.stdout)
+            run = subprocess.run([sys.executable, "-I", "-B", str(router), "accepted-run", *common,
+                "--expect-plan-sha256", plan["plan_sha256"], "--runner-label", "self-hosted", "--collect-junit"],
+                capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("HOSTED_CANDIDATE_CATALOG_REQUIRES_HOSTED_RUNNER", run.stderr)
+
+    def test_hosted_candidate_inventory_rejects_unmapped_or_milestone_gap(self):
+        for options in ({"candidate_unmapped": True}, {"candidate_v3": True}):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as d:
+                _, project, governance, git = self.fixture(
+                    Path(d), "lightweight", catalog_split=True, **options)
+                router = governance / "skills/ci-governance/scripts/ci-router.py"
+                base = git(project, "rev-parse", "HEAD^1")
+                head = git(project, "rev-parse", "HEAD")
+                proc = subprocess.run([sys.executable, "-I", "-B", str(router), "accepted-plan",
+                    "--repo-root", str(project), "--trusted-ref", "auto", "--default-branch", "main",
+                    "--base", base, "--head", head, "--stage", "ready",
+                    "--config-path", ".github/ci-capabilities-v2.json",
+                    "--allow-hosted-candidate-catalog"], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("V2_CATALOG_REVIEW_INVENTORY_BLOCKED", proc.stderr)
+                self.assertIn("milestone_mapping_issues", proc.stderr)
 
     def test_hosted_macos_declared_platform_binds_receipt_and_rejects_mismatch(self):
         # Linux contract simulation: this is not a native macOS acceptance run.
@@ -4217,7 +4414,7 @@ class V2HostedExecutionTests(unittest.TestCase):
                 ("workflow_dispatch","ready",{"EG_COMPARISON_BASE":base},["lint","unit","integration"]),
                 ("workflow_dispatch","focused",{"EG_FOCUSED_TEST":"unit"},["lint","unit"]),
                 ("workflow_dispatch","milestone",{"EG_COMPARISON_BASE":base},["lint","unit","integration"]),
-                ("workflow_dispatch","release",{},["lint","unit","integration","full"]),
+                ("workflow_dispatch","release",{},["full"]),
                 ("workflow_dispatch","none",{},[]),
             ):
                 proc = invoke(**dict(env, GITHUB_EVENT_NAME=event, EG_STAGE=stage, **extra))
@@ -4349,23 +4546,30 @@ class V2HostedExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
             base, head, digest = invoke.review.split(":")
-            for declaration in ("", "invalid", "0"*40 + ":" + head + ":" + digest,
-                                base + ":" + "0"*40 + ":" + digest,
-                                base + ":" + head + ":" + "0"*64):
+            proc = invoke()
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            result = json.loads(proc.stdout)
+            self.assertEqual(result["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
+            self.assertEqual(result["command_receipt"]["candidate_catalog_execution"]["candidate_config_sha256"], digest)
+            self.assertTrue((Path(d) / "proposed-ran").exists())
+            for declaration in ("invalid", base + ":" + head + ":" + "0"*64):
                 with self.subTest(declaration=declaration):
                     proc = invoke(EG_V2_CATALOG_REVIEW=declaration)
                     self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
                     self.assertFalse(proc.stdout)
-                    self.assertFalse((Path(d) / "proposed-ran").exists())
+                    self.assertTrue((Path(d) / "proposed-ran").exists())
+            for stale in ("0"*40 + ":" + head + ":" + digest,
+                          base + ":" + "0"*40 + ":" + digest):
+                proc = invoke(EG_V2_CATALOG_REVIEW=stale)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                self.assertEqual(json.loads(proc.stdout)["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
             proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review)
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             result = json.loads(proc.stdout)
             self.assertTrue(result["receipt_consistent"])
-            self.assertEqual(result["catalog_review_source"], "REPOSITORY_VARIABLE_DECLARATION")
-            review = result["command_receipt"]["catalog_change_review"]
-            self.assertEqual(review["candidate_config_sha256"], digest)
-            self.assertFalse(review["candidate_catalog_recipes_selected"])
-            self.assertFalse((Path(d) / "proposed-ran").exists())
+            self.assertEqual(result["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
+            self.assertEqual(result["command_receipt"]["candidate_catalog_execution"]["candidate_config_sha256"], digest)
+            self.assertTrue((Path(d) / "proposed-ran").exists())
             self.assertEqual(result["merge_readiness"], "UNVERIFIED")
             # A retirement declaration is separately typed and must not turn
             # an ordinary catalog review into an executable retirement plan.
@@ -4396,8 +4600,8 @@ class V2HostedExecutionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
             proc = invoke(EG_HEAD_REPO="fork/project", EG_V2_CATALOG_REVIEW=invoke.review)
-            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
-            self.assertFalse(proc.stdout)
+            self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
+            self.assertEqual(json.loads(proc.stdout)["execution_status"], "FORK_PLAN_ONLY")
             self.assertFalse((Path(d) / "proposed-ran").exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX Git index and executable mode fixture")
@@ -4673,7 +4877,7 @@ class AcceptedRunTests(unittest.TestCase):
             xml = '<testsuite tests="1"><testcase name="accepted"/></testsuite>'
             accepted = {"contract": "EG_CI_CAPABILITIES_V2", "mode": "lightweight",
                         "adapter": "python-unittest", "tests": [
-                {"id": "unit", "tier": "V3", "scope": "affected", "paths": [".github/**"],
+                {"id": "unit", "tier": "V2", "scope": "affected", "paths": [".github/**"],
                  "runner": ["ubuntu-latest"], "command": [sys.executable, "-c",
                  "import os; from pathlib import Path; Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
                  + repr(xml) + ")"]}]}
@@ -4736,7 +4940,7 @@ class AcceptedRunTests(unittest.TestCase):
             # Capture the current fail-closed baseline before policy changes.
             proposal = copy.deepcopy(accepted)
             proposal["tests"].append({
-                "id": "nas-unit", "tier": "V3", "scope": "affected",
+                "id": "nas-unit", "tier": "V2", "scope": "affected",
                 "paths": ["nas/**"], "runner": ["ubuntu-latest"],
                 "command": [sys.executable, "-c",
                             "from pathlib import Path; Path(" + repr(str(outside)) + ").touch()"]})
@@ -4843,7 +5047,7 @@ class AcceptedRunTests(unittest.TestCase):
                 "Path(os.environ['EG_CI_JUNIT_PATH']).write_text("
                 "'<testsuite tests=\"1\"><testcase name=\"retained\"/></testsuite>')\n")
             def lane(lane_id, target, paths):
-                return {"id": lane_id, "tier": "V3", "scope": "affected",
+                return {"id": lane_id, "tier": "V2", "scope": "affected",
                         "paths": paths, "runner": ["ubuntu-latest"],
                         "command": ["python3", "-I", "-B", ".github/ci/ci-node-junit.py",
                                     "--file", target]}

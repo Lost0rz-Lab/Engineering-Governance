@@ -28,6 +28,7 @@ def git(root, *args):
 
 
 def tracked_file(root, relative):
+    root = Path(root).resolve(strict=True)
     require(re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", relative)
             and all(part not in (".", "..") for part in relative.split("/")),
             "regular relative path required")
@@ -75,6 +76,8 @@ def prepare_environment(directory, requirements, env):
 
 
 def run_suite(root, shared, requirements, script, suite, report, base):
+    root = Path(root).resolve(strict=True)
+    shared = Path(shared).resolve(strict=True)
     head = git(root, "rev-parse", "HEAD")
     require(re.fullmatch(r"[0-9a-f]{40}", base)
             and git(root, "rev-parse", "--verify", base + "^{commit}") == base,
