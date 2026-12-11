@@ -1,6 +1,6 @@
 # Native V2 CI routing
 
-This is the active operational guide for the `v0.13.1` source contract. A source commit or manifest version does not prove a published plugin release: verify the matching GitHub Release, exact source SHA and artifact digest before installation. Consumer workflow pins are reviewed independently. Do not install legacy workflows from this tree.
+This is the active operational guide for the `v0.13.2` source contract. A source commit or manifest version does not prove a published plugin release: verify the matching GitHub Release, exact source SHA and artifact digest before installation. Consumer workflow pins are reviewed independently. Do not install legacy workflows from this tree.
 
 ## Adoption and trust boundary
 
