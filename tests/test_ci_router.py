@@ -5331,11 +5331,11 @@ class AcceptedRunTests(unittest.TestCase):
                 changed_source = copy.deepcopy(plan)
                 changed_source["config_source"] = "HOSTED_INTERNAL_CANDIDATE_CATALOG"
                 changed_source["plan_sha256"] = ci.accepted_plan_digest(changed_source)
-                self.assertFalse(ci.validate_accepted_v2_receipt(changed_source, receipt, labels))
-                changed_source = copy.deepcopy(plan)
-                changed_source["config_source"] = "HOSTED_INTERNAL_CANDIDATE_CATALOG"
-                changed_source["plan_sha256"] = ci.accepted_plan_digest(changed_source)
-                self.assertFalse(ci.validate_accepted_v2_receipt(changed_source, receipt, labels))
+                changed_receipt = copy.deepcopy(receipt)
+                changed_receipt["plan_sha256"] = changed_source["plan_sha256"]
+                self.assertFalse(ci.validate_accepted_v2_receipt(changed_source, changed_receipt, labels))
+                self.assertFalse(ci.validate_accepted_v2_receipt(
+                    changed_source, changed_receipt, labels, allow_hosted_candidate_catalog=True))
                 # Even a recomputed digest cannot make an invalid dependency order valid.
                 changed = copy.deepcopy(plan)
                 changed["lane_specs"][0]["requires"] = ["integration"]
