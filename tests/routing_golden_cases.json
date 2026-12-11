@@ -443,7 +443,7 @@
       "engineering-workflow",
       "ci-governance"
     ],
-    "expected_submode": "BLOCKING_FAULT",
+    "expected_submode": "PROBE_AND_TECHNIQUES",
     "max_extra_reads": 2
   }
 ]
