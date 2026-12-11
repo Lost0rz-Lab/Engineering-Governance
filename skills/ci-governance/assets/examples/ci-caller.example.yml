@@ -20,4 +20,4 @@ concurrency:
 jobs:
   governed:
     if: github.event.pull_request.draft == false
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@dd351010916238e381e76e38432da8415f6f5b4f
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@8d8e05a78a522e3ffe7061f2dbcf4295fdf94c42

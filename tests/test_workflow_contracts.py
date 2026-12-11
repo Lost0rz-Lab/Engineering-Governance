@@ -42,23 +42,6 @@ OBSOLETE_SKILL_DIRS = (
 ANTHROPIC_UPSTREAM_BLOB = "a5333457c414d20d625f307df945842c0952ecc3"
 
 
-def bash_lines_without_heredocs(lines):
-    visible = []
-    heredoc = None
-    delimiter = re.compile(r"<<-?['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
-    for line in lines:
-        if heredoc is not None:
-            if line.strip() == heredoc:
-                heredoc = None
-            continue
-        match = delimiter.search(line)
-        if match:
-            heredoc = match.group(1)
-            continue
-        visible.append(line)
-    return visible
-
-
 def parse_frontmatter(text: str) -> dict[str, str]:
     match = re.match(r"\A---\n(.*?)\n---\n", text, flags=re.DOTALL)
     if not match:
@@ -85,6 +68,23 @@ def parse_frontmatter(text: str) -> dict[str, str]:
             data[key] = val.strip("\"'")
             i += 1
     return data
+
+
+def bash_lines_without_heredocs(lines):
+    visible = []
+    heredoc = None
+    delimiter = re.compile(r"<<-?['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+    for line in lines:
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            continue
+        match = delimiter.search(line)
+        if match:
+            heredoc = match.group(1)
+            continue
+        visible.append(line)
+    return visible
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -130,7 +130,8 @@ class WorkflowContractTests(unittest.TestCase):
         script = ["python3 - <<'PY'", "guards = [[True, False]]", "PY",
                   "python3 - <<EOF", "guards = [[False, True]]", "EOF",
                   "[[ $ready == true ]] || exit 1"]
-        self.assertEqual(bash_lines_without_heredocs(script), ["[[ $ready == true ]] || exit 1"])
+        visible = bash_lines_without_heredocs(script)
+        self.assertEqual(visible, ["[[ $ready == true ]] || exit 1"])
 
     def test_seven_orthogonal_domains_and_lightweight_entry_budget(self):
         actual_dirs = sorted(p.name for p in (ROOT / "skills").iterdir() if p.is_dir())
@@ -212,25 +213,32 @@ class WorkflowContractTests(unittest.TestCase):
         config = json.loads((ROOT / ".github/ci-capabilities-v2.json").read_text(encoding="utf-8"))
         ci.validate_preview_catalog(config)
         lanes = {lane["id"]: lane for lane in config["tests"]}
-        self.assertEqual(set(lanes), {"governance-static", "governance-router",
-                                      "governance-workflow", "governance-packaging"})
+        self.assertEqual(set(lanes), {"governance-static", "governance-router-unit",
+                                      "governance-router-integration", "governance-workflow",
+                                      "governance-packaging"})
         self.assertEqual(lanes["governance-static"]["tier"], "V0")
+        self.assertEqual(lanes["governance-router-unit"]["tier"], "V1")
+        self.assertEqual(lanes["governance-router-integration"]["tier"], "V2")
         self.assertEqual({lane["command"][-1] for lane in lanes.values() if lane["tier"] != "V0"},
-                         {"test_ci_router.py", "test_workflow_contracts.py", "test_plugin_packaging.py"})
+                         {"test_ci_router_unit.py", "test_ci_router_integration.py",
+                          "test_workflow_contracts.py", "test_plugin_packaging.py"})
         self.assertEqual({lane["command"][-1] for lane in lanes.values() if lane["tier"] != "V0"},
                          {p.name for p in (ROOT / "tests").glob("test_*.py")})
         self.assertTrue(all(lane["runner"] == ["ubuntu-latest"] and not lane["fork_safe"]
                             for lane in lanes.values()))
         for stage in ("milestone", "ready"):
             for path, expected in (
-                ("tests/test_ci_router.py", {"governance-router"}),
+                ("tests/test_ci_router_unit.py", {"governance-router-unit"}),
+                ("tests/test_ci_router_integration.py", {"governance-router-unit", "governance-router-integration"}),
                 ("tests/test_workflow_contracts.py", {"governance-workflow"}),
                 ("scripts/package-plugin.py", {"governance-packaging"}),
                 ("scripts/ci-runner-trust.py", {"governance-workflow"}),
                 ("scripts/ci-v2-self-check.py", {"governance-workflow"}),
                 ("skills/architecture/SKILL.md", {"governance-workflow"}),
-                ("skills/ci-governance/scripts/ci-router.py", {"governance-router", "governance-workflow"}),
-                ("scripts/ci-unittest-junit.py", {"governance-router", "governance-workflow", "governance-packaging"}),
+                ("skills/ci-governance/scripts/ci-router.py", {"governance-router-unit", "governance-router-integration", "governance-workflow"}),
+                ("scripts/ci-unittest-junit.py", {"governance-router-unit", "governance-router-integration", "governance-workflow", "governance-packaging"}),
+                ("scripts/ci-python-junit.py", {"governance-router-unit", "governance-router-integration", "governance-packaging"}),
+                ("archive/README.md", {"governance-workflow"}),
             ):
                 with self.subTest(stage=stage, path=path):
                     classification = ci.classification_preview(config, [path], "a"*40, "b"*40, "digest",
@@ -239,6 +247,14 @@ class WorkflowContractTests(unittest.TestCase):
                                                ".github/ci-capabilities-v2.json", stage=stage)
                     self.assertEqual(plan["mapping_issues"], [])
                     self.assertEqual(set(plan["selected_lane_ids"]), expected | {"governance-static"})
+
+        path = "references/AGENT_INSTALLATION.md"
+        classification = ci.classification_preview(config, [path], "a"*40, "b"*40, "digest",
+            change_events={path: [{"status": "added", "git_status": "A"}]})
+        plan = ci.accepted_v2_plan(config, classification, "refs/remotes/origin/main",
+                                   ".github/ci-capabilities-v2.json", stage="ready")
+        self.assertEqual(plan["mapping_issues"], [])
+        self.assertNotIn("governance-packaging", plan["selected_lane_ids"])
 
     def test_portable_router_contract_is_discoverable(self):
         skill = (ROOT / "skills/ci-governance/SKILL.md").read_text(encoding="utf-8")
@@ -308,6 +324,33 @@ class WorkflowContractTests(unittest.TestCase):
             name: (ROOT / "skills" / name / "SKILL.md").read_text(encoding="utf-8")
             for name in REQUIRED_SKILLS
         }
+        modes_by_skill = {name: set() for name in REQUIRED_SKILLS}
+        for name, text in skill_texts.items():
+            lines = text.splitlines()
+            route_start = lines.index("## Fast route")
+            for line in lines[route_start + 1:]:
+                if line.startswith("## "):
+                    break
+                cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+                if len(cells) < 2:
+                    continue
+                # Collect every declared mode token, while ignoring command aliases
+                # enclosed in parentheses (for example accepted-plan / accepted-run).
+                mode_cell = cells[1]
+                depth = 0
+                token_start = None
+                for index, char in enumerate(mode_cell):
+                    if char == "(":
+                        depth += 1
+                    elif char == ")":
+                        depth = max(0, depth - 1)
+                    elif char == "`" and token_start is None:
+                        token_start = index + 1
+                    elif char == "`" and token_start is not None:
+                        if depth == 0:
+                            modes_by_skill[name].add(mode_cell[token_start:index])
+                        token_start = None
+        observed_modes = {name: set() for name in REQUIRED_SKILLS}
         for case in cases:
             self.assertNotIn(case["id"], seen_ids)
             seen_ids.add(case["id"])
@@ -320,6 +363,13 @@ class WorkflowContractTests(unittest.TestCase):
             for forbidden in case["forbidden_first_hop"]:
                 self.assertIn(forbidden, REQUIRED_SKILLS)
             self.assertTrue(case["prompt"].strip())
+            mode = case["expected_submode"]
+            if mode in modes_by_skill[primary]:
+                observed_modes[primary].add(mode)
+
+        for skill, modes in modes_by_skill.items():
+            with self.subTest(skill=skill):
+                self.assertEqual(observed_modes[skill], modes, f"Missing golden cases for {modes - observed_modes[skill]}")
 
     def test_shared_workflow_and_caller_yaml_syntax_when_ruby_available(self):
         ruby = shutil.which("ruby")
@@ -700,12 +750,12 @@ class WorkflowContractTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/governance-contract-checks.yml").read_text(encoding="utf-8")
         manual = workflow.split("\n  contracts:\n", 1)[1].split("\n  native-v2:\n", 1)[0]
         native, result = workflow.split("\n  native-v2:\n", 1)[1].split("\n  ready-result:\n", 1)
-        self.assertIn("if: github.event_name == 'workflow_dispatch'\n", manual)
         self.assertIn("push:\n    branches: [main]", workflow)
         self.assertIn("actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5", workflow)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4", workflow)
+        self.assertIn("if: github.event_name == 'workflow_dispatch'\n", manual)
         self.assertIn("if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || (github.event_name == 'push' && github.ref == 'refs/heads/main')", native)
-        self.assertIn("ci-v2-reusable.yml@6f4617c16e44f0c76ffff3506dd399df61d76a04", native)
+        self.assertIn("ci-v2-reusable.yml@8d8e05a78a522e3ffe7061f2dbcf4295fdf94c42", native)
         self.assertIn("needs: [native-v2, contracts]", result)
         self.assertIn("name: Governance Ready result", result)
         self.assertIn("if: always() && github.event_name == 'pull_request' && github.event.pull_request.draft == false", result)
@@ -765,17 +815,20 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("python3 -I -B scripts/ci-v2-self-check.py", manual)
         self.assertIn("if: inputs.validation_scope == 'full'", manual)
         self.assertIn("python3 -B -m unittest discover -s tests -p 'test_*.py' -v", manual)
-        self.assertIn("test_workflow_contracts.py|test_ci_router.py|test_plugin_packaging.py) ;;", manual)
+        self.assertIn("test_workflow_contracts.py|test_ci_router_unit.py|test_ci_router_integration.py|test_plugin_packaging.py) ;;", manual)
         self.assertIn("SELECTED_CHECKS_ONLY", manual)
         self.assertNotIn("trusted-ci-router.py", manual)
         self.assertNotIn("check-catalog", manual)
         affected = manual.split("      - name: Manual affected test suites selected by router", 1)[1].split("      - name:", 1)[0]
-        self.assertIn('ci-router.py", "lightweight-plan"', affected)
-        self.assertIn('"--config-source", "file", "--stage", "ready"', affected)
+        self.assertIn("ci-router.py\", \"lightweight-plan\"", affected)
+        self.assertIn("\"--config-source\", \"file\", \"--stage\", \"ready\"", affected)
         self.assertIn("mapping_issues", affected)
         self.assertIn('selected = report.get("selected")', affected)
         self.assertIn('catalog.get("tests", [])', affected)
         self.assertIn("AFFECTED_TEST_SUITES_NONE_SELECTED", affected)
+        self.assertIn("unittest\", \"discover\"", affected)
+        self.assertNotIn("-p 'test_workflow_contracts.py'", affected)
+        self.assertNotIn("-p 'test_plugin_packaging.py'", affected)
         guard = manual.split("      - name: Validate explicit manual scope", 1)[1]
         guard = guard.split("        run: |\n", 1)[1].split("      - name:", 1)[0]
         script = "\n".join(line[10:] for line in guard.splitlines())
@@ -858,6 +911,8 @@ class WorkflowContractTests(unittest.TestCase):
         audit_skill = (ROOT / "skills/evidence-audit/SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Ordinary authorized local focused tests may run directly", ci_skill)
         self.assertIn("Only formal `accepted-run` needs an accepted committed plan", ci_skill)
+        route_ref_bytes = (ROOT / "skills/ci-governance/references/ci-routing.md").read_bytes()
+        self.assertLessEqual(len(route_ref_bytes), 16_384, "ci-routing.md exceeds the lightweight L2 byte budget")
         self.assertIn("not as extra routine Ready jobs", route_ref)
         self.assertIn("Do not automatically prune selected lanes", route_ref)
         self.assertIn("Do not rerun successful tests or independently expand the CI route", audit_skill)

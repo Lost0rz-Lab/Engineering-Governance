@@ -26,7 +26,8 @@ on:
         default: test_workflow_contracts.py
         options:
           - test_workflow_contracts.py
-          - test_ci_router.py
+          - test_ci_router_unit.py
+          - test_ci_router_integration.py
           - test_plugin_packaging.py
       package_preview:
         description: "Build optional preview independently of test scope"
@@ -85,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$FOCUSED_SUITE" in
-            test_workflow_contracts.py|test_ci_router.py|test_plugin_packaging.py) ;;
+            test_workflow_contracts.py|test_ci_router_unit.py|test_ci_router_integration.py|test_plugin_packaging.py) ;;
             *) echo "::error::Focused suite not in allowed list"; exit 2;;
           esac
           python3 -B -m unittest discover -s tests -p "$FOCUSED_SUITE" -v
@@ -210,7 +211,7 @@ jobs:
   native-v2:
     name: Native V2 verification
     if: (github.event_name == 'pull_request' && github.event.pull_request.draft == false) || (github.event_name == 'push' && github.ref == 'refs/heads/main')
-    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@6f4617c16e44f0c76ffff3506dd399df61d76a04
+    uses: Lost0rz-Lab/Engineering-Governance/.github/workflows/ci-v2-reusable.yml@8d8e05a78a522e3ffe7061f2dbcf4295fdf94c42
 
   ready-result:
     name: Governance Ready result

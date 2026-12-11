@@ -257,5 +257,158 @@
     ],
     "expected_submode": "DIFF_OR_PR_AUDIT",
     "max_extra_reads": 0
+  },
+  {
+    "id": "ci-domain-plan",
+    "prompt": "Preview affected test lanes for explicit catalog domains in a committed change.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "domain-plan",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-lightweight-plan",
+    "prompt": "Preview affected lanes from a Lightweight V2 catalog without Domain ownership.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "lightweight-plan",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-lightweight-targets",
+    "prompt": "Show candidate test files discovered from the accepted lightweight adapter without executing them.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "lightweight-targets",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-preview-classification",
+    "prompt": "Classify changed paths against the V2 catalog in a read-only preview.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "preview",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-coverage-audit",
+    "prompt": "Audit whether reported test coverage meets the selected V2 lane obligations.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "coverage-audit",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-runtime-audit",
+    "prompt": "Audit reported runtime evidence for the selected test obligations.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "runtime-audit",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-line-audit",
+    "prompt": "Audit changed-line coverage evidence against the accepted catalog.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "line-audit",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-redundancy-audit",
+    "prompt": "Review duplicated test obligations and lane redundancy on demand.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "redundancy-audit",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "context-domain-map",
+    "prompt": "Create or incrementally refresh a DOMAIN_MAP.md for repository domain ownership and relationships.",
+    "expected_primary_skill": "codebase-context",
+    "forbidden_first_hop": [
+      "engineering-workflow"
+    ],
+    "expected_submode": "DOMAIN_MAP",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "incident-probe-techniques",
+    "prompt": "Design the smallest attributable probe to isolate an incident with uncertain evidence.",
+    "expected_primary_skill": "incident-doctor",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "architecture"
+    ],
+    "expected_submode": "PROBE_AND_TECHNIQUES",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "incident-record",
+    "prompt": "Write a durable INCIDENT.md postmortem from a resolved incident when requested.",
+    "expected_primary_skill": "incident-doctor",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "INCIDENT_RECORD",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-report-adapters",
+    "prompt": "Route questions about portable CI report adapters to their operational reference.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "adapters",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-skip-policy",
+    "prompt": "Review the explicit local opt-in for policy-approved test skips.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "skip-policy",
+    "max_extra_reads": 1
+  },
+  {
+    "id": "ci-private-mac-profile",
+    "prompt": "Inspect the private Mac runner host profile and its admission boundaries.",
+    "expected_primary_skill": "ci-governance",
+    "forbidden_first_hop": [
+      "engineering-workflow",
+      "evidence-audit"
+    ],
+    "expected_submode": "host-profile",
+    "max_extra_reads": 1
   }
 ]

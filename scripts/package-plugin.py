@@ -19,6 +19,15 @@ REQUIRED_DESIGN_PROVENANCE = (
     "microsoft",
 )
 FALLBACK_ZIP_DATE = (2026, 1, 1, 0, 0, 0)
+EXCLUDED_HOST_SCRIPTS = (
+    "skills/ci-governance/scripts/ci-host-v2.py",
+    "skills/ci-governance/scripts/ci-host-macos.py",
+)
+PORTABLE_SCRIPT_ADAPTERS = (
+    ("scripts/ci-python-junit.py", "skills/ci-governance/scripts/ci-python-junit.py"),
+    ("scripts/ci-unittest-junit.py", "skills/ci-governance/scripts/ci-unittest-junit.py"),
+    ("scripts/ci-pytest-strict.py", "skills/ci-governance/scripts/ci-pytest-strict.py"),
+)
 
 
 def resolve_source_sha(repo_root: Path, explicit_sha: str = "") -> str:
@@ -54,11 +63,14 @@ def _reject_symlink(path: Path) -> None:
         raise ValueError(f"Symlink forbidden in plugin package: {path}")
 
 
-def collect_runtime_files(repo_root: Path) -> list[Path]:
+def collect_runtime_entries(repo_root: Path) -> list[tuple[Path, Path]]:
     _reject_symlink(repo_root / "plugin.json")
     skills_root = repo_root / "skills"
     _reject_symlink(skills_root)
-    entries = []
+    entries: list[tuple[Path, Path]] = []
+    excluded = set(EXCLUDED_HOST_SCRIPTS)
+    # Skills come first so symlink failures within the tree are reported before
+    # checking the separately sourced portable adapters.
     for root_dir, dirnames, filenames in os.walk(skills_root, followlinks=False):
         root_path = Path(root_dir)
         for dirname in dirnames:
@@ -70,31 +82,50 @@ def collect_runtime_files(repo_root: Path) -> list[Path]:
             if not path.is_file():
                 continue
             rel = path.relative_to(repo_root)
+            rel_str = rel.as_posix()
+            if rel_str in excluded:
+                continue
             if path.suffix in (".pyc", ".pyo") or path.name == ".DS_Store":
                 continue
             if "scripts" in rel.parts and (
                 path.name.startswith("test_") or path.name == "verification-plan.py"
             ):
                 continue
-            entries.append(rel)
+            entries.append((rel, rel))
 
     rules_file = repo_root / "rules" / "AGENTS.md"
     _reject_symlink(repo_root / "rules")
     _reject_symlink(rules_file)
     if not rules_file.is_file():
         raise FileNotFoundError("Missing plugin routing rule: rules/AGENTS.md")
-    entries.append(Path("rules/AGENTS.md"))
+    entries.append((Path("rules/AGENTS.md"), Path("rules/AGENTS.md")))
 
-    rel_set = {p.as_posix() for p in entries}
+    scripts_root = repo_root / "scripts"
+    _reject_symlink(scripts_root)
+    for source_rel_str, archive_rel_str in PORTABLE_SCRIPT_ADAPTERS:
+        source_rel = Path(source_rel_str)
+        archive_rel = Path(archive_rel_str)
+        source = repo_root / source_rel
+        _reject_symlink(source)
+        if not source.is_file():
+            raise FileNotFoundError(f"Missing portable script adapter: {source_rel_str}")
+        entries.append((source_rel, archive_rel))
+
+    archive_paths = {archive.as_posix() for _, archive in entries}
     for module in REQUIRED_DESIGN_PROVENANCE:
         for required_name in ("LICENSE.txt", "PROVENANCE.md"):
             expected = f"skills/ui-design/references/{module}/{required_name}"
-            if expected not in rel_set:
+            if expected not in archive_paths:
                 raise ValueError(f"Missing required provenance/license file: {expected}")
-    for rel_str in rel_set:
+    for rel_str in archive_paths:
         if "/test_" in rel_str or rel_str.startswith(("tests/", "archive/")):
             raise ValueError(f"Non-runtime file leaked into package list: {rel_str}")
-    return sorted(entries, key=lambda p: p.as_posix())
+    return sorted(entries, key=lambda pair: pair[1].as_posix())
+
+
+def collect_runtime_files(repo_root: Path) -> list[Path]:
+    """Compatibility helper returning archive-relative paths."""
+    return [archive_rel for _, archive_rel in collect_runtime_entries(repo_root)]
 
 
 def build_manifests(original: dict) -> tuple[dict, dict]:
@@ -197,7 +228,7 @@ def package_plugin(
 
     head = resolve_source_sha(repo_root, source_sha)
     date_time = resolve_deterministic_datetime(repo_root, head)
-    entries = collect_runtime_files(repo_root)
+    entries = collect_runtime_entries(repo_root)
     codex_manifest, claude_manifest = build_manifests(original)
 
     plugin_json_bytes = (json.dumps(original, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -217,13 +248,13 @@ def package_plugin(
             _write_zip_bytes(archive, "plugin.json", plugin_json_bytes, date_time)
             _write_zip_bytes(archive, ".codex-plugin/plugin.json", codex_json_bytes, date_time)
             _write_zip_bytes(archive, ".claude-plugin/plugin.json", claude_json_bytes, date_time)
-            for rel in entries:
+            for source_rel, archive_rel in entries:
                 _write_zip_bytes(
                     archive,
-                    rel.as_posix(),
-                    (repo_root / rel).read_bytes(),
+                    archive_rel.as_posix(),
+                    (repo_root / source_rel).read_bytes(),
                     date_time,
-                    executable=_is_executable(rel),
+                    executable=_is_executable(archive_rel),
                 )
             _write_zip_bytes(archive, "PREVIEW_SOURCE_SHA.txt", sha_bytes, date_time)
         result["archive_path"] = str(out)
@@ -243,11 +274,11 @@ def package_plugin(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             os.chmod(dest, 0o644)
-        for rel in entries:
-            dest = safe_stage / rel
+        for source_rel, archive_rel in entries:
+            dest = safe_stage / archive_rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(repo_root / rel, dest)
-            os.chmod(dest, 0o755 if _is_executable(rel) else 0o644)
+            shutil.copyfile(repo_root / source_rel, dest)
+            os.chmod(dest, 0o755 if _is_executable(archive_rel) else 0o644)
         result["stage_dir"] = str(stage_dir)
 
     return result
