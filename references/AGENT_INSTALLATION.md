@@ -122,7 +122,7 @@ python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts
 python3 <PLUGINS_PARENT_DIR>/engineering-governance/skills/ci-governance/scripts/ci-router.py check-v2-catalog --repo-root <PROJECT_ROOT>
 ```
 
-版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。已发布的 v0.13.0 绑定 `dca579042d0e34bcdcc87f6ed1978a839e446390`。已发布的 v0.13.1 绑定 `ffc1c83f860e1500b019f7054ea12893c0839275`。v0.13.2 及后续候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace；当前 Agent 可进行证据核验，不强制另一个模型。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
+版本事实以 [GitHub Releases](https://github.com/Lost0rz-Lab/Engineering-Governance/releases) 与实际 Tag 为准；源码 manifest 的版本号仅是候选标识。已发布的 v0.12.0 绑定 `ad43b9d7e6edc7d12525d6c44bdbaf419e3763ce`。已发布的 v0.13.0 绑定 `dca579042d0e34bcdcc87f6ed1978a839e446390`。已发布的 v0.13.1 绑定 `ffc1c83f860e1500b019f7054ea12893c0839275`。已发布的 v0.13.2 绑定 `8151e0fbc8f286ab0d2bd293f2625068e8dfa1e0`。v0.13.3 及后续候选须完成精确提交的 CI、打包和发布核验，方可同步 Marketplace；当前 Agent 可进行证据核验，不强制另一个模型。安装前核对实际 Release、Tag、源码 SHA 与归档包 SHA256；不得将未发布候选或旧版已安装插件当作最新版。
 
 ---
 
