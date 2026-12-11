@@ -1245,17 +1245,22 @@ def _affected_plan_preview(config, classification, *, stage="ready", scope="affe
             else:
                 issue("LANE_STAGE_INELIGIBLE", lane=focused)
         elif scope == "full":
-            full_eligible = [lid for lid in lanes if lid in stage_eligible
-                             and lanes[lid]["scope"] == "full"]
-            eligible = full_eligible or [lid for lid in lanes if lid in stage_eligible
-                                         and lanes[lid]["scope"] != "focused"]
-            for lid in eligible:
-                add(lid, "explicit_full")
-            if explicit_release:
-                if not eligible:
-                    issue("NO_ELIGIBLE_RELEASE_LANES")
-            elif not full_eligible:
-                issue("NO_ELIGIBLE_FULL_LANE")
+            reasons.clear()
+            full_eligible = [lid for lid, lane in lanes.items()
+                             if lid in stage_eligible and lane["scope"] == "full"]
+            if full_eligible:
+                for lid in full_eligible:
+                    add(lid, "explicit_full")
+            else:
+                eligible = [lid for lid, lane in lanes.items()
+                            if lid in stage_eligible and lane["scope"] != "focused"]
+                for lid in eligible:
+                    add(lid, "explicit_full")
+                if explicit_release:
+                    if not eligible:
+                        issue("NO_ELIGIBLE_RELEASE_LANES")
+                else:
+                    issue("NO_ELIGIBLE_FULL_LANE")
 
     # Explicit accepted V3 command fanout alternatives are conditional routing,
     # not supersedes pruning. Reuse the existing Git/AST proof; retain every
@@ -4243,6 +4248,13 @@ def run_accepted_v2_plan(args):
             "inventory_status": "VALID", "command_source": "ACCEPTED_BASE_ONLY",
             "candidate_catalog_recipes_selected": False, "merge_authority": "NONE"}
         result["plan_sha256"] = accepted_plan_digest(result)
+    elif catalog_change and args.source_trust == "fork":
+        result["mapping_issues"] = list(result["mapping_issues"]) + [
+            {"code": "FORK_CATALOG_CHANGE_REQUIRES_REVIEW", "path": args.config_path}]
+        result["plan_status"] = "BLOCKED_REVIEW"
+        result["lane_specs"] = []
+        result["plan_sha256"] = accepted_plan_digest(result)
+        return result
     return result
 
 
@@ -5083,6 +5095,9 @@ def validate_accepted_v2_receipt(plan, receipt, runner_labels, *, policy_expecte
                     and reviewed_catalog_sha256 != plan.get("config_sha256"))):
             return False
     elif "candidate_catalog_execution" in receipt:
+        return False
+    if (not candidate_exec
+            and plan.get("config_source") != "HOST_SELECTED_LOCAL_DEFAULT_REF"):
         return False
     if main:
         stage = plan.get("stage")

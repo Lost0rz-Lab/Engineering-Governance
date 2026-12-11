@@ -272,7 +272,9 @@ def run_hosted(env, project, governance):
     if (rc or plan.get("contract") != router.ACCEPTED_V2_PLAN
             or plan.get("base") != identity["base"] or plan.get("head") != identity["tested_merge"]
             or plan.get("config_ref") != expected_config_ref or plan.get("config_path") != CATALOG
-            or (candidate_exec and plan.get("config_source") != "HOSTED_INTERNAL_CANDIDATE_CATALOG")
+            or ("candidate_catalog_execution" in plan and not allow_hosted_candidate)
+            or plan.get("config_source") != ("HOSTED_INTERNAL_CANDIDATE_CATALOG" if candidate_exec
+                                               else "HOST_SELECTED_LOCAL_DEFAULT_REF")
             or plan.get("accepted_ref") != "refs/remotes/origin/" + identity["default_branch"]
             or plan.get("source_trust") != "internal"
             or plan.get("stage") != identity["stage"] or plan.get("mapping_issues") != []

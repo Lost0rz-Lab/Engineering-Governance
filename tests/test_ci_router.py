@@ -3119,6 +3119,11 @@ class AcceptedPlanTests(unittest.TestCase):
             stage="release", accepted_main=True, config_ref="a"*40)
         self.assertEqual(plan["mapping_issues"], [])
         self.assertEqual(plan["selected_lane_ids"], ["full"])
+        cls_nonempty = ci.classification_preview(cfg, ["src/main.py"], "a"*40, "b"*40, "c"*64,
+            change_events={"src/main.py": [{"status": "modified", "git_status": "M"}]})
+        preview = ci._affected_plan_preview(cfg, cls_nonempty, stage="ready", scope="full")
+        self.assertEqual(preview["mapping_issues"], [])
+        self.assertEqual([row["id"] for row in preview["selected"]], ["full"])
 
     def test_full_preview_without_full_lane_reports_explicit_issue(self):
         cfg = AcceptedPlanTests.cfg()
@@ -4299,12 +4304,16 @@ class V2HostedExecutionTests(unittest.TestCase):
 
     def test_fork_catalog_change_stays_plan_only_on_accepted_base(self):
         with tempfile.TemporaryDirectory() as d:
-            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
+            invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True, fork_safe=True)
             proc = invoke(EG_HEAD_REPO="fork/project")
             self.assertEqual(proc.returncode, 3, proc.stderr + proc.stdout)
             result = json.loads(proc.stdout)
             self.assertEqual(result["execution_status"], "FORK_PLAN_ONLY")
             self.assertEqual(result["plan"]["config_ref"], result["host_context"]["config_ref"])
+            self.assertEqual(result["plan"]["plan_status"], "BLOCKED_REVIEW")
+            self.assertEqual(result["plan"]["lane_specs"], [])
+            self.assertIn({"code": "FORK_CATALOG_CHANGE_REQUIRES_REVIEW",
+                           "path": ".github/ci-capabilities-v2.json"}, result["plan"]["mapping_issues"])
             self.assertNotIn("candidate_catalog_execution", result["plan"])
             self.assertFalse((Path(d) / "proposed-ran").exists())
 
@@ -4545,31 +4554,36 @@ class V2HostedExecutionTests(unittest.TestCase):
     def test_hosted_catalog_review_binds_base_head_and_digest(self):
         with tempfile.TemporaryDirectory() as d:
             invoke, _, _, _ = self.fixture(Path(d), "lightweight", catalog_change=True)
+            proposed = Path(d) / "proposed-ran"
             base, head, digest = invoke.review.split(":")
             proc = invoke()
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             result = json.loads(proc.stdout)
             self.assertEqual(result["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
             self.assertEqual(result["command_receipt"]["candidate_catalog_execution"]["candidate_config_sha256"], digest)
-            self.assertTrue((Path(d) / "proposed-ran").exists())
+            self.assertTrue(proposed.exists())
+            proposed.unlink()
             for declaration in ("invalid", base + ":" + head + ":" + "0"*64):
                 with self.subTest(declaration=declaration):
                     proc = invoke(EG_V2_CATALOG_REVIEW=declaration)
                     self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
                     self.assertFalse(proc.stdout)
-                    self.assertTrue((Path(d) / "proposed-ran").exists())
+                    self.assertFalse(proposed.exists())
             for stale in ("0"*40 + ":" + head + ":" + digest,
                           base + ":" + "0"*40 + ":" + digest):
                 proc = invoke(EG_V2_CATALOG_REVIEW=stale)
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
                 self.assertEqual(json.loads(proc.stdout)["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
+                self.assertTrue(proposed.exists())
+                proposed.unlink()
             proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review)
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             result = json.loads(proc.stdout)
             self.assertTrue(result["receipt_consistent"])
             self.assertEqual(result["catalog_review_source"], "HOSTED_INTERNAL_CANDIDATE")
             self.assertEqual(result["command_receipt"]["candidate_catalog_execution"]["candidate_config_sha256"], digest)
-            self.assertTrue((Path(d) / "proposed-ran").exists())
+            self.assertTrue(proposed.exists())
+            proposed.unlink()
             self.assertEqual(result["merge_readiness"], "UNVERIFIED")
             # A retirement declaration is separately typed and must not turn
             # an ordinary catalog review into an executable retirement plan.
@@ -4578,6 +4592,7 @@ class V2HostedExecutionTests(unittest.TestCase):
                 proc = invoke(EG_V2_CATALOG_REVIEW=invoke.review + suffix)
                 self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
                 self.assertFalse(proc.stdout)
+                self.assertFalse(proposed.exists())
 
     def test_hosted_fork_reports_plan_without_candidate_execution_or_ready(self):
         for mode in ("domain", "lightweight"):
@@ -5313,6 +5328,14 @@ class AcceptedRunTests(unittest.TestCase):
                 changed = copy.deepcopy(plan)
                 changed["lane_specs"][1]["command"] = ["false"]
                 self.assertFalse(ci.validate_accepted_v2_receipt(changed, receipt, labels))
+                changed_source = copy.deepcopy(plan)
+                changed_source["config_source"] = "HOSTED_INTERNAL_CANDIDATE_CATALOG"
+                changed_source["plan_sha256"] = ci.accepted_plan_digest(changed_source)
+                self.assertFalse(ci.validate_accepted_v2_receipt(changed_source, receipt, labels))
+                changed_source = copy.deepcopy(plan)
+                changed_source["config_source"] = "HOSTED_INTERNAL_CANDIDATE_CATALOG"
+                changed_source["plan_sha256"] = ci.accepted_plan_digest(changed_source)
+                self.assertFalse(ci.validate_accepted_v2_receipt(changed_source, receipt, labels))
                 # Even a recomputed digest cannot make an invalid dependency order valid.
                 changed = copy.deepcopy(plan)
                 changed["lane_specs"][0]["requires"] = ["integration"]
