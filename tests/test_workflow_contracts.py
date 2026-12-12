@@ -961,6 +961,17 @@ class WorkflowContractTests(unittest.TestCase):
         root_agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         self.assertNotIn("SANDBOXED_APP", root_agents)
 
+    def test_tiered_verification_and_rework_convergence_cap_guardrails(self):
+        rules = (ROOT / "rules/AGENTS.md").read_text(encoding="utf-8")
+        design_review = (ROOT / "skills/ui-design/references/design-review.md").read_text(encoding="utf-8")
+        handoff = (ROOT / "skills/engineering-workflow/references/execution-and-handoff.md").read_text(encoding="utf-8")
+        self.assertIn("Tiered verification & rework convergence cap", rules)
+        self.assertIn("cap automated rework loops at **2 rounds**", rules)
+        self.assertIn("Two-round convergence cap", design_review)
+        self.assertIn("PASS_WITH_FOLLOWUPS", design_review)
+        self.assertIn("Tiered verification & rework cap for delegated rounds", handoff)
+        self.assertIn("reuse passing unchanged worker evidence", handoff)
+
 
 if __name__ == "__main__":
     unittest.main()

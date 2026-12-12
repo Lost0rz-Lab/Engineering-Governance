@@ -14,6 +14,7 @@ This reference governs how authorized `engineering-workflow` tasks split executi
 Do not spawn Sub Agents merely to split sequential thinking or simulate progress. When a delegated unit fails, inspect its evidence and retry or fix only the failing boundary.
 
 - **Review in place by default:** when formal audit is required, apply `evidence-audit` in the current session with the exact target and threat profile; reuse applicable evidence and follow its convergence rule. Delegate only when useful and available or explicitly required by the user/project/host. No separate model, Agent, fresh context or additional review round is required merely to continue ordinary delivery.
+- **Tiered verification & rework cap for delegated rounds:** during implementation and rework rounds, require only targeted checks for touched boundaries; defer slow full suites to one final pre-merge run, reuse passing unchanged worker evidence instead of redundantly re-running green full suites during review, and cap automated rework at **2 rounds** (handing residual `Minor`/`P2` items to the user so feature branches stay short-lived).
 
 ## 2. Intra-session Plan-to-Execute handoff
 
