@@ -45,10 +45,11 @@ Load [microsoft/final-review.md](microsoft/final-review.md) (review-only; do not
 - `Major` — fix in current pass;
 - `Minor` — non-blocking refinement.
 
-After fixing open `Blocking`/`Major` findings, re-render affected surfaces and re-verify before closing.
+After fixing open `Blocking`/`Major` findings, re-render only the affected surfaces and run targeted checks before closing (defer full multi-surface re-renders and full regression suites to final pre-merge closeout).
 
 ## Internal visual review close & handoff
 
-1. If any `Blocking` or `Major` finding remains open, set `INTERNAL_VISUAL_REVIEW: BLOCKED` and do not close until fixed and re-rendered. Once clean, confirm final implementation identity matches the design specification and user task with zero visual/a11y regressions.
-2. Close internal visual review (`INTERNAL_VISUAL_REVIEW: PASS | BLOCKED | LIMITED_BY_EVIDENCE`), keeping `HUMAN_UI_ACCEPTANCE: PENDING` whenever human sign-off is required (any later material UI edit invalidates a prior human `PASS`).
-3. A formal release/readiness verdict belongs to `evidence-audit` when requested; current-session evidence review is valid, independent review is optional by default.
+1. **Two-round convergence cap:** only real user-impacting `Blocking` or `Major` findings justify an automated fix-and-rerender loop; cap automated visual rework at **at most 2 rounds**. Do not auto-loop solely for `Minor` refinements (spacing nits, minor copy/legend polish, narrow-viewport edge tweaks).
+2. If a `Blocking` or `Major` finding remains open within the 2-round budget, set `INTERNAL_VISUAL_REVIEW: BLOCKED` and fix/re-render the affected surface. Once converged, or after 2 rounds when only non-blocking `Minor` items remain (or when escalating unresolved tradeoffs), close internal review as `INTERNAL_VISUAL_REVIEW: PASS` or `PASS_WITH_FOLLOWUPS`, list any residual `Minor`/deferred items explicitly, and hand off to `HUMAN_UI_ACCEPTANCE` rather than looping indefinitely.
+3. Keep `HUMAN_UI_ACCEPTANCE: PENDING` whenever human sign-off is required (any later material UI edit invalidates a prior human `PASS`).
+4. A formal release/readiness verdict belongs to `evidence-audit` when requested; current-session evidence review is valid, independent review is optional by default.
